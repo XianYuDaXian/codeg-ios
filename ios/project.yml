@@ -1,0 +1,144 @@
+name: Codeg
+options:
+  bundleIdPrefix: app.codeg
+  deploymentTarget:
+    iOS: "17.3"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  developmentLanguage: en
+  minimumXcodeGenVersion: "2.49.1"
+  xcodeVersion: "16.4"
+configs:
+  Debug: debug
+  Release: release
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.3"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "0.35.2"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: "YES"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    GENERATE_INFOPLIST_FILE: "NO"
+    SUPPORTS_MACCATALYST: "NO"
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
+targets:
+  Codeg:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.3"
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+      - path: Shared
+        excludes:
+          - "**/.gitkeep"
+      - path: ActivityShared
+        excludes:
+          - "**/.gitkeep"
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+    info:
+      path: App/Info.plist
+    entitlements:
+      path: Supporting/AppGroup.entitlements
+    dependencies:
+      - target: CodegShare
+        embed: true
+        codeSign: false
+      - target: CodegWidget
+        embed: true
+        codeSign: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile
+        PRODUCT_NAME: Codeg
+        PRODUCT_MODULE_NAME: Codeg
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Supporting/AppGroup.entitlements
+  CodegShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.3"
+    sources:
+      - path: Share
+        excludes:
+          - Info.plist
+      - path: Shared
+        excludes:
+          - "**/.gitkeep"
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+    info:
+      path: Share/Info.plist
+    entitlements:
+      path: Supporting/AppGroup.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.share
+        PRODUCT_NAME: CodegShare
+        PRODUCT_MODULE_NAME: CodegShare
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: Share/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Supporting/AppGroup.entitlements
+        SKIP_INSTALL: "YES"
+  CodegWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.3"
+    sources:
+      - path: Widget
+        excludes:
+          - Info.plist
+      - path: ActivityShared
+        excludes:
+          - "**/.gitkeep"
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+    info:
+      path: Widget/Info.plist
+    entitlements:
+      path: Supporting/AppGroup.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.widget
+        PRODUCT_NAME: CodegWidget
+        PRODUCT_MODULE_NAME: CodegWidget
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: Widget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Supporting/AppGroup.entitlements
+        SKIP_INSTALL: "YES"
+  CodegTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.3"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: Codeg
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Codeg.app/Codeg"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  Codeg:
+    build:
+      targets:
+        Codeg: all
+        CodegShare: all
+        CodegWidget: all
+        CodegTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CodegTests
+    archive:
+      config: Release
