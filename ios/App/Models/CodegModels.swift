@@ -59,6 +59,11 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let pinnedAt: String?
     let parentId: Int?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, folderId, title, agentType, status, kind, model, gitBranch
+        case externalId, messageCount, createdAt, updatedAt, pinnedAt, parentId
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(Int.self, forKey: .id)
@@ -82,6 +87,10 @@ struct DbConversationDetail: Decodable {
     let summary: DbConversationSummary
     let turns: [MessageTurn]
 
+    private enum CodingKeys: String, CodingKey {
+        case summary, turns
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         summary = try container.decode(DbConversationSummary.self, forKey: .summary)
@@ -97,6 +106,10 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     let model: String?
     let durationMs: Int?
     let completedAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, blocks, timestamp, model, durationMs, completedAt
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -114,6 +127,10 @@ struct PlanEntry: Decodable, Equatable {
     let content: String
     let priority: String?
     let status: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case content, priority, status
+    }
 
     init(content: String, priority: String? = nil, status: String? = nil) {
         self.content = content
@@ -210,6 +227,10 @@ struct AcpAgentInfo: Decodable, Equatable, Identifiable {
     let description: String?
     let available: Bool
     var id: String { agentType }
+
+    private enum CodingKeys: String, CodingKey {
+        case agentType, name, description, available
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -309,6 +330,10 @@ struct PromptPermissionOption: Decodable, Equatable {
     let name: String
     let kind: String
 
+    private enum CodingKeys: String, CodingKey {
+        case optionId, name, kind
+    }
+
     init(optionId: String, name: String, kind: String) {
         self.optionId = optionId
         self.name = name
@@ -334,6 +359,10 @@ struct QuestionOption: Decodable, Equatable {
     let label: String
     let description: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case label, description
+    }
+
     init(label: String, description: String? = nil) {
         self.label = label
         self.description = description
@@ -353,6 +382,10 @@ struct QuestionSpec: Decodable, Equatable {
     let multiSelect: Bool
     let options: [QuestionOption]
     let isSecret: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, question, header, multiSelect, options, isSecret
+    }
 
     init(
         id: String,
