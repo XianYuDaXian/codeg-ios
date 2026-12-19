@@ -95,7 +95,7 @@ final class ChatSession: ObservableObject {
     private var connecting = false
     private var stopped = false
     private var optimisticUserText: String?
-    private var turnStartedAtMs: Int64?
+    @Published private(set) var turnStartedAtMs: Int64?
 
     var isConnected: Bool {
         if case .connected = phase { return true }
@@ -871,8 +871,24 @@ final class ChatSession: ObservableObject {
         asyncTasks = snapshot.asyncTasks
         syncLiveSubagentsFromBlocks()
         if isPrompting {
-            if turnStartedAtMs == nil {
-                turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
+                if let existing = turnStartedAtMs {
+                    turnStartedAtMs = min(existing, snapStart)
+                } else {
+                    turnStartedAtMs = snapStart
+                }
+            } else if turnStartedAtMs == nil {
+                // Recover approximate turn start from the latest user turn timestamp if re-attaching mid-turn
+                if let lastUser = turns.last(where: { $0.role == "user" }),
+                   let ts = ChineseTime.parseDate(lastUser.timestamp) {
+                    let age = Date().timeIntervalSince(ts)
+                    if age >= 0 && age < 6 * 3600 {
+                        turnStartedAtMs = Int64(ts.timeIntervalSince1970 * 1000)
+                    }
+                }
+                if turnStartedAtMs == nil {
+                    turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                }
             }
             emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
         } else {

@@ -307,7 +307,8 @@ struct TurnView: View {
                 TurnStepsCollapseGroup(
                     steps: split.steps,
                     isLive: false,
-                    latestActionText: Self.latestActionSummary(from: split.steps, isLive: false)
+                    latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
+                    durationMs: turn.durationMs
                 )
             }
             ForEach(split.finalOutputs) { piece in
@@ -370,6 +371,17 @@ struct TurnView: View {
                         text: plain,
                         voiceUI: model.voiceUI
                     )
+
+                    if split.steps.isEmpty, let dur = turn.durationMs, dur > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "timer")
+                                .font(.system(size: 10.5))
+                            Text(CodegDurationFormatter.format(ms: dur))
+                                .font(CodegTheme.micro.monospacedDigit())
+                        }
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.leading, 4)
+                    }
                 }
             }
         }
@@ -569,13 +581,34 @@ struct TurnView: View {
     }
 }
 
+enum CodegDurationFormatter {
+    static func format(seconds totalSeconds: Int) -> String {
+        let clamped = max(0, totalSeconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let seconds = clamped % 60
+        if hours > 0 {
+            return "\(hours)小时 \(minutes)分 \(seconds)秒"
+        }
+        if minutes > 0 {
+            return "\(minutes)分 \(seconds)秒"
+        }
+        return "\(seconds)秒"
+    }
+
+    static func format(ms: Int) -> String {
+        format(seconds: max(0, ms / 1000))
+    }
+}
+
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
-/// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 >") with trailing-fade latest action preview.
+/// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
     @Environment(\.codegPalette) private var palette
     let steps: [TurnPiece]
     let isLive: Bool
     let latestActionText: String
+    var durationMs: Int? = nil
     @State private var expanded = false
 
     private var stepCount: Int {
@@ -610,8 +643,11 @@ struct TurnStepsCollapseGroup: View {
 
     private var pillLabel: String {
         if isLive { return "进行中 \(stepCount) 步" }
-        if hasCancelledOnly { return "已停止 \(stepCount) 步" }
-        return "已完成 \(stepCount) 步"
+        let base = hasCancelledOnly ? "已停止 \(stepCount) 步" : "已完成 \(stepCount) 步"
+        if let dur = durationMs, dur >= 1000 {
+            return "\(base) · \(CodegDurationFormatter.format(ms: dur))"
+        }
+        return base
     }
 
     var body: some View {
@@ -914,7 +950,7 @@ struct UserBubble: View {
 }
 
 /// Isolated leaf button observing `VoiceUIState` directly so TTS state toggles never re-render TurnView.
-private struct TurnSpeakButton: View {
+struct TurnSpeakButton: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     let turnId: String

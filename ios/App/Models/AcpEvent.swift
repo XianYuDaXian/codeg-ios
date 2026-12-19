@@ -163,11 +163,24 @@ enum CodegSnapshotParser {
         if blocks.isEmpty {
             blocks = tools.map { LiveBlock(id: $0.id, kind: .toolCall($0)) }
         }
+        let startedMs: Int64? = {
+            for candidate in [live["started_at"], live["startedAt"], raw["turn_started_at"], raw["started_at"]] {
+                if let n = candidate as? NSNumber {
+                    let v = n.int64Value
+                    if v > 1_000_000_000_000 { return v }
+                    if v > 1_000_000_000 { return v * 1000 }
+                } else if let s = candidate as? String, let d = ChineseTime.parseDate(s) {
+                    return Int64(d.timeIntervalSince1970 * 1000)
+                }
+            }
+            return nil
+        }()
         return LiveSnapshotState(
             conversationId: CodegJSONRead.int(raw["conversation_id"]),
             folderId: CodegJSONRead.int(raw["folder_id"]),
             status: CodegJSONRead.string(raw["status"]),
             liveBlocks: blocks,
+            liveStartedAtMs: startedMs,
             pendingPermission: CodegJSONRead.pendingPermission(raw["pending_permission"]),
             pendingQuestion: CodegJSONRead.pendingQuestion(raw["pending_question"]),
             pendingPlanApproval: CodegJSONRead.pendingPlan(raw["pending_plan_approval"]),

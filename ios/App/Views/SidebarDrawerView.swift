@@ -11,6 +11,8 @@ struct SidebarDrawerView: View {
     @Environment(\.codegPalette) private var palette
 
     let selectedConversationId: Int?
+    let isViewingPersonalAgent: Bool
+    let selectedPersonalBotId: Int?
     var onSelectConversation: (DbConversationSummary) -> Void
     var onNewChat: () -> Void
     var onNewChatMode: () -> Void
@@ -19,6 +21,8 @@ struct SidebarDrawerView: View {
     var onOpenConversationDetails: (DbConversationSummary) -> Void
     var onMentionConversation: (DbConversationSummary) -> Void
     var onSelectAssistant: (AssistantInfo) -> Void
+    var onSelectPersonalBot: (PersonalAgentRosterEntry) -> Void
+    var onCreatePersonalBot: () -> Void
     var onClose: () -> Void
     var onOpenServers: () -> Void
     var onOpenSettings: () -> Void
@@ -28,13 +32,15 @@ struct SidebarDrawerView: View {
     @State private var foldersExpanded = false
     @State private var expandedFolderIds: Set<Int> = []
     @State private var chatsExpanded = false
-    @State private var assistantsExpanded = false
+    @State private var assistantsExpanded = true
+    @State private var showHiddenAssistants = false
     @State private var recentExpanded = true
     @State private var recentFilter: RecentFilter = .all
     @State private var showAllRecent = false
     @State private var renamingConversation: DbConversationSummary?
     @State private var renameDraft = ""
     @State private var detailAssistant: AssistantInfo?
+    @State private var showServerMenu = false
 
     // Cached derived lists (recomputed only when underlying data/filter changes — zero work during 120fps drag)
     @State private var cachedFolderNames: [Int: String] = [:]
@@ -49,11 +55,30 @@ struct SidebarDrawerView: View {
     private let recentInitialLimit = 18
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            conversationList
-            footer
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                header
+                conversationList
+                footer
+            }
+
+            if showServerMenu {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.88)) {
+                            showServerMenu = false
+                        }
+                    }
+                    .transition(.opacity)
+
+                inlineServerMenu
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 74)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.interactiveSpring(response: 0.26, dampingFraction: 0.86), value: showServerMenu)
         .background(palette.drawerBackground.ignoresSafeArea())
         .overlay(alignment: .trailing) {
             Rectangle()
@@ -315,75 +340,73 @@ struct SidebarDrawerView: View {
                         }
                     }
 
-                    // 2b. 助手 (Assistants)
-                    let enabledAssistants = model.assistants.filter { a in
-                        guard a.enabled else { return false }
-                        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        guard !needle.isEmpty else { return true }
-                        return a.name.lowercased().contains(needle) || a.description.lowercased().contains(needle)
+                    // 2b. 助手 (Personal Agents Roster — full parity with Web/Desktop)
+                    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let hiddenBotCount = model.personalBots.filter { $0.hidden || $0.roster.hidden }.count
+                    let visiblePersonalBots = model.personalBots.filter { bot in
+                        let isHidden = bot.hidden || bot.roster.hidden
+                        if isHidden && !showHiddenAssistants && needle.isEmpty { return false }
+                        if needle.isEmpty { return true }
+                        return bot.displayName.lowercased().contains(needle)
+                            || bot.persona.lowercased().contains(needle)
+                            || (bot.live.lastLine?.text.lowercased().contains(needle) ?? false)
                     }
-                    if !enabledAssistants.isEmpty || query.isEmpty {
-                        Section {
-                            if assistantsExpanded || !query.isEmpty {
-                                if enabledAssistants.isEmpty {
-                                    Text("暂无已启用的助手")
-                                        .font(CodegTheme.caption)
-                                        .foregroundStyle(palette.textTertiary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                } else {
-                                    ForEach(enabledAssistants) { assistant in
-                                        HStack(spacing: 8) {
-                                            Button {
-                                                onSelectAssistant(assistant)
-                                            } label: {
-                                                HStack(spacing: 8) {
-                                                    Image(systemName: "sparkles.rectangle.stack")
-                                                        .font(.system(size: 13.5))
-                                                        .foregroundStyle(palette.accent)
-                                                        .frame(width: 20)
-                                                    VStack(alignment: .leading, spacing: 1) {
-                                                        Text(assistant.name)
-                                                            .font(.system(size: 13.5, weight: .medium))
-                                                            .foregroundStyle(palette.text)
-                                                            .lineLimit(1)
-                                                        if !assistant.description.isEmpty {
-                                                            Text(assistant.description)
-                                                                .font(CodegTheme.micro)
-                                                                .foregroundStyle(palette.textTertiary)
-                                                                .lineLimit(1)
-                                                        }
-                                                    }
-                                                    Spacer(minLength: 4)
-                                                }
-                                                .padding(.vertical, 7)
-                                                .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(CodegButtonStyle())
-
-                                            Button {
-                                                detailAssistant = assistant
-                                            } label: {
-                                                Image(systemName: "info.circle")
-                                                    .font(.system(size: 13))
-                                                    .foregroundStyle(palette.textTertiary)
-                                                    .frame(width: 28, height: 28)
-                                                    .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(CodegButtonStyle())
-                                        }
-                                        .padding(.horizontal, 14)
+                    Section {
+                        if assistantsExpanded || !query.isEmpty {
+                            if visiblePersonalBots.isEmpty {
+                                Button {
+                                    onCreatePersonalBot()
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(palette.accent)
+                                        Text(query.isEmpty ? "新建你的第一个个人助手" : "没有匹配的个人助手")
+                                            .font(CodegTheme.caption)
+                                            .foregroundStyle(palette.textSecondary)
+                                        Spacer()
                                     }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(CodegButtonStyle())
+                            } else {
+                                ForEach(visiblePersonalBots) { bot in
+                                    personalBotRow(bot)
                                 }
                             }
-                        } header: {
-                            sectionHeader(
-                                title: "助手",
-                                count: enabledAssistants.isEmpty ? nil : enabledAssistants.count,
-                                expanded: assistantsExpanded || !query.isEmpty,
-                                onToggle: { assistantsExpanded.toggle() }
-                            ) {
-                                EmptyView()
+                        }
+                    } header: {
+                        sectionHeader(
+                            title: "助手",
+                            count: visiblePersonalBots.isEmpty ? nil : visiblePersonalBots.count,
+                            expanded: assistantsExpanded || !query.isEmpty,
+                            onToggle: { assistantsExpanded.toggle() }
+                        ) {
+                            HStack(spacing: 2) {
+                                Menu {
+                                    Button {
+                                        showHiddenAssistants.toggle()
+                                    } label: {
+                                        if showHiddenAssistants {
+                                            Label("显示隐藏的助手 (\(hiddenBotCount))", systemImage: "checkmark")
+                                        } else {
+                                            Text("显示隐藏的助手 (\(hiddenBotCount))")
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "line.3.horizontal.decrease")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(showHiddenAssistants ? palette.accent : palette.textSecondary)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("筛选助手")
+
+                                headerIconButton("plus", label: "新建个人助手") {
+                                    onCreatePersonalBot()
+                                }
                             }
                         }
                     }
@@ -579,6 +602,137 @@ struct SidebarDrawerView: View {
         .accessibilityLabel(label)
     }
 
+    // MARK: - Personal Agent Roster Row (Matches Web Screenshot 2)
+
+    private func personalBotRow(_ bot: PersonalAgentRosterEntry) -> some View {
+        let isSelected = isViewingPersonalAgent && selectedPersonalBotId == bot.apiBotId
+        let isWorking = bot.live.work != "idle" && !bot.live.work.isEmpty
+        let previewText: String = {
+            if let last = bot.live.lastLine?.text, !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return CodegPlainText.cleanSummary(last, maxChars: 48)
+            }
+            if !bot.persona.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return CodegPlainText.cleanSummary(bot.persona, maxChars: 48)
+            }
+            return "随时发话，后台自动处理"
+        }()
+        let timeLabel: String = {
+            if let iso = bot.live.lastLine?.at ?? bot.live.lastActivityAt,
+               let date = ChineseTime.parseDate(iso) {
+                if Calendar.current.isDateInToday(date) {
+                    let df = DateFormatter()
+                    df.dateFormat = "HH:mm"
+                    return df.string(from: date)
+                }
+                return compactRelativeTime(iso)
+            }
+            return ""
+        }()
+
+        return Button {
+            onSelectPersonalBot(bot)
+        } label: {
+            HStack(spacing: 10) {
+                PersonalAgentAvatarView(
+                    avatar: bot.avatar,
+                    name: bot.displayName,
+                    isPrimary: bot.isPrimary,
+                    size: 36,
+                    isWorking: isWorking
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(bot.displayName)
+                            .font(.system(size: 14.5, weight: isSelected ? .bold : .semibold))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                        if bot.roster.pinnedAt != nil {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                        if bot.roster.muted {
+                            Image(systemName: "bell.slash.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                        Spacer(minLength: 4)
+                        if isWorking {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                                .scaleEffect(0.75)
+                        } else if !timeLabel.isEmpty {
+                            Text(timeLabel)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(previewText)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if bot.live.unread > 0 {
+                            Text("\(bot.live.unread)")
+                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(palette.accent, in: Capsule())
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? palette.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CodegButtonStyle())
+        .padding(.horizontal, 8)
+        .contextMenu {
+            Button {
+                onSelectPersonalBot(bot)
+            } label: {
+                Label("进入助手对话", systemImage: "bubble.left.and.bubble.right")
+            }
+            Button {
+                let act = bot.roster.pinnedAt == nil ? "pin" : "unpin"
+                Task { await model.actPersonalBotRoster(botId: bot.id, act: act) }
+            } label: {
+                Label(bot.roster.pinnedAt == nil ? "置顶" : "取消置顶", systemImage: bot.roster.pinnedAt == nil ? "pin" : "pin.slash")
+            }
+            Button {
+                let act = bot.roster.muted ? "unmute" : "mute"
+                Task { await model.actPersonalBotRoster(botId: bot.id, act: act) }
+            } label: {
+                Label(bot.roster.muted ? "取消静音" : "静音提醒", systemImage: bot.roster.muted ? "bell" : "bell.slash")
+            }
+            if !bot.isPrimary {
+                Button {
+                    let act = (bot.hidden || bot.roster.hidden) ? "unhide" : "hide"
+                    Task { await model.actPersonalBotRoster(botId: bot.id, act: act) }
+                } label: {
+                    Label((bot.hidden || bot.roster.hidden) ? "取消隐藏" : "隐藏助手", systemImage: (bot.hidden || bot.roster.hidden) ? "eye" : "eye.slash")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    Task { await model.deletePersonalBot(botId: bot.id, deleteWorkdir: false) }
+                } label: {
+                    Label("删除助手", systemImage: "trash")
+                }
+            }
+        }
+    }
+
     // MARK: - Conversation Row (Web/Desktop Compact Style)
 
     private func conversationRow(
@@ -739,36 +893,185 @@ struct SidebarDrawerView: View {
         }
     }
 
-    // MARK: - Footer
+    // MARK: - Inline Server Switcher Popover & Footer
+
+    private var inlineServerMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("已配置服务器")
+                        .font(CodegTheme.caption.weight(.semibold))
+                        .foregroundStyle(palette.text)
+                }
+                Spacer()
+                Text("\(model.displayServers.count) 台")
+                    .font(CodegTheme.micro.monospacedDigit())
+                    .foregroundStyle(palette.textTertiary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(palette.surface, in: Capsule())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider().overlay(palette.border)
+
+            if model.displayServers.isEmpty {
+                Text("还没有配置服务器")
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(model.displayServers) { server in
+                            let isActive = server.id == model.activeServerId
+                            Button {
+                                showServerMenu = false
+                                if !isActive {
+                                    model.select(server.id)
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(isActive ? CodegTheme.phaseColor(model.phase) : palette.textTertiary.opacity(0.4))
+                                        .frame(width: 8, height: 8)
+                                        .shadow(color: isActive ? CodegTheme.phaseColor(model.phase).opacity(0.5) : .clear, radius: 3)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(server.name)
+                                                .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
+                                                .foregroundStyle(palette.text)
+                                                .lineLimit(1)
+                                            if server.pinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: 9))
+                                                    .foregroundStyle(palette.accent)
+                                            }
+                                        }
+                                        Text(compactHost(server.baseURL))
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(palette.textTertiary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    if let ms = (isActive ? (model.serverLatencyMs ?? server.latencyMs) : server.latencyMs) {
+                                        Text("\(ms) ms")
+                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(ms < 150 ? palette.success : (ms < 400 ? palette.warning : palette.destructive))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(palette.surface, in: Capsule())
+                                    }
+
+                                    if isActive {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(palette.accent)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    isActive ? palette.accentSoft : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 220)
+            }
+
+            Divider().overlay(palette.border)
+
+            Button {
+                showServerMenu = false
+                onOpenServers()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("管理与配置服务器")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.text)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+        }
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.borderStrong, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 18, y: 6)
+    }
+
+    private func compactHost(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button(action: onOpenServers) {
+            Button {
+                if showServerMenu {
+                    showServerMenu = false
+                    onOpenServers()
+                } else {
+                    withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                        showServerMenu = true
+                    }
+                }
+            } label: {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(CodegTheme.phaseColor(model.phase))
                         .frame(width: 8, height: 8)
+                        .shadow(color: CodegTheme.phaseColor(model.phase).opacity(0.55), radius: 3)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(model.activeServer?.name ?? "未选择服务器")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.text)
                             .lineLimit(1)
-                        Text(serverSubtitle)
+                        Text(showServerMenu ? "再次点击进入配置菜单" : serverSubtitle)
                             .font(CodegTheme.micro)
-                            .foregroundStyle(palette.textSecondary)
+                            .foregroundStyle(showServerMenu ? palette.accent : palette.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
+                    Image(systemName: "chevron.up")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.textTertiary)
+                        .foregroundStyle(showServerMenu ? palette.accent : palette.textTertiary)
+                        .rotationEffect(.degrees(showServerMenu ? 180 : 0))
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 44)
-                .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    showServerMenu ? palette.accentSoft : palette.surface,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(palette.border, lineWidth: 0.5)
+                        .stroke(showServerMenu ? palette.accent.opacity(0.45) : palette.border, lineWidth: 0.6)
                 )
             }
             .buttonStyle(CodegButtonStyle())

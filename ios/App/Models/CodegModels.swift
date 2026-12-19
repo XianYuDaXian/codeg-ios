@@ -498,6 +498,7 @@ struct LiveSnapshotState: Equatable {
     let folderId: Int?
     let status: String?
     let liveBlocks: [LiveBlock]
+    let liveStartedAtMs: Int64?
     let pendingPermission: PendingPermission?
     let pendingQuestion: PendingQuestion?
     let pendingPlanApproval: PendingPlanApproval?

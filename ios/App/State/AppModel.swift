@@ -23,6 +23,7 @@ final class VoiceUIState: ObservableObject {
     @Published var isStoppingSpeech = false
     @Published var isPolishingSpeech = false
     @Published var speechTranscript = ""
+    @Published var polishedSpeechCandidate: String? = nil
     @Published var isSpeaking = false
     @Published var speakingTurnId: String?
     @Published var speechError: String?
@@ -60,6 +61,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var conversations: [DbConversationSummary] = []
     @Published private(set) var agents: [AcpAgentInfo] = []
     @Published private(set) var assistants: [AssistantInfo] = []
+    @Published private(set) var personalBots: [PersonalAgentRosterEntry] = []
     @Published private(set) var conversationTags: [ConversationTagInfo] = []
     @Published private(set) var ksRulesByAgent: [String: KsRulesResponse] = [:]
     @Published var pendingInsertText: String?
@@ -97,6 +99,8 @@ final class AppModel: ObservableObject {
     @Published var pendingAttachments: [PromptAttachment] = []
     @Published var pendingComposerAction: String?
     @Published var pendingOpenConversationId: Int?
+    @Published var pendingOpenExternalSessionId: String?
+    @Published var pendingOpenNonce = UUID()
 
     // Isolated Voice & TTS state (not @Published on AppModel to avoid full-tree re-renders)
     let voiceUI = VoiceUIState()
@@ -237,6 +241,7 @@ final class AppModel: ObservableObject {
             guard !trimmed.isEmpty else { return }
             if self.isSpeechPolishEnabled, let client = self.client {
                 self.voiceUI.isPolishingSpeech = true
+                self.voiceUI.polishedSpeechCandidate = nil
                 Task { @MainActor [weak self] in
                     defer { self?.voiceUI.isPolishingSpeech = false }
                     var finalText = trimmed
@@ -244,8 +249,9 @@ final class AppModel: ObservableObject {
                        resp.polished,
                        !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finalText = resp.text
-                        if self?.voiceUI.isRecording == false {
-                            self?.voiceUI.speechTranscript = finalText
+                        if islandTarget == nil, self?.voiceUI.isRecording == false {
+                            // Do NOT auto-replace user's streaming transcript; surface an icon button beside mic to apply on tap.
+                            self?.voiceUI.polishedSpeechCandidate = finalText
                         }
                     }
                     if let target = islandTarget {
@@ -418,11 +424,12 @@ final class AppModel: ObservableObject {
             async let conversationList = client.listAllConversations()
             async let agentList = client.listAgents()
             async let assistantList = try? client.assistantList()
+            async let personalBotList = try? client.listPersonalAgentBots()
             async let tagList = try? client.listConversationTags()
             async let health = try? client.healthInfo()
             async let iosCfg = try? client.getIosServerSettings()
-            let (nextFolders, nextConversations, nextAgents, nextAssistants, nextTags, healthInfo, loadedIosCfg) = try await (
-                folderList, conversationList, agentList, assistantList, tagList, health, iosCfg
+            let (nextFolders, nextConversations, nextAgents, nextAssistants, nextPersonalBots, nextTags, healthInfo, loadedIosCfg) = try await (
+                folderList, conversationList, agentList, assistantList, personalBotList, tagList, health, iosCfg
             )
             if Task.isCancelled { return }
             folders = nextFolders
@@ -430,6 +437,9 @@ final class AppModel: ObservableObject {
             agents = nextAgents
             if let nextAssistants {
                 assistants = nextAssistants.sorted { $0.sortOrder < $1.sortOrder }
+            }
+            if let nextPersonalBots {
+                personalBots = nextPersonalBots
             }
             if let nextTags {
                 conversationTags = nextTags
@@ -454,6 +464,12 @@ final class AppModel: ObservableObject {
             }
             phase = .online
             listError = nil
+            if let extId = pendingOpenExternalSessionId,
+               let matched = conversations.first(where: { $0.externalId == extId }) {
+                pendingOpenExternalSessionId = nil
+                pendingOpenConversationId = matched.id
+                pendingOpenNonce = UUID()
+            }
             syncServerDirectoryForShare()
             Task { await loadAgentOptions(agentType: draftAgentType, force: false) }
         } catch is CancellationError {
@@ -607,6 +623,32 @@ final class AppModel: ObservableObject {
         pendingQuoteText = trimmed
     }
 
+    func refreshPersonalBots() async {
+        guard let client else { return }
+        if let list = try? await client.listPersonalAgentBots() {
+            personalBots = list
+        }
+    }
+
+    func actPersonalBotRoster(botId: Int, act: String) async {
+        guard let client else { return }
+        try? await client.actPersonalAgentRoster(botId: botId, act: act)
+        await refreshPersonalBots()
+    }
+
+    @discardableResult
+    func deletePersonalBot(botId: Int, deleteWorkdir: Bool = false) async -> Bool {
+        guard let client else { return false }
+        do {
+            try await client.deletePersonalAgentBot(botId: botId, deleteWorkdir: deleteWorkdir)
+            await refreshPersonalBots()
+            return true
+        } catch {
+            banner = ShellBanner(message: "删除助手失败：\(readable(error))", note: true)
+            return false
+        }
+    }
+
     func openServerFolder(path: String) async -> FolderDetail? {
         guard let client else { return nil }
         do {
@@ -726,6 +768,30 @@ final class AppModel: ObservableObject {
         return "连接正常 · \(ms) ms"
     }
 
+    func probeServer(_ id: UUID) async -> (ok: Bool, latencyMs: Int?, message: String) {
+        guard let server = store.servers.first(where: { $0.id == id }) else {
+            return (false, nil, "找不到服务器")
+        }
+        guard let token = store.token(for: id), !token.isEmpty else {
+            return (false, nil, "未配置访问令牌")
+        }
+        guard let base = normalizeBaseURL(server.baseURL) else {
+            return (false, nil, "地址无效")
+        }
+        let started = Date()
+        let ok = await CodegClient.health(baseURL: base, token: token)
+        guard ok else {
+            return (false, nil, "无法连接或令牌失效")
+        }
+        let ms = max(0, Int(Date().timeIntervalSince(started) * 1000))
+        store.update(id) { $0.latencyMs = ms }
+        servers = store.servers
+        if activeServerId == id {
+            serverLatencyMs = ms
+        }
+        return (true, ms, "在线 · \(ms) ms")
+    }
+
     func makeSession(
         conversation: DbConversationSummary?,
         agentType: String?,
@@ -814,16 +880,39 @@ final class AppModel: ObservableObject {
             Task { await importAttachDeepLink(url) }
             return
         }
-        guard let target = CodegActivityLink.parse(url) else { return }
-        guard let serverId = UUID(uuidString: target.serverId) else { return }
-        if activeServerId != serverId, store.server(serverId) != nil {
-            select(serverId)
+        // Support in-app / markdown session mentions: codeg://session/<conversationId>
+        if url.scheme?.lowercased() == "codeg", url.host?.lowercased() == "session" {
+            let trimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let numeric = Int(trimmed), numeric > 0 {
+                pendingOpenExternalSessionId = nil
+                pendingOpenConversationId = numeric
+                pendingOpenNonce = UUID()
+                return
+            }
         }
+        guard let target = CodegActivityLink.parse(url) else { return }
+        // Set target conversation BEFORE switching server so `.onChange(of: activeServerId)` preserves it!
         if let numeric = Int(target.sessionId), numeric > 0 {
+            pendingOpenExternalSessionId = nil
             pendingOpenConversationId = numeric
+            pendingOpenNonce = UUID()
+        } else if !target.sessionId.isEmpty {
+            if let matched = conversations.first(where: { $0.externalId == target.sessionId }) {
+                pendingOpenExternalSessionId = nil
+                pendingOpenConversationId = matched.id
+                pendingOpenNonce = UUID()
+            } else {
+                pendingOpenExternalSessionId = target.sessionId
+                pendingOpenNonce = UUID()
+            }
         }
         if let action = target.action, !action.isEmpty {
             pendingComposerAction = action
+        }
+        if let serverId = UUID(uuidString: target.serverId),
+           activeServerId != serverId,
+           store.server(serverId) != nil {
+            select(serverId)
         }
     }
 
@@ -939,6 +1028,7 @@ final class AppModel: ObservableObject {
         voiceUI.isStoppingSpeech = false
         voiceUI.isRecording = true
         voiceUI.speechTranscript = ""
+        voiceUI.polishedSpeechCandidate = nil
         keepAlive.setAudioSuspended(true)
         voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
     }
@@ -959,6 +1049,10 @@ final class AppModel: ObservableObject {
 
     func clearSpeechError() {
         voiceUI.speechError = nil
+    }
+
+    func clearPolishedSpeechCandidate() {
+        voiceUI.polishedSpeechCandidate = nil
     }
 
     func speak(_ text: String, turnId: String? = nil) {

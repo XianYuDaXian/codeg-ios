@@ -250,6 +250,230 @@ final class CodegClient {
         try await call("assistant_list")
     }
 
+    // MARK: - Personal Agent (个人助手)
+
+    func listPersonalAgentBots() async throws -> [PersonalAgentRosterEntry] {
+        try await call("personal_agent_bots")
+    }
+
+    func getPersonalAgent(botId: Int?) async throws -> PersonalAgentSnapshot {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_get", args: args)
+    }
+
+    func createPersonalAgentBot(
+        name: String,
+        persona: String?,
+        workAgentType: String?
+    ) async throws -> PABotMade {
+        var draft: [String: Any] = [
+            "name": name,
+            "locale": "zh-CN",
+        ]
+        if let persona, !persona.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draft["persona"] = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let workAgentType, !workAgentType.isEmpty {
+            draft["work"] = [
+                "kind": "config",
+                "config": [
+                    "agent_type": workAgentType,
+                    "options": [String: Any](),
+                ],
+            ]
+        } else {
+            draft["work"] = ["kind": "same_as_brain"]
+        }
+        return try await call("personal_agent_bot_create", args: ["draft": draft])
+    }
+
+    func deletePersonalAgentBot(botId: Int, deleteWorkdir: Bool = false) async throws {
+        try await callVoid("personal_agent_bot_delete", args: [
+            "botId": botId,
+            "options": ["delete_workdir": deleteWorkdir],
+        ])
+    }
+
+    func savePersonalAgent(botId: Int?, name: String? = nil, workInstructions: String? = nil) async throws {
+        var draft: [String: Any] = ["locale": "zh-CN"]
+        if let name { draft["name"] = name }
+        if let workInstructions { draft["work_instructions"] = workInstructions }
+        var args: [String: Any] = ["draft": draft]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_save", args: args)
+    }
+
+    func getPersonalAgentTimeline(botId: Int?, beforeId: Int? = nil, limit: Int = 50) async throws -> PATimelinePage {
+        var args: [String: Any] = ["limit": limit]
+        if let botId { args["botId"] = botId }
+        if let beforeId { args["beforeId"] = beforeId }
+        return try await call("personal_agent_timeline", args: args)
+    }
+
+    func getPersonalAgentTimelineChanges(botId: Int?, after: PATimelineCursor?) async throws -> PATimelineChanges {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        if let after {
+            args["after"] = ["updated_at": after.updatedAt, "id": after.id]
+        }
+        return try await call("personal_agent_timeline_updated_since", args: args)
+    }
+
+    func sendPersonalAgentMessage(
+        botId: Int?,
+        text: String,
+        blocks: [[String: Any]]? = nil,
+        replyTo: Int? = nil
+    ) async throws -> PATimelineRow {
+        var args: [String: Any] = ["text": text]
+        if let botId { args["botId"] = botId }
+        if let blocks, !blocks.isEmpty { args["blocks"] = blocks }
+        if let replyTo { args["replyTo"] = replyTo }
+        return try await call("personal_agent_send", args: args)
+    }
+
+    func cancelPersonalAgent(botId: Int?) async throws {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_cancel", args: args)
+    }
+
+    func stopAllPersonalAgent(botId: Int?) async throws {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_stop_all", args: args)
+    }
+
+    func compactPersonalAgent(botId: Int?) async throws {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_compact", args: args)
+    }
+
+    func newPersonalAgentSession(botId: Int?) async throws {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_new_session", args: args)
+    }
+
+    func keepalivePersonalAgent(botId: Int?) async throws {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_keepalive", args: args)
+    }
+
+    func markSeenPersonalAgent(botId: Int?, upTo: Int) async throws {
+        var args: [String: Any] = ["upTo": upTo]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_mark_seen", args: args)
+    }
+
+    func actPersonalAgentRoster(botId: Int, act: String) async throws {
+        try await callVoid("personal_agent_roster_act", args: [
+            "botId": botId,
+            "act": ["act": act],
+        ])
+    }
+
+    func getPersonalAgentActivity(botId: Int?) async throws -> PAActivityResponse {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_activity", args: args)
+    }
+
+    func getPersonalAgentOutputs(botId: Int?) async throws -> [PAOutputDoc] {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_outputs", args: args)
+    }
+
+    func readPersonalAgentOutput(botId: Int?, path: String) async throws -> String {
+        var args: [String: Any] = ["path": path]
+        if let botId { args["botId"] = botId }
+        let data = try await perform("personal_agent_output_read", args: args)
+        return try JSONDecoder().decode(String.self, from: data)
+    }
+
+    func getPersonalAgentFiles(botId: Int?) async throws -> [PAWorkspaceFile] {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_files", args: args)
+    }
+
+    func savePersonalAgentFile(botId: Int?, name: String, content: String) async throws {
+        var args: [String: Any] = ["name": name, "content": content]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_file_save", args: args)
+    }
+
+    func getPersonalAgentStats(botId: Int?, days: Int = 14) async throws -> PAStatsResponse {
+        var args: [String: Any] = ["days": days]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_stats", args: args)
+    }
+
+    func listPersonalAgentRoutines(botId: Int?) async throws -> [PARoutine] {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_routines", args: args)
+    }
+
+    func savePersonalAgentRoutine(
+        botId: Int?,
+        routineId: Int? = nil,
+        title: String,
+        what: String,
+        cron: String?
+    ) async throws -> PARoutine {
+        var draft: [String: Any] = [
+            "title": title,
+            "what": what,
+            "kind": "check",
+        ]
+        if let cron, !cron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draft["cron"] = cron.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var args: [String: Any] = ["draft": draft]
+        if let botId { args["botId"] = botId }
+        if let routineId { args["routineId"] = routineId }
+        return try await call("personal_agent_routine_save", args: args)
+    }
+
+    func actPersonalAgentRoutine(botId: Int?, routineId: Int, action: String) async throws -> PARoutine {
+        var args: [String: Any] = [
+            "routineId": routineId,
+            "action": action,
+        ]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_routine_act", args: args)
+    }
+
+    func searchPersonalAgentHistory(botId: Int?, query: String) async throws -> PAHistoryResults {
+        var args: [String: Any] = ["query": query]
+        if let botId { args["botId"] = botId }
+        return try await call("personal_agent_history_search", args: args)
+    }
+
+    func actPersonalAgentNotice(botId: Int?, noticeId: Int, action: String, text: String? = nil) async throws -> PATimelineRow {
+        var args: [String: Any] = [
+            "noticeId": noticeId,
+            "action": action,
+        ]
+        if let botId { args["botId"] = botId }
+        if let text { args["text"] = text }
+        return try await call("personal_agent_notice_act", args: args)
+    }
+
+    func respondPersonalAgentPermission(botId: Int?, requestId: String, optionId: String) async throws {
+        var args: [String: Any] = [
+            "requestId": requestId,
+            "optionId": optionId,
+        ]
+        if let botId { args["botId"] = botId }
+        try await callVoid("personal_agent_respond_permission", args: args)
+    }
+
     func sendGrokInteraction(connectionId: String, command: [String: Any]) async throws -> GrokInteractionResult {
         try await call("acp_send_grok_interaction", args: [
             "connectionId": connectionId,

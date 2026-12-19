@@ -614,6 +614,32 @@ struct ComposerBar: View {
 
     @ViewBuilder
     private var trailingButtons: some View {
+        if voiceUI.isPolishingSpeech {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(palette.accent)
+                .frame(width: 36, height: 36)
+                .background(palette.accentSoft, in: Circle())
+                .accessibilityLabel("正在精炼语音文字")
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+        } else if let polished = voiceUI.polishedSpeechCandidate, !polished.isEmpty {
+            Button {
+                applySpeech = false
+                text = speechBase.isEmpty ? polished : (speechBase + polished)
+                model.clearPolishedSpeechCandidate()
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 36, height: 36)
+                    .background(palette.accentSoft, in: Circle())
+                    .overlay(Circle().stroke(palette.accent.opacity(0.45), lineWidth: 0.8))
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("替换为精炼后的语音文字")
+            .transition(.scale(scale: 0.85).combined(with: .opacity))
+        }
+
         if model.isSpeechInputAvailable || voiceUI.isRecording {
             VoiceWaveformButton(isRecording: voiceUI.isRecording, action: toggleMic)
         }
@@ -621,16 +647,11 @@ struct ComposerBar: View {
         if session.isPrompting {
             if canInterject {
                 Button(action: sendInterjection) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperplane.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("插话")
-                            .font(.system(size: 12.5, weight: .semibold))
-                    }
-                    .foregroundStyle(palette.sendForeground)
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
-                    .background(palette.accent, in: Capsule())
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.sendForeground)
+                        .frame(width: 36, height: 36)
+                        .background(palette.accent, in: Circle())
                 }
                 .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("插话发送")
@@ -828,6 +849,7 @@ struct ComposerBar: View {
         guard canSend else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
+        model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""
@@ -842,6 +864,7 @@ struct ComposerBar: View {
         guard canInterject else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
+        model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""

@@ -21,6 +21,7 @@ enum RootSheet: Identifiable {
     case sorter
     case settings
     case folderPicker(startBrowsing: Bool)
+    case newPersonalBot
 
     var id: String {
         switch self {
@@ -29,6 +30,7 @@ enum RootSheet: Identifiable {
         case .settings: return "settings"
         case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
         case .folderPicker(let browsing): return "folder-\(browsing)"
+        case .newPersonalBot: return "new-personal-bot"
         }
     }
 }
@@ -39,6 +41,8 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var activeRoute = ChatRoute(conversationId: nil, agentType: "grok")
+    @State private var isViewingPersonalAgent = false
+    @State private var activePersonalBotId: Int? = nil
     @State private var sheet: RootSheet?
     @State private var didLoad = false
     @State private var leftBackground = false
@@ -66,8 +70,11 @@ struct RootView: View {
             },
             drawer: {
                 SidebarDrawerView(
-                    selectedConversationId: activeRoute.conversationId,
+                    selectedConversationId: isViewingPersonalAgent ? nil : activeRoute.conversationId,
+                    isViewingPersonalAgent: isViewingPersonalAgent,
+                    selectedPersonalBotId: activePersonalBotId,
                     onSelectConversation: { conv in
+                        isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: conv.id,
                             agentType: conv.agentType,
@@ -76,10 +83,12 @@ struct RootView: View {
                         setDrawer(false)
                     },
                     onNewChat: {
+                        isViewingPersonalAgent = false
                         startNewDraftChat()
                         setDrawer(false)
                     },
                     onNewChatMode: {
+                        isViewingPersonalAgent = false
                         model.draftFolderId = nil
                         activeRoute = ChatRoute(
                             conversationId: nil,
@@ -89,6 +98,7 @@ struct RootView: View {
                         setDrawer(false)
                     },
                     onNewConversationInFolder: { folderId in
+                        isViewingPersonalAgent = false
                         model.draftFolderId = folderId
                         activeRoute = ChatRoute(
                             conversationId: nil,
@@ -102,6 +112,7 @@ struct RootView: View {
                         sheet = .folderPicker(startBrowsing: startBrowsing)
                     },
                     onOpenConversationDetails: { conv in
+                        isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: conv.id,
                             agentType: conv.agentType,
@@ -116,6 +127,7 @@ struct RootView: View {
                         setDrawer(false)
                     },
                     onSelectAssistant: { assistant in
+                        isViewingPersonalAgent = false
                         let targetAgent = assistant.agentType.isEmpty ? model.draftAgentType : assistant.agentType
                         model.draftAgentType = targetAgent
                         activeRoute = ChatRoute(
@@ -127,6 +139,15 @@ struct RootView: View {
                             model.queueComposerInsert("[@\(assistant.name)](codeg://bot/\(assistant.uid)) ")
                         }
                         setDrawer(false)
+                    },
+                    onSelectPersonalBot: { bot in
+                        activePersonalBotId = bot.apiBotId
+                        isViewingPersonalAgent = true
+                        setDrawer(false)
+                    },
+                    onCreatePersonalBot: {
+                        setDrawer(false)
+                        sheet = .newPersonalBot
                     },
                     onClose: { setDrawer(false) },
                     onOpenServers: {
@@ -146,13 +167,20 @@ struct RootView: View {
             guard !didLoad else { return }
             didLoad = true
             model.load()
-            activeRoute = ChatRoute(
-                conversationId: nil,
-                agentType: model.draftAgentType,
-                folderId: model.draftFolderId
-            )
+            if !openPending() {
+                activeRoute = ChatRoute(
+                    conversationId: nil,
+                    agentType: model.draftAgentType,
+                    folderId: model.draftFolderId
+                )
+            }
             await model.refresh()
-            if !openPending(), let recent = model.conversations.first {
+            // NEVER overwrite an already-opened notification / Dynamic Island target or Personal Agent view!
+            if !openPending(),
+               activeRoute.conversationId == nil,
+               !isViewingPersonalAgent,
+               model.pendingOpenExternalSessionId == nil,
+               let recent = model.conversations.first {
                 activeRoute = ChatRoute(
                     conversationId: recent.id,
                     agentType: recent.agentType,
@@ -165,9 +193,18 @@ struct RootView: View {
             guard id != nil else { return }
             Task { @MainActor in _ = openPending() }
         }
+        .onChange(of: model.pendingOpenNonce) { _, _ in
+            guard model.pendingOpenConversationId != nil else { return }
+            Task { @MainActor in _ = openPending() }
+        }
         .onChange(of: model.activeServerId) { previous, next in
             guard previous != next else { return }
-            startNewDraftChat()
+            if model.pendingOpenConversationId != nil {
+                _ = openPending()
+            } else if model.pendingOpenExternalSessionId == nil {
+                isViewingPersonalAgent = false
+                startNewDraftChat()
+            }
         }
         .onChange(of: activeRoute) { _, next in
             model.setVisibleConversationId(scenePhase == .active ? next.conversationId : nil)
@@ -211,6 +248,7 @@ struct RootView: View {
                     selectedFolderId: model.draftFolderId,
                     startBrowsing: startBrowsing
                 ) { pickedFolderId in
+                    isViewingPersonalAgent = false
                     model.draftFolderId = pickedFolderId
                     activeRoute = ChatRoute(
                         conversationId: nil,
@@ -218,6 +256,11 @@ struct RootView: View {
                         folderId: pickedFolderId
                     )
                     Task { await model.refresh() }
+                }
+            case .newPersonalBot:
+                NewPersonalBotSheet { createdBotId in
+                    activePersonalBotId = createdBotId
+                    isViewingPersonalAgent = true
                 }
             }
         }
@@ -240,6 +283,28 @@ struct RootView: View {
                         }
                     }
             }
+        } else if isViewingPersonalAgent {
+            PersonalAgentView(
+                botId: activePersonalBotId,
+                auxBridge: auxBridge,
+                onOpenDrawer: { setDrawer(true) },
+                onSwitchBot: { nextId in
+                    activePersonalBotId = nextId
+                    isViewingPersonalAgent = true
+                },
+                onCreateBot: {
+                    sheet = .newPersonalBot
+                },
+                onOpenUnderlyingConversation: { convId in
+                    isViewingPersonalAgent = false
+                    let conv = model.conversations.first { $0.id == convId }
+                    activeRoute = ChatRoute(
+                        conversationId: convId,
+                        agentType: conv?.agentType ?? model.draftAgentType,
+                        folderId: conv?.folderId
+                    )
+                }
+            )
         } else {
             ChatView(
                 route: activeRoute,
@@ -274,6 +339,7 @@ struct RootView: View {
     @discardableResult
     private func openPending() -> Bool {
         guard let id = model.pendingOpenConversationId else { return false }
+        isViewingPersonalAgent = false
         if activeRoute.conversationId == id {
             setDrawer(false)
             model.clearPendingOpen()

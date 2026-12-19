@@ -748,6 +748,11 @@ struct ChatContent: View {
                 }
             }
 
+            LiveTurnStatsBar(
+                session: session,
+                onTapTasks: onOpenAsyncTasks
+            )
+
             ComposerBar(
                 session: session,
                 voiceUI: model.voiceUI,
@@ -816,6 +821,99 @@ private struct AuxPanelNavButton: View {
         }
         .buttonStyle(CodegButtonStyle())
         .accessibilityLabel("打开辅助面板")
+    }
+}
+
+/// Isolated bottom live-turn activity row right above the composer, mirroring Web/Desktop `LiveTurnStats`:
+/// displays ticking elapsed working time ("已工作 X分 Y秒"), edited file count, and active background tasks
+/// without re-rendering ChatView on every 1-second tick.
+private struct LiveTurnStatsBar: View {
+    @ObservedObject var session: ChatSession
+    @Environment(\.codegPalette) private var palette
+    var onTapTasks: () -> Void
+
+    private var runningAsyncCount: Int {
+        session.asyncTasks.filter {
+            let st = $0.state.lowercased()
+            return st == "running" || st == "in_progress" || st == "queued"
+        }.count
+    }
+
+    private var editedFileCount: Int {
+        var paths = Set<String>()
+        for block in session.liveBlocks {
+            guard case .toolCall(let info) = block.kind else { continue }
+            let lower = info.title.lowercased()
+            guard lower.contains("edit") || lower.contains("write") || lower.contains("patch") else { continue }
+            if let raw = info.rawInput,
+               let data = raw.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for key in ["Path", "path", "file_path", "filePath", "TargetFile"] {
+                    if let p = dict[key] as? String, !p.isEmpty {
+                        paths.insert(p)
+                        break
+                    }
+                }
+            }
+        }
+        return paths.count
+    }
+
+    var body: some View {
+        let active = session.isPrompting || runningAsyncCount > 0
+        if active {
+            HStack(spacing: 10) {
+                if session.isPrompting {
+                    let startMs = session.turnStartedAtMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        let elapsedSec = max(0, Int(context.date.timeIntervalSince1970) - Int(startMs / 1000))
+                        HStack(spacing: 4) {
+                            Image(systemName: "timer")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("已工作 \(CodegDurationFormatter.format(seconds: elapsedSec))")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                    }
+
+                    let files = editedFileCount
+                    if files > 0 {
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.textTertiary)
+                        HStack(spacing: 3) {
+                            Image(systemName: "doc.badge.gearshape")
+                                .font(.system(size: 10.5))
+                            Text("\(files) 个文件")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                    }
+                }
+
+                if runningAsyncCount > 0 {
+                    if session.isPrompting {
+                        Text("|")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.borderStrong)
+                    }
+                    Button(action: onTapTasks) {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                                .scaleEffect(0.75)
+                            Text("\(runningAsyncCount) 项后台运行中")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.accent)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+        }
     }
 }
 
