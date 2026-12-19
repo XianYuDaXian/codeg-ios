@@ -74,7 +74,7 @@ struct AuxiliaryPanelOverlay: View {
 
     var body: some View {
         GeometryReader { geo in
-            let panelWidth = min(geo.size.width * 0.90, 410)
+            let panelWidth = min(geo.size.width * 0.94, 440)
             if isMounted, let session {
                 AuxiliaryPanelView(
                     session: session,
@@ -135,7 +135,9 @@ struct AuxiliaryPanelView: View {
     var onClose: () -> Void
 
     @State private var dragOffset: CGFloat = 0
+    @State private var isDraggingHandle = false
     @State private var transitionSettled = false
+    @State private var codeWrapLines = true
 
     // Cached Message Navigation state (never recomputed in body / drag)
     @State private var navSearch = ""
@@ -200,30 +202,69 @@ struct AuxiliaryPanelView: View {
                 .ignoresSafeArea()
                 .onTapGesture(perform: onClose)
 
-            VStack(spacing: 0) {
-                panelHeader
-                tabStrip
-                Divider().overlay(palette.border)
-                tabContent
+            ZStack(alignment: .leading) {
+                VStack(spacing: 0) {
+                    panelHeader
+                    tabStrip
+                    Divider().overlay(palette.border)
+                    tabContent
+                }
+                .padding(.leading, 14)
+
+                // Dedicated thick left-edge vertical drag handle for smooth swipe-to-dismiss
+                ZStack {
+                    Rectangle()
+                        .fill(palette.surface.opacity(0.92))
+                    Capsule()
+                        .fill(isDraggingHandle ? palette.accent : palette.textTertiary.opacity(0.65))
+                        .frame(width: isDraggingHandle ? 6 : 5, height: isDraggingHandle ? 60 : 50)
+                        .animation(.easeOut(duration: 0.14), value: isDraggingHandle)
+                }
+                .frame(width: 14)
+                .frame(maxHeight: .infinity)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(palette.borderStrong).frame(width: 0.6).ignoresSafeArea()
+                }
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(palette.border.opacity(0.6)).frame(width: 0.5).ignoresSafeArea()
+                }
+                .contentShape(Rectangle().inset(by: -8))
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                        .onChanged { value in
+                            if !isDraggingHandle {
+                                isDraggingHandle = true
+                            }
+                            dragOffset = max(0, value.translation.width)
+                        }
+                        .onEnded { value in
+                            isDraggingHandle = false
+                            if dragOffset > panelWidth * 0.24 || value.predictedEndTranslation.width > panelWidth * 0.40 {
+                                onClose()
+                            } else {
+                                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                                    dragOffset = 0
+                                }
+                            }
+                        }
+                )
             }
             .frame(width: panelWidth)
             .frame(maxHeight: .infinity)
             .background(palette.background.ignoresSafeArea())
-            .overlay(alignment: .leading) {
-                Rectangle().fill(palette.borderStrong).frame(width: 0.6).ignoresSafeArea()
-            }
             .offset(x: isPresented ? max(0, dragOffset) : panelWidth)
-            .gesture(
-                DragGesture(minimumDistance: 16)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 22, coordinateSpace: .local)
                     .onChanged { value in
                         // Avoid conflicting with horizontal tab strip scrolling near the top
-                        guard value.startLocation.y > 105 else { return }
-                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
-                        if value.translation.width > 0 {
-                            dragOffset = value.translation.width
+                        guard value.startLocation.y > 110 else { return }
+                        guard abs(value.translation.width) > abs(value.translation.height) * 1.6 else { return }
+                        if value.translation.width > 14 {
+                            dragOffset = value.translation.width - 14
                         }
                     }
                     .onEnded { value in
+                        guard dragOffset > 0 else { return }
                         if dragOffset > panelWidth * 0.28 || value.predictedEndTranslation.width > panelWidth * 0.45 {
                             onClose()
                         } else {
@@ -1220,6 +1261,18 @@ struct AuxiliaryPanelView: View {
                     .accessibilityLabel("在文件树中定位")
                 }
 
+                if previewFileContent != nil && (!isMD || markdownShowSource || previewLineStart != nil) {
+                    Button(codeWrapLines ? "横滚" : "换行") {
+                        codeWrapLines.toggle()
+                    }
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.surface, in: Capsule())
+                    .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                }
+
                 if isMD && previewFileContent != nil {
                     Button(markdownShowSource ? "渲染" : "源码") {
                         markdownShowSource.toggle()
@@ -1372,33 +1425,63 @@ struct AuxiliaryPanelView: View {
     private func codePreviewWithLines(content: String, highlightStart: Int?, highlightEnd: Int?) -> some View {
         let lines = content.components(separatedBy: "\n")
         let endLine = highlightEnd ?? highlightStart
+        let gutterWidth: CGFloat = lines.count >= 1000 ? 34 : (lines.count >= 100 ? 28 : 22)
         return ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        let lineNo = idx + 1
-                        let isHighlighted: Bool = {
-                            guard let s = highlightStart, let e = endLine else { return false }
-                            return lineNo >= s && lineNo <= e
-                        }()
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("\(lineNo)")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(isHighlighted ? palette.accent : palette.textTertiary)
-                                .frame(minWidth: 32, alignment: .trailing)
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(palette.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if codeWrapLines {
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                                let lineNo = idx + 1
+                                let isHighlighted = isLineHighlighted(lineNo, start: highlightStart, end: endLine)
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("\(lineNo)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(isHighlighted ? palette.accent : palette.textTertiary.opacity(0.75))
+                                        .frame(width: gutterWidth, alignment: .trailing)
+                                    Text(line.isEmpty ? " " : line)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(palette.text)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 1.5)
+                                .background(isHighlighted ? palette.accent.opacity(0.18) : Color.clear)
+                                .id("line-\(lineNo)")
+                            }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 1.5)
-                        .background(isHighlighted ? palette.accent.opacity(0.18) : Color.clear)
-                        .id("line-\(lineNo)")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 8)
+                    }
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                                let lineNo = idx + 1
+                                let isHighlighted = isLineHighlighted(lineNo, start: highlightStart, end: endLine)
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("\(lineNo)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(isHighlighted ? palette.accent : palette.textTertiary.opacity(0.75))
+                                        .frame(width: gutterWidth, alignment: .trailing)
+                                    Text(line.isEmpty ? " " : line)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(palette.text)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 1.5)
+                                .frame(minWidth: max(200, panelWidth - 20), alignment: .leading)
+                                .background(isHighlighted ? palette.accent.opacity(0.18) : Color.clear)
+                                .id("line-\(lineNo)")
+                            }
+                        }
+                        .padding(.vertical, 8)
                     }
                 }
-                .padding(.vertical, 10)
             }
             .background(palette.codeBackground)
             .onAppear {
@@ -1410,6 +1493,11 @@ struct AuxiliaryPanelView: View {
                 }
             }
         }
+    }
+
+    private func isLineHighlighted(_ lineNo: Int, start: Int?, end: Int?) -> Bool {
+        guard let s = start, let e = end else { return false }
+        return lineNo >= s && lineNo <= e
     }
 
     private func clearPreviewState() {
@@ -1603,8 +1691,8 @@ struct AuxiliaryPanelView: View {
 
     private func diffViewer(_ raw: String) -> some View {
         let lines = raw.components(separatedBy: "\n")
-        return ScrollView([.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 1) {
+        return ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("（无文本差异或为新增未跟踪文件）")
                         .font(CodegTheme.caption)
@@ -1613,15 +1701,17 @@ struct AuxiliaryPanelView: View {
                 } else {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(line.isEmpty ? " " : line)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(diffLineColor(line))
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 1)
+                            .padding(.vertical, 1.5)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(diffLineBg(line))
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 8)
         }
         .background(palette.codeBackground)

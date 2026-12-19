@@ -377,8 +377,15 @@ struct ChatContent: View {
                                     }
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
                                         VStack(alignment: .trailing, spacing: 8) {
-                                            ForEach(session.pendingUserImages) { img in
-                                                BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                            if session.pendingUserImages.count > 1 {
+                                                PhotoStackView(
+                                                    items: session.pendingUserImages.map {
+                                                        ImagePieceData(id: $0.id, data: nil, rawData: $0.data, mimeType: $0.mimeType, uri: nil)
+                                                    },
+                                                    alignment: .trailing
+                                                )
+                                            } else if let only = session.pendingUserImages.first {
+                                                BlockImage(rawData: only.data, mimeType: only.mimeType)
                                             }
                                             if let pending = session.pendingUserText, !pending.isEmpty {
                                                 UserBubble(text: pending)
@@ -395,8 +402,15 @@ struct ChatContent: View {
                                                 .font(CodegTheme.micro.weight(.semibold))
                                                 .foregroundStyle(palette.accent)
                                                 .padding(.trailing, 4)
-                                            ForEach(item.images) { img in
-                                                BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                            if item.images.count > 1 {
+                                                PhotoStackView(
+                                                    items: item.images.map {
+                                                        ImagePieceData(id: $0.id, data: nil, rawData: $0.data, mimeType: $0.mimeType, uri: nil)
+                                                    },
+                                                    alignment: .trailing
+                                                )
+                                            } else if let only = item.images.first {
+                                                BlockImage(rawData: only.data, mimeType: only.mimeType)
                                             }
                                             if !item.text.isEmpty {
                                                 UserBubble(text: item.text)
@@ -555,12 +569,7 @@ struct ChatContent: View {
     }
 
     private func insertQuotedText(_ excerpt: String) {
-        let lines = excerpt
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: "\n")
-            .map { "> \($0)" }
-            .joined(separator: "\n")
-        model.queueComposerInsert("\(lines)\n\n")
+        model.queueComposerQuote(excerpt)
     }
 
     private func sendQuotedAsk(excerpt: String, question: String) {

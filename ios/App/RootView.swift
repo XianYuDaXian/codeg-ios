@@ -359,18 +359,18 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
             }
         }
         .simultaneousGesture(
-            DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onChanged { value in
                     guard isEnabled, !isAuxOpen() else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    guard abs(dx) > abs(dy) * 1.35 else { return }
+                    guard abs(dx) > abs(dy) * 1.6 else { return }
                     if !isOpen {
-                        guard value.startLocation.x <= 320, dx > 0 else { return }
-                        dragTranslation = min(drawerWidth, dx)
+                        guard value.startLocation.x <= 260, dx > 16 else { return }
+                        dragTranslation = min(drawerWidth, dx - 16)
                     } else {
-                        guard dx < 0 else { return }
-                        dragTranslation = max(-drawerWidth, dx)
+                        guard dx < -12 else { return }
+                        dragTranslation = max(-drawerWidth, dx + 12)
                     }
                 }
                 .onEnded { value in

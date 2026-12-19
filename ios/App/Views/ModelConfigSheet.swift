@@ -328,10 +328,11 @@ struct ModelConfigSheet: View {
     }
 
     private var keysmithSection: some View {
-        let injectOn = liveSession?.keysmithStatus?.inject ?? model.draftKeysmithInject
-        let rewriteOn = liveSession?.keysmithStatus?.rewrite ?? model.draftKeysmithRewrite
+        let injectOn = liveSession?.keysmithStatus?.inject ?? false
+        let rewriteOn = liveSession?.keysmithStatus?.rewrite ?? false
         let canToggleInject = liveSession == nil || liveSession?.isDraft == true
-        let busy = liveSession?.keysmithBusy == true
+        let ready = liveSession == nil || liveSession?.keysmithStatus != nil
+        let busy = !ready || liveSession?.keysmithBusy == true
 
         return VStack(alignment: .leading, spacing: 8) {
             Text("Keysmith (KS)")
@@ -343,7 +344,6 @@ struct ModelConfigSheet: View {
                 Toggle(isOn: Binding(
                     get: { injectOn },
                     set: { next in
-                        model.draftKeysmithInject = next
                         if let live = liveSession {
                             Task { await live.toggleKeysmithInject(next) }
                         }
@@ -368,7 +368,6 @@ struct ModelConfigSheet: View {
                 Toggle(isOn: Binding(
                     get: { rewriteOn },
                     set: { next in
-                        model.draftKeysmithRewrite = next
                         if let live = liveSession {
                             Task { await live.toggleKeysmithRewrite(next) }
                         }

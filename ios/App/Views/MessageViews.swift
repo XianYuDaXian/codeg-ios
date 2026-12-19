@@ -43,12 +43,35 @@ struct ToolPieceData: Identifiable, Equatable {
     }
 }
 
+struct ImagePieceData: Identifiable, Equatable {
+    let id: String
+    let data: String?
+    let rawData: Data?
+    let mimeType: String?
+    let uri: String?
+
+    init(id: String, data: String? = nil, rawData: Data? = nil, mimeType: String? = nil, uri: String? = nil) {
+        self.id = id
+        self.data = data
+        self.rawData = rawData
+        self.mimeType = mimeType
+        self.uri = uri
+    }
+
+    var caption: String {
+        if let mimeType, !mimeType.isEmpty { return mimeType }
+        if let uri, !uri.isEmpty { return uri }
+        return "图片"
+    }
+}
+
 struct TurnPiece: Identifiable {
     enum Body {
         case text(String)
         case thinking(String)
         case toolGroup([ToolPieceData])
         case image(data: String?, mimeType: String?, uri: String?)
+        case imageGroup([ImagePieceData])
         case error(String)
         case plan([PlanEntry])
         case note(String)
@@ -68,6 +91,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
     var used = Set<String>()
     var rawPieces: [TurnPiece] = []
     var pendingTools: [ToolPieceData] = []
+    var pendingImages: [ImagePieceData] = []
 
     func flushTools(_ anchorIndex: Int) {
         guard !pendingTools.isEmpty else { return }
@@ -75,9 +99,20 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         pendingTools.removeAll()
     }
 
+    func flushImages(_ anchorIndex: Int) {
+        guard !pendingImages.isEmpty else { return }
+        if pendingImages.count == 1, let only = pendingImages.first {
+            rawPieces.append(TurnPiece(id: only.id, body: .image(data: only.data, mimeType: only.mimeType, uri: only.uri)))
+        } else {
+            rawPieces.append(TurnPiece(id: "images-\(anchorIndex)-\(pendingImages[0].id)", body: .imageGroup(pendingImages)))
+        }
+        pendingImages.removeAll()
+    }
+
     for (index, block) in blocks.enumerated() {
         switch block {
         case .toolUse(let id, let name, let input, let status):
+            flushImages(index)
             let matched = id.flatMap { results[$0] }
             if let id, !id.isEmpty { used.insert(id) }
             let isErr = matched?.1 ?? (status == "failed")
@@ -104,6 +139,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
                 isError: isErr
             ))
         case .toolResult(let id, let output, let isError):
+            flushImages(index)
             let paired = id.map { used.contains($0) } ?? false
             if !paired {
                 pendingTools.append(ToolPieceData(
@@ -117,31 +153,37 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
             }
         case .text(let text):
             flushTools(index)
+            flushImages(index)
             if !text.isEmpty {
                 rawPieces.append(TurnPiece(id: "text-\(index)", body: .text(text)))
             }
         case .thinking(let text):
             flushTools(index)
+            flushImages(index)
             if !text.isEmpty {
                 rawPieces.append(TurnPiece(id: "think-\(index)", body: .thinking(text)))
             }
         case .image(let data, let mime, let uri):
             flushTools(index)
-            rawPieces.append(TurnPiece(id: "image-\(index)", body: .image(data: data, mimeType: mime, uri: uri)))
+            pendingImages.append(ImagePieceData(id: "image-\(index)", data: data, rawData: nil, mimeType: mime, uri: uri))
         case .turnError(let message):
             flushTools(index)
+            flushImages(index)
             rawPieces.append(TurnPiece(id: "err-\(index)", body: .error(message)))
         case .plan(let entries):
             flushTools(index)
+            flushImages(index)
             rawPieces.append(TurnPiece(id: "plan-\(index)", body: .plan(entries)))
         case .other(let type):
             flushTools(index)
+            flushImages(index)
             if !type.isEmpty {
                 rawPieces.append(TurnPiece(id: "other-\(index)", body: .note(type)))
             }
         }
     }
     flushTools(blocks.count)
+    flushImages(blocks.count)
     return rawPieces
 }
 
@@ -249,6 +291,8 @@ struct TurnView: View {
                 }
             case .image(let data, let mime, let uri):
                 BlockImage(data: data, mimeType: mime, uri: uri)
+            case .imageGroup(let items):
+                PhotoStackView(items: items, alignment: .trailing)
             default:
                 pieceView(piece)
             }
@@ -450,6 +494,8 @@ struct TurnView: View {
             ToolGroupCard(tools: tools)
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
+        case .imageGroup(let items):
+            PhotoStackView(items: items, alignment: .leading)
         case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(CodegTheme.secondary)
@@ -688,6 +734,8 @@ struct TurnStepsCollapseGroup: View {
             ToolGroupCard(tools: tools)
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
+        case .imageGroup(let items):
+            PhotoStackView(items: items, alignment: .leading)
         case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(CodegTheme.secondary)
@@ -1231,50 +1279,55 @@ struct BlockImage: View {
         self.uri = uri
     }
 
-    private var resolvedImage: UIImage? {
+    static func decodeCachedImage(data: String?, rawData: Data?) -> UIImage? {
         if let rawData {
             let key = "raw-\(rawData.count)-\(rawData.prefix(32).base64EncodedString())" as NSString
-            if let cached = Self.decodedCache.object(forKey: key) { return cached }
+            if let cached = decodedCache.object(forKey: key) { return cached }
             if let image = UIImage(data: rawData) {
-                Self.decodedCache.setObject(image, forKey: key)
+                decodedCache.setObject(image, forKey: key)
                 return image
             }
         }
         if let raw = data, !raw.isEmpty {
             let key = "b64-\(raw.count)-\(raw.prefix(48))" as NSString
-            if let cached = Self.decodedCache.object(forKey: key) { return cached }
+            if let cached = decodedCache.object(forKey: key) { return cached }
             if let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
-                Self.decodedCache.setObject(image, forKey: key)
+                decodedCache.setObject(image, forKey: key)
                 return image
             }
         }
         return nil
     }
 
+    private var resolvedImage: UIImage? {
+        Self.decodeCachedImage(data: data, rawData: rawData)
+    }
+
     var body: some View {
         if let image = resolvedImage {
-            Button {
-                showFullscreen = true
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 260, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(palette.borderStrong, lineWidth: 0.5)
-                    )
-            }
-            .buttonStyle(CodegButtonStyle())
-            .fullScreenCover(isPresented: $showFullscreen) {
-                ImageAttachmentLightbox(
-                    image: image,
-                    title: caption,
-                    onEditImage: nil,
-                    onClose: { showFullscreen = false }
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 260, maxHeight: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(palette.borderStrong, lineWidth: 0.5)
                 )
-            }
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .highPriorityGesture(
+                    TapGesture().onEnded {
+                        showFullscreen = true
+                    }
+                )
+                .fullScreenCover(isPresented: $showFullscreen) {
+                    ImageAttachmentLightbox(
+                        image: image,
+                        title: caption,
+                        onEditImage: nil,
+                        onClose: { showFullscreen = false }
+                    )
+                }
         } else {
             Label(caption, systemImage: "photo")
                 .font(CodegTheme.secondary)
@@ -1287,5 +1340,177 @@ struct BlockImage: View {
         if let mimeType, !mimeType.isEmpty { return mimeType }
         if let uri, !uri.isEmpty { return uri }
         return "图片"
+    }
+}
+
+/// Physical stacked photo deck for turns with 2+ images; tapping opens a full-screen
+/// swipeable gallery where each photo supports pinch-to-zoom and direct thumbnail selection.
+struct PhotoStackView: View {
+    @Environment(\.codegPalette) private var palette
+    let items: [ImagePieceData]
+    var alignment: HorizontalAlignment = .trailing
+
+    @State private var showGallery = false
+
+    private var decodedPhotos: [(item: ImagePieceData, image: UIImage)] {
+        items.compactMap { item in
+            guard let img = BlockImage.decodeCachedImage(data: item.data, rawData: item.rawData) else { return nil }
+            return (item, img)
+        }
+    }
+
+    var body: some View {
+        let photos = decodedPhotos
+        if photos.isEmpty {
+            Label("\(items.count) 张图片", systemImage: "photo.on.rectangle.angled")
+                .font(CodegTheme.secondary)
+                .foregroundStyle(palette.textSecondary)
+        } else if photos.count == 1, let only = photos.first {
+            BlockImage(data: only.item.data, rawData: only.item.rawData, mimeType: only.item.mimeType, uri: only.item.uri)
+        } else {
+            let previewSlice = Array(photos.prefix(3))
+            ZStack {
+                ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
+                    let angle: Double = idx == 0 ? 0 : (idx == 1 ? 5.0 : -6.0)
+                    let xOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? 10 : -11)
+                    let yOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? -4 : -7)
+                    let scale: CGFloat = idx == 0 ? 1.0 : (idx == 1 ? 0.95 : 0.90)
+
+                    Image(uiImage: entry.image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 210, height: 170)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(idx == 0 ? palette.borderStrong : palette.border, lineWidth: idx == 0 ? 1.0 : 0.7)
+                        )
+                        .shadow(color: .black.opacity(idx == 0 ? 0.28 : 0.16), radius: idx == 0 ? 8 : 4, y: idx == 0 ? 4 : 2)
+                        .scaleEffect(scale)
+                        .rotationEffect(.degrees(angle))
+                        .offset(x: xOff, y: yOff)
+                }
+
+                // Count badge pinned to bottom-right of the front card
+                HStack(spacing: 4) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("\(photos.count) 张")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.68), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.5))
+                .frame(width: 210, height: 170, alignment: .bottomTrailing)
+                .padding(10)
+            }
+            .frame(width: 236, height: 192)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                TapGesture().onEnded {
+                    showGallery = true
+                }
+            )
+            .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
+            .fullScreenCover(isPresented: $showGallery) {
+                ImageGalleryLightbox(
+                    images: photos.map(\.image),
+                    titles: photos.map(\.item.caption),
+                    onClose: { showGallery = false }
+                )
+            }
+        }
+    }
+}
+
+/// Full-screen paged photo gallery with per-photo multi-finger pinch zoom and bottom thumbnail strip.
+struct ImageGalleryLightbox: View {
+    let images: [UIImage]
+    let titles: [String]
+    var onClose: () -> Void
+
+    @State private var currentIndex = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            TabView(selection: $currentIndex) {
+                ForEach(Array(images.enumerated()), id: \.offset) { idx, image in
+                    ZoomableImageScrollView(image: image)
+                        .ignoresSafeArea()
+                        .tag(idx)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
+
+            VStack {
+                HStack(spacing: 12) {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+
+                    Spacer()
+
+                    Text("\(min(currentIndex + 1, images.count)) / \(images.count)")
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.14), in: Capsule())
+
+                    Spacer()
+
+                    Color.clear.frame(width: 38, height: 38)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+
+                Spacer()
+
+                if images.count > 1 {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(images.enumerated()), id: \.offset) { idx, img in
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            currentIndex = idx
+                                        }
+                                    } label: {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 48, height: 48)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.25), lineWidth: idx == currentIndex ? 2 : 0.7)
+                                            )
+                                            .opacity(idx == currentIndex ? 1.0 : 0.58)
+                                    }
+                                    .id(idx)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                        .background(.black.opacity(0.52))
+                        .onChange(of: currentIndex) { _, next in
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(next, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

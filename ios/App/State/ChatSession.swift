@@ -178,10 +178,11 @@ final class ChatSession: ObservableObject {
             if let rew = initialKeysmithRewrite {
                 merged["codeg.keysmith.rewrite"] = rew ? "true" : "false"
             }
-            self.keysmithStatus = KeysmithSessionStatus(
-                inject: initialKeysmithInject ?? false,
-                rewrite: initialKeysmithRewrite ?? false
-            )
+            // Leave `keysmithStatus` nil until the server responds to `keysmith_session`
+            // so the UI never displays a stale/fake enabled state before real server confirmation.
+            if let inj = initialKeysmithInject, let rew = initialKeysmithRewrite {
+                self.keysmithStatus = KeysmithSessionStatus(inject: inj, rewrite: rew)
+            }
         }
         self.preferredConfigValues = merged
         self.modes = initialModes
@@ -516,8 +517,12 @@ final class ChatSession: ObservableObject {
                 hasOpened = false
                 lastAppliedSeq = 0
                 await connect()
+                if let newCid = connectionIdValue {
+                    await refreshKeysmithStatus(connectionId: newCid)
+                }
+            } else {
+                keysmithStatus = KeysmithSessionStatus(inject: enabled, rewrite: currentRewrite)
             }
-            keysmithStatus = KeysmithSessionStatus(inject: enabled, rewrite: currentRewrite)
         } catch {
             noticeMessage = "切换 KS 提示词失败：\(readable(error))"
         }

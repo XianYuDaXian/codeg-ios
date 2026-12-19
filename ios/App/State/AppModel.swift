@@ -63,6 +63,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var conversationTags: [ConversationTagInfo] = []
     @Published private(set) var ksRulesByAgent: [String: KsRulesResponse] = [:]
     @Published var pendingInsertText: String?
+    @Published var pendingQuoteText: String?
     @Published var pendingOpenAuxOverview = false
     @Published private(set) var isLoadingList = false
     @Published private(set) var listError: String?
@@ -600,6 +601,12 @@ final class AppModel: ObservableObject {
         pendingInsertText = snippet
     }
 
+    func queueComposerQuote(_ excerpt: String) {
+        let trimmed = excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingQuoteText = trimmed
+    }
+
     func openServerFolder(path: String) async -> FolderDetail? {
         guard let client else { return nil }
         do {
@@ -737,8 +744,8 @@ final class AppModel: ObservableObject {
                 agentDisplayName: agentDisplayName(conversation.agentType),
                 conversation: conversation,
                 folder: folder,
-                initialKeysmithInject: draftKeysmithInject,
-                initialKeysmithRewrite: draftKeysmithRewrite
+                initialKeysmithInject: nil,
+                initialKeysmithRewrite: nil
             )
         } else {
             let agent = agentType ?? draftAgentType
@@ -756,8 +763,8 @@ final class AppModel: ObservableObject {
                 preferredConfigValues: draftConfigValues,
                 initialModes: cached?.modes,
                 initialConfigOptions: cached?.configOptions ?? [],
-                initialKeysmithInject: draftKeysmithInject,
-                initialKeysmithRewrite: draftKeysmithRewrite
+                initialKeysmithInject: nil,
+                initialKeysmithRewrite: nil
             )
         }
         session.onConversationChanged = { [weak self] in

@@ -1,6 +1,13 @@
 import AVFoundation
 import Foundation
 
+/// Single shared serial queue for all `AVAudioSession` / `AVAudioEngine` / `AVAudioPlayer`
+/// hardware mutations across `AudioGraph` and `BackgroundKeepAlive`, preventing category races
+/// and main-thread UI stalls.
+enum CodegAudioHardwareQueue {
+    static let shared = DispatchQueue(label: "com.codeg.audio.hardware", qos: .userInitiated)
+}
+
 /// Shared audio controller: `AVAudioEngine` for 24 kHz mic capture + dedicated `AVAudioPlayer` for MP3 TTS playback.
 /// Separating TTS playback onto `AVAudioPlayer` avoids CoreAudio 561145187 (`!rec`) & format conflicts on iOS.
 final class AudioGraph: NSObject, AVAudioPlayerDelegate {
@@ -9,11 +16,9 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     private var ttsPlayer: AVAudioPlayer?
     private let pump = PCMPump()
     private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
-    private let hardwareQueue = DispatchQueue(label: "com.codeg.audio.hardware", qos: .userInitiated)
+    private let hardwareQueue = CodegAudioHardwareQueue.shared
 
     private var activated = false
-    private var activeCategory: AVAudioSession.Category?
-    private var activeMode: AVAudioSession.Mode?
     private var capturing = false
     private var keepEngine = false
     private var playerPaused = false
@@ -57,12 +62,16 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
         mode: AVAudioSession.Mode,
         options: AVAudioSession.CategoryOptions
     ) throws {
-        if activated && activeCategory == category && activeMode == mode {
-            return
-        }
+        // Always inspect the live AVAudioSession category & mode (another subsystem like
+        // BackgroundKeepAlive may have switched the shared session to `.playback`).
+        let needsCategory = session.category != category || session.mode != mode
         do {
-            try session.setCategory(category, mode: mode, options: options)
-            try session.setActive(true)
+            if needsCategory {
+                try session.setCategory(category, mode: mode, options: options)
+            }
+            if !activated || needsCategory {
+                try session.setActive(true)
+            }
         } catch {
             // CoreAudio error 561145187 (`!rec`) / category conflict recovery:
             // cleanly deactivate any stale session (e.g. BackgroundKeepAlive or prior playback) and retry once.
@@ -71,8 +80,6 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
             try session.setActive(true)
         }
         activated = true
-        activeCategory = category
-        activeMode = mode
     }
 
     func activateAsync() async throws {
@@ -180,6 +187,8 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
         capturing = false
         let tail = pump.flush()
         engine.stop()
+        engine.reset()
+        pump.reset()
         return tail
     }
 
@@ -309,27 +318,40 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     func shutdown() {
         capturing = false
         keepEngine = false
+        let wasActivated = activated
         activated = false
-        activeCategory = nil
-        activeMode = nil
         ttsPlayer?.delegate = nil
         ttsPlayer?.stop()
         ttsPlayer = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        engine.reset()
         pump.reset()
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
         observers.removeAll()
-        if activated {
+        if wasActivated {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            activated = false
         }
     }
 
     private func prepareInput() throws -> AVAudioFormat {
-        let hardware = engine.inputNode.outputFormat(forBus: 0)
+        guard session.isInputAvailable else {
+            throw AudioGraphError.inputFormat
+        }
+        // Reset stale engine node topology if stopped so inputNode reads the live hardware route format
+        if !engine.isRunning {
+            engine.reset()
+        }
+        let inputNode = engine.inputNode
+        var hardware = inputNode.inputFormat(forBus: 0)
+        if hardware.sampleRate <= 0 || hardware.channelCount == 0 {
+            // Re-assert audio session once if hardware route just woke up
+            try? session.setActive(true)
+            engine.reset()
+            hardware = engine.inputNode.inputFormat(forBus: 0)
+        }
         guard hardware.sampleRate > 0, hardware.channelCount > 0 else {
             throw AudioGraphError.inputFormat
         }
@@ -337,8 +359,10 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
         pump.onChunk = { [weak self] data in
             self?.onChunk?(data)
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: hardware) { [weak self] buffer, _ in
+        inputNode.removeTap(onBus: 0)
+        // Passing `format: nil` tells AVAudioEngine to use the live bus format and prevents
+        // uncaught ObjC NSException format-mismatch crashes on repeated recording starts.
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
             self?.pump.consume(buffer)
         }
         return hardware
@@ -367,30 +391,39 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
         observers.append(center.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: session,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.applyRoute()
+            self?.hardwareQueue.async {
+                guard let self, self.capturing else { return }
+                self.applyRoute()
+            }
         })
         observers.append(center.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: session,
-            queue: .main
+            queue: nil
         ) { [weak self] note in
-            self?.handleInterruption(note)
+            self?.hardwareQueue.async {
+                self?.handleInterruption(note)
+            }
         })
         observers.append(center.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: session,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.onMediaReset?()
+            self?.hardwareQueue.async {
+                self?.onMediaReset?()
+            }
         })
         observers.append(center.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.rebuildCaptureIfNeeded()
+            self?.hardwareQueue.async {
+                self?.rebuildCaptureIfNeeded()
+            }
         })
     }
 
@@ -473,6 +506,10 @@ final class PCMPump: @unchecked Sendable {
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0, buffer.format.sampleRate > 0, buffer.format.channelCount > 0 else { return }
+        if sourceFormat != buffer.format || converter == nil {
+            try? prepare(from: buffer.format)
+        }
         guard let converter else { return }
         let ratio = targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32

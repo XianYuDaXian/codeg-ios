@@ -17,6 +17,7 @@ struct ComposerBar: View {
     @State private var isInputFocused = false
     @State private var inputHeight: CGFloat = 34
     @State private var text = ""
+    @State private var quotedText: String?
     @State private var attachments: [PromptAttachment] = []
     @State private var showAttachSheet = false
     @State private var showPhotoPicker = false
@@ -135,6 +136,11 @@ struct ComposerBar: View {
 
             // Floating Island Input Card
             VStack(alignment: .leading, spacing: 8) {
+                if let quoted = quotedText, !quoted.isEmpty {
+                    quotedReplyBanner(quoted)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
                 if !attachments.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -232,6 +238,7 @@ struct ComposerBar: View {
             absorbPendingAttachments()
             handlePendingComposerAction()
             absorbPendingInsertText()
+            absorbPendingQuoteText()
             if session.isKeysmithEligible {
                 Task { await model.loadKsRules(for: session.agentType) }
             }
@@ -244,6 +251,9 @@ struct ComposerBar: View {
         }
         .onChange(of: model.pendingInsertText) { _, _ in
             absorbPendingInsertText()
+        }
+        .onChange(of: model.pendingQuoteText) { _, _ in
+            absorbPendingQuoteText()
         }
         .onChange(of: text) { _, _ in
             if activeMentionQuery != nil {
@@ -335,13 +345,12 @@ struct ComposerBar: View {
                     .buttonStyle(CodegButtonStyle())
                 }
 
-                // Keysmith (KS) quick switches for Grok & Codex
+                // Keysmith (KS) quick switches for Grok & Codex (always reflect live server status)
                 if session.isKeysmithEligible {
                     if session.isDraft {
-                        let injectOn = session.keysmithStatus?.inject ?? model.draftKeysmithInject
+                        let injectOn = session.keysmithStatus?.inject ?? false
                         Button {
                             let next = !injectOn
-                            model.draftKeysmithInject = next
                             Task { await session.toggleKeysmithInject(next) }
                         } label: {
                             HStack(spacing: 5) {
@@ -357,15 +366,15 @@ struct ComposerBar: View {
                             .frame(height: 30)
                             .background(injectOn ? palette.accentSoft : palette.elevated, in: Capsule())
                             .overlay(Capsule().stroke(injectOn ? Color.clear : palette.border, lineWidth: 0.5))
+                            .opacity(session.keysmithStatus == nil ? 0.55 : 1.0)
                         }
                         .buttonStyle(CodegButtonStyle())
-                        .disabled(session.keysmithBusy)
+                        .disabled(session.keysmithStatus == nil || session.keysmithBusy)
                     }
 
-                    let rewriteOn = session.keysmithStatus?.rewrite ?? model.draftKeysmithRewrite
+                    let rewriteOn = session.keysmithStatus?.rewrite ?? false
                     Button {
                         let next = !rewriteOn
-                        model.draftKeysmithRewrite = next
                         Task {
                             await session.toggleKeysmithRewrite(next)
                             if next {
@@ -386,9 +395,10 @@ struct ComposerBar: View {
                         .frame(height: 30)
                         .background(rewriteOn ? palette.accentSoft : palette.elevated, in: Capsule())
                         .overlay(Capsule().stroke(rewriteOn ? Color.clear : palette.border, lineWidth: 0.5))
+                        .opacity(session.keysmithStatus == nil ? 0.55 : 1.0)
                     }
                     .buttonStyle(CodegButtonStyle())
-                    .disabled(session.keysmithBusy)
+                    .disabled(session.keysmithStatus == nil || session.keysmithBusy)
                 }
 
                 // Side Question ("旁问") & Goal ("目标") quick buttons
@@ -456,7 +466,7 @@ struct ComposerBar: View {
 
     private var activeKsHits: [KsRewriteHit] {
         guard session.isKeysmithEligible else { return [] }
-        let rewriteOn = session.keysmithStatus?.rewrite ?? model.draftKeysmithRewrite
+        let rewriteOn = session.keysmithStatus?.rewrite ?? false
         guard rewriteOn, !text.isEmpty else { return [] }
         return model.matchingKsHits(for: text, agentType: session.agentType)
     }
@@ -479,6 +489,74 @@ struct ComposerBar: View {
         } else {
             text += " " + snippet
         }
+    }
+
+    private func absorbPendingQuoteText() {
+        guard let excerpt = model.pendingQuoteText, !excerpt.isEmpty else { return }
+        model.pendingQuoteText = nil
+        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+            quotedText = excerpt
+        }
+        isInputFocused = true
+    }
+
+    private func quotedReplyBanner(_ excerpt: String) -> some View {
+        let preview = CodegPlainText.cleanSummary(excerpt, maxChars: 140)
+        return HStack(alignment: .top, spacing: 8) {
+            Capsule()
+                .fill(palette.accent)
+                .frame(width: 3)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("引用内容")
+                        .font(CodegTheme.micro.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                Text(preview.isEmpty ? excerpt : preview)
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    quotedText = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(palette.surfaceHover, in: Circle())
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("移除引用")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.6)
+        )
+    }
+
+    private func composePayloadWithQuote(_ body: String) -> String {
+        guard let quoted = quotedText?.trimmingCharacters(in: .whitespacesAndNewlines), !quoted.isEmpty else {
+            return body
+        }
+        let formattedQuote = quoted
+            .components(separatedBy: "\n")
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return body.isEmpty ? formattedQuote : "\(formattedQuote)\n\n\(body)"
     }
 
     private func loadMentionResourcesIfNeeded() async {
@@ -693,11 +771,11 @@ struct ComposerBar: View {
     }
 
     private var canSend: Bool {
-        session.isConnected && uploadCount == 0 && !session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty)
+        session.isConnected && uploadCount == 0 && !session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty || quotedText != nil)
     }
 
     private var canInterject: Bool {
-        session.isConnected && uploadCount == 0 && session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty)
+        session.isConnected && uploadCount == 0 && session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty || quotedText != nil)
     }
 
     private func absorbPendingAttachments() {
@@ -750,9 +828,10 @@ struct ComposerBar: View {
         guard canSend else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
-        let body = trimmed
+        let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""
+        quotedText = nil
         attachments = []
         speechBase = ""
         isInputFocused = false
@@ -763,9 +842,10 @@ struct ComposerBar: View {
         guard canInterject else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
-        let body = trimmed
+        let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""
+        quotedText = nil
         attachments = []
         speechBase = ""
         isInputFocused = false

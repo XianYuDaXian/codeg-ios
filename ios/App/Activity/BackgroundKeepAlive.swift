@@ -23,7 +23,7 @@ final class BackgroundKeepAlive {
     private var suspendedForAudio = false
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var player: AVAudioPlayer?
-    private let audioQueue = DispatchQueue(label: "com.codeg.keepalive.audio", qos: .utility)
+    private let audioQueue = CodegAudioHardwareQueue.shared
 
     init() {
         if UserDefaults.standard.object(forKey: Self.storageKey) == nil {
