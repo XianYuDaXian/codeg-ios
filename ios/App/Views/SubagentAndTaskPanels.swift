@@ -186,31 +186,35 @@ struct AsyncTaskOutputSheet: View {
                     .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(task.description.isEmpty ? "后台任务" : task.description)
+                    Text(task.description.isEmpty ? task.name : task.description)
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(palette.text)
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 8) {
-                        Text(statusLabel(task.status))
+                        Text(statusLabel(task.state))
                             .font(CodegTheme.micro.weight(.semibold))
                             .foregroundStyle(statusColor(task))
-                        if let elapsed = task.elapsedMs, elapsed > 0 {
-                            Text(formatDuration(elapsed))
+                        Text(task.typeBadge)
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textTertiary)
+                        if let phase = task.phase, !phase.isEmpty {
+                            Text(phase)
                                 .font(CodegTheme.micro)
                                 .foregroundStyle(palette.textTertiary)
+                                .lineLimit(1)
                         }
-                        if let taskType = task.taskType, !taskType.isEmpty {
-                            Text(taskType)
-                                .font(CodegTheme.micro)
-                                .foregroundStyle(palette.textTertiary)
+                        if let code = task.exitCode {
+                            Text("exit \(code)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(code == 0 ? palette.textTertiary : palette.destructive)
                         }
                     }
                 }
 
                 Spacer(minLength: 4)
 
-                if task.isRunning {
+                if task.isRunning && task.canStop {
                     Button {
                         Task { await session.stopAsyncTask(task.taskId) }
                     } label: {
@@ -310,10 +314,10 @@ struct AsyncTaskOutputSheet: View {
     private func statusIcon(_ task: AsyncTaskRecord) -> some View {
         if task.isRunning {
             ProgressView().controlSize(.small).tint(palette.accent)
-        } else if task.status == "failed" {
+        } else if task.state == "failed" {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(palette.destructive)
-        } else if task.status == "stopped" || task.status == "cancelled" {
+        } else if task.state == "stopped" || task.state == "cancelled" {
             Image(systemName: "stop.circle.fill")
                 .foregroundStyle(palette.textTertiary)
         } else {
@@ -334,15 +338,9 @@ struct AsyncTaskOutputSheet: View {
 
     private func statusColor(_ task: AsyncTaskRecord) -> Color {
         if task.isRunning { return palette.accent }
-        if task.status == "failed" { return palette.destructive }
-        if task.status == "stopped" || task.status == "cancelled" { return palette.textTertiary }
+        if task.state == "failed" { return palette.destructive }
+        if task.state == "stopped" || task.state == "cancelled" { return palette.textTertiary }
         return palette.success
-    }
-
-    private func formatDuration(_ ms: Int64) -> String {
-        let secs = ms / 1000
-        if secs < 60 { return "\(secs)s" }
-        return "\(secs / 60)m \(secs % 60)s"
     }
 }
 

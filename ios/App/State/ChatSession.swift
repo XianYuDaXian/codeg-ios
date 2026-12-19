@@ -209,7 +209,7 @@ final class ChatSession: ObservableObject {
             let label = (child.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
                 ?? "\(child.agentType.capitalized) 子会话 #\(child.id)"
             let status: String
-            switch child.status.lowercased() {
+            switch (child.status ?? "").lowercased() {
             case "running", "in_progress", "prompting":
                 status = isPrompting ? "running" : "completed"
             case "failed", "error":
@@ -251,7 +251,7 @@ final class ChatSession: ObservableObject {
         do {
             try await client.stopAsyncTask(connectionId: cid, taskId: taskId)
             if let idx = asyncTasks.firstIndex(where: { $0.taskId == taskId }) {
-                asyncTasks[idx].status = "stopped"
+                asyncTasks[idx].state = "stopped"
             }
         } catch {
             noticeMessage = "停止后台任务失败：\(readable(error))"
@@ -916,35 +916,38 @@ final class ChatSession: ObservableObject {
 
     private func applyAsyncTaskDelta(_ delta: AsyncTaskDeltaPayload) {
         if let idx = asyncTasks.firstIndex(where: { $0.taskId == delta.taskId }) {
-            if let toolCallId = delta.toolCallId { asyncTasks[idx].toolCallId = toolCallId }
-            if let description = delta.description, !description.isEmpty { asyncTasks[idx].description = description }
+            if let name = delta.name, !name.isEmpty { asyncTasks[idx].name = name }
             if let taskType = delta.taskType, !taskType.isEmpty { asyncTasks[idx].taskType = taskType }
-            if let status = delta.status, !status.isEmpty { asyncTasks[idx].status = status }
+            if let description = delta.description, !description.isEmpty { asyncTasks[idx].description = description }
+            if let state = delta.state, !state.isEmpty { asyncTasks[idx].state = state }
             if let summary = delta.summary, !summary.isEmpty { asyncTasks[idx].summary = summary }
+            if let lastTool = delta.lastToolName, !lastTool.isEmpty { asyncTasks[idx].lastToolName = lastTool }
             if let path = delta.outputFilePath, !path.isEmpty { asyncTasks[idx].outputFilePath = path }
+            if let toolCallId = delta.toolCallId { asyncTasks[idx].toolCallId = toolCallId }
+            if let phase = delta.phase, !phase.isEmpty { asyncTasks[idx].phase = phase }
+            if let currentAgent = delta.currentAgent, !currentAgent.isEmpty { asyncTasks[idx].currentAgent = currentAgent }
+            if let exitCode = delta.exitCode { asyncTasks[idx].exitCode = exitCode }
             if let tail = delta.outputTail, !tail.isEmpty { asyncTasks[idx].outputTail = tail }
-            if let started = delta.startedAtMs { asyncTasks[idx].startedAtMs = started }
-            if let updated = delta.updatedAtMs { asyncTasks[idx].updatedAtMs = updated }
-            if let elapsed = delta.elapsedMs { asyncTasks[idx].elapsedMs = elapsed }
-            if let uses = delta.toolUses { asyncTasks[idx].toolUses = uses }
-            if let tokens = delta.tokens { asyncTasks[idx].tokens = tokens }
+            if let canStop = delta.canStop { asyncTasks[idx].canStop = canStop }
+            if let childSessionId = delta.childSessionId { asyncTasks[idx].childSessionId = childSessionId }
             return
         }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         asyncTasks.append(AsyncTaskRecord(
             taskId: delta.taskId,
-            toolCallId: delta.toolCallId,
-            description: delta.description ?? delta.summary ?? "后台任务",
-            taskType: delta.taskType,
-            status: delta.status ?? "running",
+            name: delta.name ?? delta.description ?? "后台任务",
+            taskType: delta.taskType ?? "task",
+            description: delta.description ?? delta.summary ?? delta.name ?? "后台任务",
+            state: delta.state ?? "running",
             summary: delta.summary,
+            lastToolName: delta.lastToolName,
             outputFilePath: delta.outputFilePath,
+            toolCallId: delta.toolCallId,
+            phase: delta.phase,
+            currentAgent: delta.currentAgent,
+            exitCode: delta.exitCode,
             outputTail: delta.outputTail,
-            startedAtMs: delta.startedAtMs ?? nowMs,
-            updatedAtMs: delta.updatedAtMs ?? nowMs,
-            elapsedMs: delta.elapsedMs,
-            toolUses: delta.toolUses,
-            tokens: delta.tokens
+            canStop: delta.canStop ?? true,
+            childSessionId: delta.childSessionId
         ))
     }
 
