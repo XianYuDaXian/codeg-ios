@@ -277,7 +277,7 @@ for (const needle of ["macos-15", "Xcode_16.4", "ios/scripts/check-ios-config.mj
 if (workflow.includes("action-gh-release") || workflow.includes("gh release")) fail("workflow publishes a release")
 
 const packager = read(join(ios, "scripts", "build-ipa.sh"))
-for (const needle of ["CODE_SIGNING_ALLOWED=NO", "generic/platform=iOS", "Codeg-unsigned.ipa", "Payload", "xcodegen"]) {
+for (const needle of ["CODE_SIGNING_ALLOWED=NO", "generic/platform=iOS", "Codeg-unsigned.ipa", "Payload", "xcodegen", "ldid -S"]) {
   if (!packager.includes(needle)) fail(`build script missing ${needle}`)
 }
 if (packager.includes("\r")) fail("build-ipa.sh contains CR")

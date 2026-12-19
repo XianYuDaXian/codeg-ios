@@ -93,6 +93,34 @@ require_arm64() {
   esac
 }
 
+ensure_ldid() {
+  if command -v ldid >/dev/null 2>&1; then
+    return
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    brew install ldid
+  fi
+  if ! command -v ldid >/dev/null 2>&1; then
+    echo "ldid is required to embed the App Group entitlements" >&2
+    exit 1
+  fi
+}
+
+# TrollStore / TrollStore Lite keep the entitlements carried by the binary's
+# ad-hoc signature. Embed the App Group so the app and both extensions can
+# share the inbox container without an Apple-signed provisioning profile.
+embed_entitlements() {
+  local binary="$1"
+  local entitlements="$2"
+  xattr -cr "$binary" 2>/dev/null || true
+  ldid -S"$entitlements" "$binary"
+  if ! ldid -e "$binary" | grep -q "group.app.codeg.mobile"; then
+    echo "entitlement missing after ldid: $binary" >&2
+    exit 1
+  fi
+  echo "signed with App Group: $binary"
+}
+
 node "$IOS/scripts/check-ios-config.mjs"
 select_xcode
 ensure_xcodegen
@@ -161,6 +189,16 @@ for uti in public.item public.data public.content public.file-url public.image p
   esac
 done
 
+ENTITLEMENTS="$IOS/Supporting/AppGroup.entitlements"
+if [[ ! -f "$ENTITLEMENTS" ]]; then
+  echo "missing $ENTITLEMENTS" >&2
+  exit 1
+fi
+ensure_ldid
+embed_entitlements "$APP/Codeg" "$ENTITLEMENTS"
+embed_entitlements "$APP/PlugIns/CodegShare.appex/CodegShare" "$ENTITLEMENTS"
+embed_entitlements "$APP/PlugIns/CodegWidget.appex/CodegWidget" "$ENTITLEMENTS"
+
 export COPYFILE_DISABLE=1
 rm -rf "$IPA_DIR/stage"
 mkdir -p "$IPA_DIR/stage/Payload"
@@ -179,6 +217,7 @@ shasum -a 256 "$IPA" | tee "$IPA.sha256"
   echo "configuration=$CONFIGURATION"
   echo "bundle=app.codeg.mobile"
   echo "group=group.app.codeg.mobile"
+  echo "entitlements=ldid:group.app.codeg.mobile"
   echo "sha256=$(cut -d' ' -f1 "$IPA.sha256")"
 } | tee "$IPA_DIR/build-info.txt"
 

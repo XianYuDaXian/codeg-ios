@@ -2,11 +2,12 @@ import SwiftUI
 
 @main
 struct CodegApp: App {
-    @StateObject private var shell = CodegWebController()
+    @StateObject private var model = AppModel()
 
     var body: some Scene {
         WindowGroup {
-            RootView(shell: shell)
+            RootView()
+                .environmentObject(model)
         }
     }
 }

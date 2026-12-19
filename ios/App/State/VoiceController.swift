@@ -1,0 +1,127 @@
+import Foundation
+
+/// Dictation and TTS for the active server. Wraps `AudioCoordinator` and
+/// routes its emit events to the callbacks AppModel observes.
+@MainActor
+final class VoiceController {
+    var onTranscriptDelta: ((String) -> Void)?
+    var onFinal: ((String) -> Void)?
+    var onState: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private(set) var isRecording = false
+
+    private var audio: AudioCoordinator?
+    private var boundServerId: UUID?
+
+    init() {}
+
+    func start(server: CodegServer, token: String, sessionId: String?) {
+        _ = token
+        guard !server.speechURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            isRecording = false
+            onError?("未配置语音服务器地址")
+            return
+        }
+        let coordinator = coordinator(for: server)
+        isRecording = true
+        coordinator.handle(
+            "speech.start",
+            id: UUID().uuidString,
+            payload: speechPayload(server, sessionId: sessionId)
+        )
+    }
+
+    func stop() {
+        guard let audio else {
+            isRecording = false
+            return
+        }
+        audio.handle("speech.stop", id: UUID().uuidString, payload: [:])
+    }
+
+    func cancel() {
+        isRecording = false
+        audio?.handle("speech.cancel", id: UUID().uuidString, payload: [:])
+    }
+
+    func speak(text: String, server: CodegServer, token: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !server.speechURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            onError?("未配置语音服务器地址")
+            return
+        }
+        let coordinator = coordinator(for: server)
+        coordinator.handle(
+            "tts.play",
+            id: UUID().uuidString,
+            payload: [
+                "serverId": server.id.uuidString,
+                "baseURL": server.baseURL,
+                "speechURL": server.speechURL,
+                "token": token,
+                "text": trimmed,
+            ]
+        )
+    }
+
+    func stopSpeaking() {
+        audio?.handle("tts.stop", id: UUID().uuidString, payload: [:])
+    }
+
+    func reset() {
+        audio?.reset()
+        audio = nil
+        boundServerId = nil
+        isRecording = false
+        AudioBridge.current = nil
+    }
+
+    private func coordinator(for server: CodegServer) -> AudioCoordinator {
+        if boundServerId != server.id {
+            audio?.reset()
+            audio = nil
+            boundServerId = server.id
+        }
+        if let audio { return audio }
+        let created = AudioCoordinator(emit: { [weak self] type, _, payload in
+            self?.route(type: type, payload: payload)
+        })
+        audio = created
+        AudioBridge.current = created
+        return created
+    }
+
+    private func speechPayload(_ server: CodegServer, sessionId: String?) -> [String: Any] {
+        [
+            "serverId": server.id.uuidString,
+            "baseURL": server.baseURL,
+            "speechURL": server.speechURL,
+            "sessionId": sessionId ?? "",
+        ]
+    }
+
+    private func route(type: String, payload: [String: Any]) {
+        switch type {
+        case Bridge.speechDelta:
+            if let delta = payload["delta"] as? String {
+                onTranscriptDelta?(delta)
+            }
+        case Bridge.speechFinal:
+            isRecording = false
+            onFinal?((payload["text"] as? String) ?? "")
+        case Bridge.speechCancel:
+            isRecording = false
+        case Bridge.ttsState:
+            if let state = payload["state"] as? String {
+                onState?(state)
+            }
+        case Bridge.error:
+            isRecording = false
+            onError?((payload["message"] as? String) ?? "语音出错")
+        default:
+            break
+        }
+    }
+}

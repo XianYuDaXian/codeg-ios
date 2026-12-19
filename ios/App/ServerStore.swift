@@ -28,6 +28,7 @@ struct ServerDraft {
     var baseURL: String
     var speechURL: String
     var pinned: Bool
+    var token: String = ""
 }
 
 private struct ServerFile: Codable {

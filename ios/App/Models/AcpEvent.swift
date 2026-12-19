@@ -1,0 +1,355 @@
+import Foundation
+
+enum AcpEvent: Equatable {
+    case contentDelta(text: String, parentToolUseId: String?)
+    case thinking(text: String, parentToolUseId: String?)
+    case toolCall(ToolCallInfo)
+    case toolCallUpdate(
+        toolCallId: String,
+        title: String?,
+        status: String?,
+        content: String?,
+        rawInput: String?,
+        rawOutput: String?,
+        append: Bool
+    )
+    case permissionRequest(PendingPermission)
+    case permissionResolved(requestId: String)
+    case questionRequest(PendingQuestion)
+    case questionResolved(questionId: String)
+    case planApprovalRequest(PendingPlanApproval)
+    case planApprovalResolved(approvalId: String)
+    case turnComplete(sessionId: String?, stopReason: String?)
+    case sessionStarted(sessionId: String)
+    case conversationLinked(conversationId: Int, folderId: Int?)
+    case userMessage(PendingUserMessage)
+    case error(message: String, code: String?)
+    case statusChanged(status: String)
+    case planUpdate([PlanEntry])
+    case unknown(String)
+
+    static func parse(_ raw: [String: Any]) -> AcpEvent {
+        let type = CodegJSONRead.string(raw["type"]) ?? ""
+        switch type {
+        case "content_delta":
+            return .contentDelta(
+                text: CodegJSONRead.string(raw["text"]) ?? "",
+                parentToolUseId: CodegJSONRead.string(raw["parent_tool_use_id"])
+            )
+        case "thinking":
+            return .thinking(
+                text: CodegJSONRead.string(raw["text"]) ?? "",
+                parentToolUseId: CodegJSONRead.string(raw["parent_tool_use_id"])
+            )
+        case "tool_call":
+            return .toolCall(CodegJSONRead.toolCall(raw))
+        case "tool_call_update":
+            return .toolCallUpdate(
+                toolCallId: CodegJSONRead.string(raw["tool_call_id"]) ?? "",
+                title: CodegJSONRead.string(raw["title"]),
+                status: CodegJSONRead.string(raw["status"]),
+                content: CodegJSONRead.string(raw["content"]),
+                rawInput: CodegJSONRead.stringify(raw["raw_input"]),
+                rawOutput: CodegJSONRead.stringify(raw["raw_output"]),
+                append: CodegJSONRead.bool(raw["raw_output_append"]) ?? false
+            )
+        case "permission_request":
+            let tool = CodegJSONRead.object(raw["tool_call"])
+            let options = CodegJSONRead.array(raw["options"]).compactMap(CodegJSONRead.permissionOption)
+            return .permissionRequest(PendingPermission(
+                requestId: CodegJSONRead.string(raw["request_id"]) ?? "",
+                toolCallTitle: CodegJSONRead.string(tool["title"]),
+                options: options,
+                queued: CodegJSONRead.int(raw["queued"])
+            ))
+        case "permission_resolved":
+            return .permissionResolved(requestId: CodegJSONRead.string(raw["request_id"]) ?? "")
+        case "question_request":
+            let questions = CodegJSONRead.array(raw["questions"]).compactMap(CodegJSONRead.question)
+            return .questionRequest(PendingQuestion(
+                questionId: CodegJSONRead.string(raw["question_id"]) ?? "",
+                questions: questions
+            ))
+        case "question_resolved":
+            return .questionResolved(questionId: CodegJSONRead.string(raw["question_id"]) ?? "")
+        case "plan_approval_request":
+            return .planApprovalRequest(PendingPlanApproval(
+                approvalId: CodegJSONRead.string(raw["approval_id"]) ?? "",
+                toolCallId: CodegJSONRead.string(raw["tool_call_id"]),
+                planMarkdown: CodegJSONRead.string(raw["plan_markdown"]) ?? ""
+            ))
+        case "plan_approval_resolved":
+            return .planApprovalResolved(approvalId: CodegJSONRead.string(raw["approval_id"]) ?? "")
+        case "turn_complete":
+            return .turnComplete(
+                sessionId: CodegJSONRead.string(raw["session_id"]),
+                stopReason: CodegJSONRead.string(raw["stop_reason"])
+            )
+        case "session_started":
+            return .sessionStarted(sessionId: CodegJSONRead.string(raw["session_id"]) ?? "")
+        case "conversation_linked":
+            return .conversationLinked(
+                conversationId: CodegJSONRead.int(raw["conversation_id"]) ?? 0,
+                folderId: CodegJSONRead.int(raw["folder_id"])
+            )
+        case "user_message":
+            let blocks = CodegJSONRead.array(raw["blocks"]).compactMap(CodegJSONRead.userBlock)
+            return .userMessage(PendingUserMessage(
+                messageId: CodegJSONRead.string(raw["message_id"]) ?? "",
+                blocks: blocks
+            ))
+        case "error":
+            return .error(
+                message: CodegJSONRead.string(raw["message"]) ?? "",
+                code: CodegJSONRead.string(raw["code"])
+            )
+        case "status_changed":
+            return .statusChanged(status: CodegJSONRead.string(raw["status"]) ?? "")
+        case "plan_update":
+            return .planUpdate(CodegJSONRead.array(raw["entries"]).compactMap(CodegJSONRead.planEntry))
+        default:
+            return .unknown(type)
+        }
+    }
+}
+
+enum CodegSnapshotParser {
+    static func parse(_ raw: [String: Any], eventSeq: Int) -> LiveSnapshotState {
+        let tools = CodegJSONRead.array(raw["active_tool_calls"]).compactMap(CodegJSONRead.snapshotTool)
+        var toolsById: [String: ToolCallInfo] = [:]
+        for tool in tools {
+            toolsById[tool.id] = tool
+        }
+        let live = CodegJSONRead.object(raw["live_message"])
+        var blocks = CodegJSONRead.liveBlocks(CodegJSONRead.array(live["content"]), toolsById: toolsById)
+        if blocks.isEmpty {
+            blocks = tools.map { LiveBlock(id: $0.id, kind: .toolCall($0)) }
+        }
+        return LiveSnapshotState(
+            conversationId: CodegJSONRead.int(raw["conversation_id"]),
+            folderId: CodegJSONRead.int(raw["folder_id"]),
+            status: CodegJSONRead.string(raw["status"]),
+            liveBlocks: blocks,
+            pendingPermission: CodegJSONRead.pendingPermission(raw["pending_permission"]),
+            pendingQuestion: CodegJSONRead.pendingQuestion(raw["pending_question"]),
+            pendingPlanApproval: CodegJSONRead.pendingPlan(raw["pending_plan_approval"]),
+            pendingUserMessage: CodegJSONRead.pendingUser(raw["pending_user_message"]),
+            eventSeq: eventSeq
+        )
+    }
+}
+
+enum CodegJSONRead {
+    static func string(_ value: Any?) -> String? {
+        if value is NSNull { return nil }
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber, !isBool(number) { return number.stringValue }
+        return nil
+    }
+
+    static func int(_ value: Any?) -> Int? {
+        if value is NSNull { return nil }
+        if let number = value as? NSNumber, !isBool(number) { return number.intValue }
+        if let text = value as? String { return Int(text) }
+        return nil
+    }
+
+    static func bool(_ value: Any?) -> Bool? {
+        if value == nil || value is NSNull { return nil }
+        if let number = value as? NSNumber {
+            return isBool(number) ? number.boolValue : nil
+        }
+        if let flag = value as? Bool { return flag }
+        return nil
+    }
+
+    static func object(_ value: Any?) -> [String: Any] {
+        if value is NSNull { return [:] }
+        if let dict = value as? [String: Any] { return dict }
+        guard let dict = value as? NSDictionary else { return [:] }
+        var out: [String: Any] = [:]
+        for (key, item) in dict {
+            if let key = key as? String { out[key] = item }
+        }
+        return out
+    }
+
+    static func array(_ value: Any?) -> [Any] {
+        if value is NSNull { return [] }
+        if let list = value as? [Any] { return list }
+        if let list = value as? NSArray { return list.map { $0 } }
+        return []
+    }
+
+    static func toolCall(_ raw: [String: Any]) -> ToolCallInfo {
+        ToolCallInfo(
+            id: string(raw["tool_call_id"]) ?? "",
+            title: string(raw["title"]) ?? "",
+            kind: string(raw["kind"]) ?? "",
+            status: string(raw["status"]) ?? "",
+            content: string(raw["content"]),
+            rawInput: stringify(raw["raw_input"]),
+            rawOutput: stringify(raw["raw_output"]),
+            isError: string(raw["status"]) == "failed"
+        )
+    }
+
+    static func permissionOption(_ value: Any) -> PromptPermissionOption? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return PromptPermissionOption(
+            optionId: string(raw["option_id"]) ?? "",
+            name: string(raw["name"]) ?? "",
+            kind: string(raw["kind"]) ?? ""
+        )
+    }
+
+    static func question(_ value: Any) -> QuestionSpec? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        let options = array(raw["options"]).compactMap { item -> QuestionOption? in
+            let option = object(item)
+            guard !option.isEmpty else { return nil }
+            return QuestionOption(label: string(option["label"]) ?? "", description: string(option["description"]))
+        }
+        return QuestionSpec(
+            id: string(raw["id"]) ?? "",
+            question: string(raw["question"]) ?? "",
+            header: string(raw["header"]),
+            multiSelect: bool(raw["multi_select"]) ?? false,
+            options: options,
+            isSecret: bool(raw["is_secret"])
+        )
+    }
+
+    static func planEntry(_ value: Any) -> PlanEntry? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return PlanEntry(
+            content: string(raw["content"]) ?? "",
+            priority: string(raw["priority"]),
+            status: string(raw["status"])
+        )
+    }
+
+    static func userBlock(_ value: Any) -> PendingUserBlock? {
+        let raw = object(value)
+        switch string(raw["type"]) {
+        case "text":
+            return .text(string(raw["text"]) ?? "")
+        case "image":
+            return .image(data: string(raw["data"]) ?? "", mimeType: string(raw["mime_type"]) ?? "")
+        default:
+            return nil
+        }
+    }
+
+    static func snapshotTool(_ value: Any) -> ToolCallInfo? {
+        let raw = object(value)
+        guard let id = string(raw["id"]), !id.isEmpty else { return nil }
+        let output = object(raw["output"])
+        let kind = string(output["kind"])
+        return ToolCallInfo(
+            id: id,
+            title: string(raw["label"]) ?? "",
+            kind: string(raw["kind"]) ?? "",
+            status: string(raw["status"]) ?? "",
+            content: string(raw["content"]),
+            rawInput: stringify(raw["input"]),
+            rawOutput: stringify(raw["output"]),
+            isError: kind == "error"
+        )
+    }
+
+    static func liveBlocks(_ content: [Any], toolsById: [String: ToolCallInfo]) -> [LiveBlock] {
+        var blocks: [LiveBlock] = []
+        for (index, item) in content.enumerated() {
+            let raw = object(item)
+            switch string(raw["kind"]) {
+            case "text":
+                blocks.append(LiveBlock(id: "text-\(index)", kind: .text(string(raw["text"]) ?? "")))
+            case "thinking":
+                blocks.append(LiveBlock(id: "thinking-\(index)", kind: .thinking(string(raw["text"]) ?? "")))
+            case "tool_call_ref":
+                let id = string(raw["tool_call_id"]) ?? ""
+                let tool = toolsById[id] ?? ToolCallInfo(id: id)
+                blocks.append(LiveBlock(id: id.isEmpty ? "tool-\(index)" : id, kind: .toolCall(tool)))
+            case "plan":
+                let entries = array(raw["entries"]).compactMap(planEntry)
+                blocks.append(LiveBlock(id: "plan-\(index)", kind: .plan(entries)))
+            default:
+                break
+            }
+        }
+        return blocks
+    }
+
+    static func pendingPermission(_ value: Any?) -> PendingPermission? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        let tool = object(raw["tool_call"])
+        return PendingPermission(
+            requestId: string(raw["request_id"]) ?? "",
+            toolCallTitle: string(tool["title"]),
+            options: array(raw["options"]).compactMap(permissionOption),
+            queued: int(raw["queued"])
+        )
+    }
+
+    static func pendingQuestion(_ value: Any?) -> PendingQuestion? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return PendingQuestion(
+            questionId: string(raw["question_id"]) ?? "",
+            questions: array(raw["questions"]).compactMap(question)
+        )
+    }
+
+    static func pendingPlan(_ value: Any?) -> PendingPlanApproval? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return PendingPlanApproval(
+            approvalId: string(raw["approval_id"]) ?? "",
+            toolCallId: string(raw["tool_call_id"]),
+            planMarkdown: string(raw["plan_markdown"]) ?? ""
+        )
+    }
+
+    static func pendingUser(_ value: Any?) -> PendingUserMessage? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return PendingUserMessage(
+            messageId: string(raw["message_id"]) ?? "",
+            blocks: array(raw["blocks"]).compactMap(userBlock)
+        )
+    }
+
+    static func stringify(_ value: Any?) -> String? {
+        if value == nil || value is NSNull { return nil }
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber, isBool(number) { return number.boolValue ? "true" : "false" }
+        if let number = value as? NSNumber { return number.stringValue }
+        let object: Any
+        if let dict = value as? [String: Any] {
+            object = dict
+        } else if let list = value as? [Any] {
+            object = list
+        } else if let dict = value as? NSDictionary {
+            object = dict
+        } else if let list = value as? NSArray {
+            object = list
+        } else {
+            return String(describing: value)
+        }
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return String(describing: value)
+        }
+        return text
+    }
+
+    private static func isBool(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+}

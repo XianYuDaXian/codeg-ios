@@ -24,6 +24,10 @@ settings:
     GENERATE_INFOPLIST_FILE: "NO"
     SUPPORTS_MACCATALYST: "NO"
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
+packages:
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui
+    from: "2.4.1"
 targets:
   Codeg:
     type: application
@@ -42,6 +46,7 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
     dependencies:
+      - package: MarkdownUI
       - target: CodegShare
         embed: true
         codeSign: false
