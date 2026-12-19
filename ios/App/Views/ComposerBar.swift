@@ -663,15 +663,16 @@ struct ComposerBar: View {
 
         if session.isPrompting {
             if canInterject {
+                let willQueue = !session.supportsImageInterjection && !attachments.isEmpty
                 Button(action: sendInterjection) {
-                    Image(systemName: "paperplane.fill")
+                    Image(systemName: willQueue ? "clock.arrow.circlepath" : "paperplane.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.sendForeground)
                         .frame(width: 36, height: 36)
                         .background(palette.accent, in: Circle())
                 }
                 .buttonStyle(CodegButtonStyle())
-                .accessibilityLabel("插话发送")
+                .accessibilityLabel(willQueue ? "加入排队发送" : "插话发送")
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
 

@@ -130,12 +130,23 @@ struct PABotLive: Decodable, Equatable {
     let work: String
     let unread: Int
     let connected: Bool
+    let expiresAt: String?
     let lastLine: PABotLastLine?
     let lastActivityAt: String?
+
+    /// Mirrors Web `roster-order.ts`: only `"busy"` (and not past `expires_at`) is actively working.
+    var isBusy: Bool {
+        guard work == "busy" else { return false }
+        if let expiresAt, let expiry = ChineseTime.parseDate(expiresAt), expiry <= Date() {
+            return false
+        }
+        return true
+    }
 
     enum CodingKeys: String, CodingKey {
         case botId = "bot_id"
         case work, unread, connected
+        case expiresAt = "expires_at"
         case lastLine = "last_line"
         case lastActivityAt = "last_activity_at"
     }
@@ -146,6 +157,7 @@ struct PABotLive: Decodable, Equatable {
         work = (try? c.decode(String.self, forKey: .work)) ?? "idle"
         unread = (try? c.decode(Int.self, forKey: .unread)) ?? 0
         connected = (try? c.decode(Bool.self, forKey: .connected)) ?? false
+        expiresAt = try? c.decode(String.self, forKey: .expiresAt)
         lastLine = try? c.decode(PABotLastLine.self, forKey: .lastLine)
         lastActivityAt = try? c.decode(String.self, forKey: .lastActivityAt)
     }
@@ -447,6 +459,11 @@ struct PersonalAgentSnapshot: Decodable, Equatable {
 
 // MARK: - Timeline Rows
 
+struct PATurnAt: Decodable, Equatable {
+    let reply: Int
+    let n: Int
+}
+
 struct PATimelineRow: Decodable, Identifiable, Equatable {
     let id: Int
     let segmentId: Int?
@@ -458,6 +475,7 @@ struct PATimelineRow: Decodable, Identifiable, Equatable {
     let dispatchId: Int?
     let refId: String?
     let replyTo: Int?
+    let turnAt: PATurnAt?
     let readAt: String?
     let seenAt: String?
     let createdAt: String
@@ -471,6 +489,7 @@ struct PATimelineRow: Decodable, Identifiable, Equatable {
         case dispatchId = "dispatch_id"
         case refId = "ref_id"
         case replyTo = "reply_to"
+        case turnAt = "turn_at"
         case readAt = "read_at"
         case seenAt = "seen_at"
         case createdAt = "created_at"
@@ -489,6 +508,7 @@ struct PATimelineRow: Decodable, Identifiable, Equatable {
         dispatchId = try? c.decode(Int.self, forKey: .dispatchId)
         refId = try? c.decode(String.self, forKey: .refId)
         replyTo = try? c.decode(Int.self, forKey: .replyTo)
+        turnAt = try? c.decode(PATurnAt.self, forKey: .turnAt)
         readAt = try? c.decode(String.self, forKey: .readAt)
         seenAt = try? c.decode(String.self, forKey: .seenAt)
         createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""

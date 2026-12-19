@@ -83,6 +83,7 @@ final class PersonalAgentSession: ObservableObject {
 
     @Published private(set) var snapshot: PersonalAgentSnapshot?
     @Published private(set) var rows: [PATimelineRow] = []
+    @Published private(set) var dispatchesById: [Int: PADispatchInfo] = [:]
     @Published private(set) var hasOlder = false
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingOlder = false
@@ -158,6 +159,7 @@ final class PersonalAgentSession: ObservableObject {
             hasOlder = page.hasOlder
             updateCursor(from: rows)
             markLatestSeenIfNeeded()
+            await refreshDispatchesForRows(force: true)
         } catch is CancellationError {
             return
         } catch {
@@ -378,6 +380,7 @@ final class PersonalAgentSession: ObservableObject {
             Task {
                 await refreshSnapshotOnly()
                 await syncTimelineChanges()
+                await refreshDispatchesForRows(force: true)
                 onBotsChanged?()
             }
         default:
@@ -454,6 +457,34 @@ final class PersonalAgentSession: ObservableObject {
         }
         rows = map.values.sorted { $0.id < $1.id }
         updateCursor(from: rows)
+        Task { [weak self] in
+            await self?.refreshDispatchesForRows(force: false)
+        }
+    }
+
+    func refreshDispatchesForRows(force: Bool = false) async {
+        let allIds = Set(rows.compactMap { row -> Int? in
+            if let did = row.dispatchId, did > 0 { return did }
+            if let did = row.data?["dispatch_id"]?.intValue, did > 0 { return did }
+            return nil
+        })
+        guard !allIds.isEmpty else { return }
+        let wantIds: [Int]
+        if force {
+            wantIds = Array(allIds)
+        } else {
+            wantIds = allIds.filter { id in
+                guard let existing = dispatchesById[id] else { return true }
+                let st = existing.state.lowercased()
+                return st == "queued" || st == "running" || st == "in_progress" || st == "waiting_input"
+            }
+        }
+        guard !wantIds.isEmpty else { return }
+        if let list = try? await client.getPersonalAgentDispatches(botId: botId, ids: wantIds), !stopped {
+            var next = dispatchesById
+            for d in list { next[d.id] = d }
+            dispatchesById = next
+        }
     }
 
     private func updateCursor(from list: [PATimelineRow]) {
@@ -500,6 +531,7 @@ struct PersonalAgentView: View {
     @State private var replyToRow: PATimelineRow?
     @State private var selectingTextItem: ShareTextItem?
     @State private var shareTextItem: ShareTextItem?
+    @State private var previewSessionRequest: PASessionPreviewRequest?
 
     private var currentBotEntry: PersonalAgentRosterEntry? {
         if let botId {
@@ -524,7 +556,11 @@ struct PersonalAgentView: View {
                     botEntry: currentBotEntry,
                     onOpenUnderlyingConversation: { convId in
                         auxController.close()
-                        onOpenUnderlyingConversation(convId)
+                        previewSessionRequest = PASessionPreviewRequest(
+                            conversationId: convId,
+                            title: nil,
+                            agentType: nil
+                        )
                     },
                     onDeletedBot: {
                         auxController.close()
@@ -571,6 +607,17 @@ struct PersonalAgentView: View {
         }
         .sheet(item: $shareTextItem) { item in
             ShareActivitySheet(text: item.text)
+        }
+        .sheet(item: $previewSessionRequest) { req in
+            PersonalAgentSessionPreviewSheet(
+                conversationId: req.conversationId,
+                initialTitle: req.title,
+                initialAgentType: req.agentType,
+                onEnterConversation: { convId in
+                    previewSessionRequest = nil
+                    onOpenUnderlyingConversation(convId)
+                }
+            )
         }
     }
 
@@ -699,7 +746,13 @@ struct PersonalAgentView: View {
                 scrollTargetRowId: $scrollTargetRowId,
                 onSelectText: { text in selectingTextItem = ShareTextItem(text: text) },
                 onShareText: { text in shareTextItem = ShareTextItem(text: text) },
-                onOpenConversation: onOpenUnderlyingConversation
+                onOpenConversation: { convId, title, agentType in
+                    previewSessionRequest = PASessionPreviewRequest(
+                        conversationId: convId,
+                        title: title,
+                        agentType: agentType
+                    )
+                }
             )
         } else {
             VStack(spacing: 10) {
@@ -746,7 +799,7 @@ private struct PersonalAgentContent: View {
     @Binding var scrollTargetRowId: Int?
     var onSelectText: (String) -> Void
     var onShareText: (String) -> Void
-    var onOpenConversation: (Int) -> Void
+    var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
@@ -754,23 +807,52 @@ private struct PersonalAgentContent: View {
     private enum DisplayEntry: Identifiable {
         case time(key: String, label: String)
         case row(PATimelineRow)
+        case replySegment(key: String, replyRow: PATimelineRow, text: String, isConclusion: Bool, isStreaming: Bool)
         case ruleGroup(rule: String, rows: [PATimelineRow])
 
         var id: String {
             switch self {
             case .time(let key, _): return key
             case .row(let row): return "row-\(row.id)"
+            case .replySegment(let key, _, _, _, _): return key
             case .ruleGroup(let rule, let rows): return "rule-\(rule)-\(rows.first?.id ?? 0)"
             }
         }
+    }
+
+    /// Dispatch IDs that already have a `result` row in the timeline (guarantees completed dispatches never spin).
+    private var completedDispatchStates: [Int: String] {
+        var map: [Int: String] = [:]
+        for row in session.rows where row.kind == "result" {
+            if let did = row.dispatchId ?? row.data?["dispatch_id"]?.intValue {
+                let st = row.data?["state"]?.stringValue ?? row.status ?? "completed"
+                map[did] = st
+            }
+        }
+        return map
+    }
+
+    private var dispatchConversationIds: [Int: Int] {
+        var map: [Int: Int] = [:]
+        for (id, d) in session.dispatchesById {
+            if let cid = d.conversationId, cid > 0 { map[id] = cid }
+        }
+        for row in session.rows where row.kind == "dispatch" || row.kind == "result" {
+            if let did = row.dispatchId ?? row.data?["dispatch_id"]?.intValue,
+               let cid = row.data?["conversation_id"]?.intValue, cid > 0 {
+                map[did] = cid
+            }
+        }
+        return map
     }
 
     private var displayEntries: [DisplayEntry] {
         // Mirror Web `message-items.ts`:
         // 1. Never render `marker` rows in chat timeline (run log only).
         // 2. Hide discarded / `[[silent]]` replies.
-        // 3. Group consecutive `notice` rule rows of the same `rule` into ONE card ("改动还没提交 · N 条").
-        // 4. Insert centered time labels (e.g. "05:47") when > 5 min gap between items.
+        // 3. Interleave `dispatch` / `result` / child rows into their parent `reply`'s text runs using `turn_at`!
+        // 4. Group consecutive `notice` rule rows of the same `rule` into ONE card ("改动还没提交 · N 条").
+        // 5. Insert centered time labels (e.g. "05:47") when > 5 min gap between items.
         let filtered: [PATimelineRow] = session.rows.filter { row in
             if row.kind == "marker" { return false }
             if row.kind == "reply" {
@@ -780,7 +862,6 @@ private struct PersonalAgentContent: View {
                 let isLiveRunning = (state == "running") || (session.liveReplyRowId == row.id)
                 if trimmed == "[[silent]]" { return false }
                 if trimmed.isEmpty && !isLiveRunning {
-                    // Check if `data.texts` has text
                     let hasDataTexts = (row.data?["texts"]?.arrayValue?.isEmpty == false)
                     if !hasDataTexts { return false }
                 }
@@ -788,52 +869,198 @@ private struct PersonalAgentContent: View {
             return true
         }
 
-        // Group consecutive same-rule notices
-        enum RawGroup {
-            case single(PATimelineRow)
+        // Map child rows attached to a reply via `turn_at` (or same `batch_id` for dispatch/result)
+        let replyIds = Set(filtered.filter { $0.kind == "reply" }.map(\.id))
+        var replyIdByBatch: [Int: Int] = [:]
+        for r in filtered where r.kind == "reply" {
+            if let bid = r.batchId { replyIdByBatch[bid] = r.id }
+        }
+        var childrenByReply: [Int: [(stepN: Int, row: PATimelineRow)]] = [:]
+        var consumedChildIds = Set<Int>()
+        for row in filtered where row.kind != "reply" {
+            if let ta = row.turnAt, replyIds.contains(ta.reply) {
+                childrenByReply[ta.reply, default: []].append((ta.n, row))
+                consumedChildIds.insert(row.id)
+            } else if (row.kind == "dispatch" || row.kind == "result"),
+                      let bid = row.batchId,
+                      let parentReplyId = replyIdByBatch[bid],
+                      let turnN = row.data?["turn"]?["n"]?.intValue {
+                childrenByReply[parentReplyId, default: []].append((turnN, row))
+                consumedChildIds.insert(row.id)
+            }
+        }
+
+        // Expand top-level rows in order, interleaving reply text runs and child rows by step ordinal `n`
+        enum RawItem {
+            case row(PATimelineRow)
+            case replySegment(key: String, replyRow: PATimelineRow, text: String, isConclusion: Bool, isStreaming: Bool)
             case ruleGroup(rule: String, rows: [PATimelineRow])
 
-            var anchorRow: PATimelineRow {
+            var anchorCreatedAt: String {
                 switch self {
-                case .single(let r): return r
-                case .ruleGroup(_, let rs): return rs[0]
+                case .row(let r): return r.createdAt
+                case .replySegment(_, let r, _, _, _): return r.createdAt
+                case .ruleGroup(_, let rs): return rs.first?.createdAt ?? ""
+                }
+            }
+
+            var anchorId: Int {
+                switch self {
+                case .row(let r): return r.id
+                case .replySegment(_, let r, _, _, _): return r.id
+                case .ruleGroup(_, let rs): return rs.first?.id ?? 0
                 }
             }
         }
-        var grouped: [RawGroup] = []
+
+        var rawItems: [RawItem] = []
         for row in filtered {
+            if consumedChildIds.contains(row.id) { continue }
+
+            // Rule notice grouping
             if row.kind == "notice",
                row.data?["notice"]?.stringValue == "rule",
                let rule = row.data?["rule"]?.stringValue, !rule.isEmpty {
-                if case .ruleGroup(let prevRule, var prevRows) = grouped.last, prevRule == rule {
+                if case .ruleGroup(let prevRule, var prevRows) = rawItems.last, prevRule == rule {
                     prevRows.append(row)
-                    grouped[grouped.count - 1] = .ruleGroup(rule: rule, rows: prevRows)
+                    rawItems[rawItems.count - 1] = .ruleGroup(rule: rule, rows: prevRows)
                     continue
                 }
-                grouped.append(.ruleGroup(rule: rule, rows: [row]))
-            } else {
-                grouped.append(.single(row))
+                rawItems.append(.ruleGroup(rule: rule, rows: [row]))
+                continue
             }
+
+            // Step-interleaved reply (has child dispatch/result/notice rows via `turn_at`)
+            if row.kind == "reply", let kids = childrenByReply[row.id], !kids.isEmpty {
+                let isRowRunning = (row.data?["state"]?.stringValue == "running") || (session.liveReplyRowId == row.id)
+                let runs = extractReplyRuns(for: row, liveOverride: (isRowRunning && !session.liveReplyText.isEmpty) ? session.liveReplyText : nil)
+
+                enum StepEntry {
+                    case text(n: Int, text: String)
+                    case child(n: Int, row: PATimelineRow)
+                    var n: Int {
+                        switch self {
+                        case .text(let n, _): return n
+                        case .child(let n, _): return n
+                        }
+                    }
+                    var tieOrder: Int {
+                        switch self {
+                        case .text: return 0
+                        case .child: return 1
+                        }
+                    }
+                    var rowId: Int {
+                        switch self {
+                        case .text: return 0
+                        case .child(_, let r): return r.id
+                        }
+                    }
+                }
+
+                var combined: [StepEntry] = runs.map { .text(n: $0.n, text: $0.text) }
+                combined.append(contentsOf: kids.map { .child(n: $0.stepN, row: $0.row) })
+                combined.sort {
+                    if $0.n != $1.n { return $0.n < $1.n }
+                    if $0.tieOrder != $1.tieOrder { return $0.tieOrder < $1.tieOrder }
+                    return $0.rowId < $1.rowId
+                }
+
+                // Coalesce adjacent text runs between child rows into bubbles
+                var segmentTexts: [(id: String, texts: [String])] = []
+                var outputQueue: [(isText: Bool, segIdx: Int?, childRow: PATimelineRow?)] = []
+                for entry in combined {
+                    switch entry {
+                    case .text(let n, let txt):
+                        if let last = outputQueue.last, last.isText, let idx = last.segIdx {
+                            segmentTexts[idx].texts.append(txt)
+                        } else {
+                            let idx = segmentTexts.count
+                            segmentTexts.append(("reply-\(row.id)-seg-\(n)-\(idx)", [txt]))
+                            outputQueue.append((true, idx, nil))
+                        }
+                    case .child(_, let childRow):
+                        outputQueue.append((false, nil, childRow))
+                    }
+                }
+
+                let lastTextSegIdx = segmentTexts.count - 1
+                for item in outputQueue {
+                    if item.isText, let idx = item.segIdx {
+                        let joined = segmentTexts[idx].texts.joined(separator: "\n\n")
+                        if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let isLast = (idx == lastTextSegIdx)
+                            rawItems.append(.replySegment(
+                                key: segmentTexts[idx].id,
+                                replyRow: row,
+                                text: joined,
+                                isConclusion: isLast,
+                                isStreaming: isLast && session.isTurnActive && isRowRunning
+                            ))
+                        }
+                    } else if let childRow = item.childRow {
+                        rawItems.append(.row(childRow))
+                    }
+                }
+                continue
+            }
+
+            rawItems.append(.row(row))
         }
 
         var result: [DisplayEntry] = []
         var prevDate: Date? = nil
-        for g in grouped {
-            let anchor = g.anchorRow
-            if let curDate = ChineseTime.parseDate(anchor.createdAt) {
+        for g in rawItems {
+            if let curDate = ChineseTime.parseDate(g.anchorCreatedAt) {
                 if let last = prevDate, curDate.timeIntervalSince(last) >= 5 * 60 {
-                    result.append(.time(key: "time-\(anchor.id)", label: formatTimeDivider(curDate)))
+                    result.append(.time(key: "time-\(g.anchorId)-\(result.count)", label: formatTimeDivider(curDate)))
                 }
                 prevDate = curDate
             }
             switch g {
-            case .single(let r):
+            case .row(let r):
                 result.append(.row(r))
+            case .replySegment(let key, let replyRow, let text, let isConclusion, let isStreaming):
+                result.append(.replySegment(key: key, replyRow: replyRow, text: text, isConclusion: isConclusion, isStreaming: isStreaming))
             case .ruleGroup(let rule, let rs):
                 result.append(.ruleGroup(rule: rule, rows: rs))
             }
         }
         return result
+    }
+
+    private func extractReplyRuns(for row: PATimelineRow, liveOverride: String?) -> [(n: Int, text: String)] {
+        var byN: [Int: String] = [:]
+        if let arr = row.data?["texts"]?.arrayValue {
+            for item in arr {
+                if let txt = item["text"]?.stringValue, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let n = item["n"]?.intValue ?? byN.count
+                    byN[n] = txt
+                }
+            }
+        }
+        let state = row.data?["state"]?.stringValue
+        if state == "running", let liveOverride, !liveOverride.isEmpty {
+            let maxN = (byN.keys.max() ?? 0) + 1
+            byN[maxN] = liveOverride
+        }
+        let trimmedBody = row.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBody.isEmpty {
+            if let lastN = row.data?["last_text_n"]?.intValue {
+                byN[lastN] = row.body
+            } else if byN.isEmpty {
+                byN[Int.max - 1] = row.body
+            } else {
+                let sortedVals = byN.keys.sorted().compactMap { byN[$0] }
+                if sortedVals.last?.trimmingCharacters(in: .whitespacesAndNewlines) != trimmedBody {
+                    byN[(byN.keys.max() ?? 0) + 1] = row.body
+                }
+            }
+        }
+        return byN.keys.sorted().compactMap { k in
+            guard let t = byN[k], !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return (k, t)
+        }
     }
 
     private func formatTimeDivider(_ date: Date) -> String {
@@ -911,13 +1138,44 @@ private struct PersonalAgentContent: View {
                                         }
                                     )
                                     .id(groupRows.first?.id ?? 0)
+                                case .replySegment(_, let replyRow, let segText, let isConclusion, let isStreaming):
+                                    PATimelineRowView(
+                                        row: replyRow,
+                                        quotedRow: nil,
+                                        liveOverrideText: segText,
+                                        forceOverrideBody: true,
+                                        showReplyActions: isConclusion,
+                                        isStreamingThisRow: isStreaming,
+                                        liveDispatch: nil,
+                                        completedDispatchState: nil,
+                                        resolvedConversationId: nil,
+                                        voiceUI: voiceUI,
+                                        onReplyTo: { replyToRow = replyRow },
+                                        onSelectText: onSelectText,
+                                        onShareText: onShareText,
+                                        onCancelReply: { Task { await session.cancelReply() } },
+                                        onActNotice: { _ in },
+                                        onRespondPermission: { _, _ in },
+                                        onOpenConversation: onOpenConversation
+                                    )
                                 case .row(let row):
                                     let isRowRunning = row.kind == "reply" && (row.data?["state"]?.stringValue == "running" || session.liveReplyRowId == row.id)
+                                    let did = row.dispatchId ?? row.data?["dispatch_id"]?.intValue
+                                    let liveDispatch = did.flatMap { session.dispatchesById[$0] }
+                                    let doneState = did.flatMap { completedDispatchStates[$0] }
+                                    let resolvedConvId = row.data?["conversation_id"]?.intValue
+                                        ?? liveDispatch?.conversationId
+                                        ?? did.flatMap { dispatchConversationIds[$0] }
                                     PATimelineRowView(
                                         row: row,
                                         quotedRow: row.replyTo.flatMap { rowsById[$0] },
                                         liveOverrideText: (isRowRunning && !session.liveReplyText.isEmpty) ? session.liveReplyText : nil,
+                                        forceOverrideBody: false,
+                                        showReplyActions: true,
                                         isStreamingThisRow: session.isTurnActive && isRowRunning,
+                                        liveDispatch: liveDispatch,
+                                        completedDispatchState: doneState,
+                                        resolvedConversationId: resolvedConvId,
                                         voiceUI: voiceUI,
                                         onReplyTo: { replyToRow = row },
                                         onSelectText: onSelectText,
@@ -1339,7 +1597,12 @@ private struct PATimelineRowView: View {
     let row: PATimelineRow
     let quotedRow: PATimelineRow?
     let liveOverrideText: String?
+    var forceOverrideBody: Bool = false
+    var showReplyActions: Bool = true
     let isStreamingThisRow: Bool
+    var liveDispatch: PADispatchInfo? = nil
+    var completedDispatchState: String? = nil
+    var resolvedConversationId: Int? = nil
     @ObservedObject var voiceUI: VoiceUIState
     var onReplyTo: () -> Void
     var onSelectText: (String) -> Void
@@ -1347,14 +1610,18 @@ private struct PATimelineRowView: View {
     var onCancelReply: () -> Void
     var onActNotice: (String) -> Void
     var onRespondPermission: (_ requestId: String, _ optionId: String) -> Void
-    var onOpenConversation: (Int) -> Void
+    var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
     @State private var copied = false
     @State private var noticeExpanded = false
+    @State private var handoffExpanded = false
 
     /// Port of Web `turn-texts.ts`: combines ALL intermediate `data.texts` runs in order with the final `row.body`
     /// so every progress update the assistant spoke during the turn stays visible (not just the final paragraph).
     private var effectiveBody: String {
+        if forceOverrideBody, let liveOverrideText {
+            return liveOverrideText
+        }
         var byOrdinal: [Int: String] = [:]
         if let arr = row.data?["texts"]?.arrayValue {
             for item in arr {
@@ -1399,8 +1666,10 @@ private struct PATimelineRowView: View {
             replyBubble
         case "notice":
             noticeCard
-        case "dispatch", "result":
+        case "dispatch":
             dispatchCard
+        case "result":
+            resultLineView
         case "permission", "question":
             permissionOrQuestionCard
         case "marker", "exchange":
@@ -1529,7 +1798,7 @@ private struct PATimelineRowView: View {
                 }
             }
 
-            if !effectiveBody.isEmpty && !isStreamingThisRow {
+            if showReplyActions && !effectiveBody.isEmpty && !isStreamingThisRow {
                 HStack(spacing: 4) {
                     Button {
                         UIPasteboard.general.string = effectiveBody
@@ -1723,29 +1992,54 @@ private struct PATimelineRowView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // MARK: Dispatch / Result Card
+    // MARK: Dispatch Card (Web-parity WorkCard — live state from dispatchesById + 主人原话 + 补充说明 + ↗ 查看执行会话)
 
     private var dispatchCard: some View {
-        let title = row.data?["title"]?.stringValue ?? (row.kind == "dispatch" ? "派出任务" : "任务结果")
-        let convId = row.data?["conversation_id"]?.intValue
-        let agent = row.data?["agent_type"]?.stringValue
-        let st = (row.status ?? row.data?["state"]?.stringValue ?? "").lowercased()
-        let isRunning = st == "running" || st == "in_progress" || st == "queued"
+        let title = liveDispatch?.title
+            ?? row.data?["title"]?.stringValue
+            ?? (row.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "派出任务" : row.body)
+        let convId = resolvedConversationId ?? liveDispatch?.conversationId ?? row.data?["conversation_id"]?.intValue
+        let agent = liveDispatch?.agentType ?? row.data?["agent_type"]?.stringValue
+        // Authoritative live state: dispatchesById -> matching result row -> row data/status
+        let resolvedState = (completedDispatchState
+            ?? liveDispatch?.state
+            ?? row.data?["state"]?.stringValue
+            ?? row.status
+            ?? "completed").lowercased()
+        let isRunning = (resolvedState == "running" || resolvedState == "in_progress" || resolvedState == "queued")
+            && completedDispatchState == nil
+        let isFailed = resolvedState == "failed" || resolvedState == "error"
+        let isCancelled = resolvedState == "cancelled" || resolvedState == "stopped"
 
-        return VStack(alignment: .leading, spacing: 8) {
+        let handoff = row.data?["handoff"]?.objectValue
+        let ownerWords = handoff?["owner"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? row.data?["owner_words"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notesWords = handoff?["notes"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? row.data?["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let teal = Color(red: 0.14, green: 0.56, blue: 0.62)
+
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 if isRunning {
                     ProgressView().controlSize(.mini).tint(palette.accent)
-                } else {
-                    Image(systemName: st == "failed" || st == "error" ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                } else if isFailed {
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 13))
-                        .foregroundStyle(st == "failed" || st == "error" ? palette.destructive : palette.success)
+                        .foregroundStyle(palette.destructive)
+                } else if isCancelled {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textTertiary)
+                } else {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.success)
                 }
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(palette.text)
                     .lineLimit(2)
-                Spacer()
+                Spacer(minLength: 4)
                 if let agent, !agent.isEmpty {
                     Text(model.agentDisplayName(agent))
                         .font(CodegTheme.micro.weight(.medium))
@@ -1755,35 +2049,128 @@ private struct PATimelineRowView: View {
                         .background(palette.accentSoft, in: Capsule())
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(teal.opacity(0.14))
 
-            if !effectiveBody.isEmpty {
-                Text(CodegPlainText.cleanSummary(effectiveBody, maxChars: 260))
-                    .font(CodegTheme.caption)
-                    .foregroundStyle(palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if (ownerWords?.isEmpty == false) || (notesWords?.isEmpty == false) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let ownerWords, !ownerWords.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("主人原话")
+                                .font(CodegTheme.micro.weight(.medium))
+                                .foregroundStyle(palette.textTertiary)
+                            Text(ownerWords)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(palette.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let notesWords, !notesWords.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("补充说明")
+                                .font(CodegTheme.micro.weight(.medium))
+                                .foregroundStyle(palette.textTertiary)
+                            Text(notesWords)
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(handoffExpanded ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if notesWords.count > 44 {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        handoffExpanded.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(handoffExpanded ? "收起" : "展开")
+                                        Image(systemName: handoffExpanded ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                    .font(CodegTheme.caption.weight(.medium))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .padding(.top, 2)
+                                }
+                                .buttonStyle(CodegButtonStyle())
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
             }
 
             if let convId, convId > 0 {
-                Button {
-                    onOpenConversation(convId)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("查看底层任务会话 #\(convId)")
-                            .font(CodegTheme.caption.weight(.semibold))
+                Divider().overlay(palette.border.opacity(0.65))
+                HStack {
+                    Button {
+                        onOpenConversation(convId, title, agent)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("查看执行会话")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 13)
+                        .frame(height: 32)
+                        .background(palette.surface, in: Capsule())
+                        .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
                     }
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .buttonStyle(CodegButtonStyle())
+                    Spacer()
                 }
-                .buttonStyle(CodegButtonStyle())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
         }
-        .padding(12)
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: Result Line (Web-parity compact centered pill: "✓ 工作汇报：新聊天 · 已完成")
+
+    private var resultLineView: some View {
+        let title = liveDispatch?.title
+            ?? row.data?["title"]?.stringValue
+            ?? "任务"
+        let convId = resolvedConversationId ?? liveDispatch?.conversationId ?? row.data?["conversation_id"]?.intValue
+        let agent = liveDispatch?.agentType ?? row.data?["agent_type"]?.stringValue
+        let st = (row.data?["state"]?.stringValue ?? liveDispatch?.state ?? row.status ?? "completed").lowercased()
+        let isFailed = st == "failed" || st == "error"
+        let isCancelled = st == "cancelled" || st == "stopped"
+        let stateLabel = isFailed ? "失败" : (isCancelled ? "已停止" : "已完成")
+        let tint: Color = isFailed ? palette.destructive : (isCancelled ? palette.textTertiary : palette.success)
+        let iconName = isFailed ? "exclamationmark.circle" : (isCancelled ? "stop.circle" : "checkmark.circle")
+
+        return HStack {
+            Spacer(minLength: 8)
+            Button {
+                if let convId, convId > 0 {
+                    onOpenConversation(convId, title, agent)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: iconName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text("工作汇报：\(title) · \(stateLabel)")
+                        .font(CodegTheme.caption.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CodegButtonStyle())
+            .disabled(convId == nil)
+            Spacer(minLength: 8)
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: Permission / Question Card
@@ -2677,6 +3064,221 @@ struct PersonalAgentSearchSheet: View {
         defer { searching = false }
         if let res = try? await client.searchPersonalAgentHistory(botId: session.botId, query: q) {
             hits = res.hits
+        }
+    }
+}
+
+// MARK: - Modal Sub-Session Preview Sheet (Top-Right "进入子会话")
+
+struct PASessionPreviewRequest: Identifiable {
+    let id = UUID()
+    let conversationId: Int
+    let title: String?
+    let agentType: String?
+}
+
+struct PersonalAgentSessionPreviewSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    let conversationId: Int
+    let initialTitle: String?
+    let initialAgentType: String?
+    var onEnterConversation: (Int) -> Void
+
+    @State private var detail: DbConversationDetail?
+    @State private var loading = true
+    @State private var error: String?
+    @State private var galleryPayload: ImageGalleryPayload?
+    @State private var selectingTextItem: ShareTextItem?
+
+    private var displayTitle: String {
+        let raw = detail?.summary.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? initialTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? ""
+        return raw.isEmpty ? "会话 #\(conversationId)" : raw
+    }
+
+    private var agentLabel: String? {
+        let raw = detail?.summary.agentType ?? initialAgentType ?? ""
+        return raw.isEmpty ? nil : model.agentDisplayName(raw)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && detail == nil {
+                    VStack(spacing: 10) {
+                        ProgressView().tint(palette.accent)
+                        Text("正在加载执行会话 #\(conversationId)…")
+                            .font(CodegTheme.secondary)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error, detail == nil {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 28))
+                            .foregroundStyle(palette.warning)
+                        Text(error)
+                            .font(CodegTheme.secondary)
+                            .foregroundStyle(palette.textSecondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
+                            Task { await loadDetail() }
+                        }
+                        .font(CodegTheme.caption.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let turns = detail?.turns ?? []
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 16) {
+                                // Session summary strip
+                                HStack(spacing: 8) {
+                                    if let agentLabel {
+                                        Text(agentLabel)
+                                            .font(CodegTheme.micro.weight(.semibold))
+                                            .foregroundStyle(palette.accent)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(palette.accentSoft, in: Capsule())
+                                    }
+                                    if let modelName = detail?.summary.model, !modelName.isEmpty {
+                                        Text(modelName)
+                                            .font(CodegTheme.micro)
+                                            .foregroundStyle(palette.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if detail?.summary.status == "in_progress" {
+                                        HStack(spacing: 5) {
+                                            ProgressView().controlSize(.mini).tint(palette.accent)
+                                            Text("运行中")
+                                                .font(CodegTheme.micro.weight(.semibold))
+                                                .foregroundStyle(palette.accent)
+                                        }
+                                    } else {
+                                        Text("#\(conversationId)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(palette.textTertiary)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+
+                                if turns.isEmpty {
+                                    Text("该会话暂无消息记录")
+                                        .font(CodegTheme.secondary)
+                                        .foregroundStyle(palette.textTertiary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 40)
+                                } else {
+                                    ForEach(turns) { turn in
+                                        TurnView(turn: turn)
+                                            .id(turn.id)
+                                    }
+                                }
+
+                                Color.clear.frame(height: 1).id("preview-bottom")
+                            }
+                            .padding(14)
+                        }
+                        .refreshable {
+                            await loadDetail()
+                        }
+                        .onChange(of: turns.count) { oldCount, newCount in
+                            if oldCount == 0 && newCount > 0 {
+                                proxy.scrollTo("preview-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .environment(\.messageActions, MessageInteractionActions(
+                        onQuote: nil,
+                        onAsk: nil,
+                        onSelectText: { txt in selectingTextItem = ShareTextItem(text: txt) },
+                        onOpenFile: nil,
+                        onOpenImages: { payload in galleryPayload = payload }
+                    ))
+                }
+            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle(displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        dismiss()
+                        onEnterConversation(conversationId)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("进入子会话")
+                                .font(.system(size: 14, weight: .semibold))
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.accent)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .task {
+            await loadDetail()
+            while !Task.isCancelled {
+                guard detail?.summary.status == "in_progress" else { break }
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { break }
+                await loadDetail()
+            }
+        }
+        .sheet(item: $selectingTextItem) { item in
+            TextSelectionToolSheet(rawText: item.text, onQuote: { _ in }, onAskSubmit: { _, _ in })
+        }
+        .fullScreenCover(item: $galleryPayload) { payload in
+            if payload.images.count == 1, let only = payload.images.first {
+                ImageAttachmentLightbox(
+                    image: only,
+                    title: payload.titles.first ?? "图片",
+                    onEditImage: nil,
+                    onClose: { galleryPayload = nil }
+                )
+            } else {
+                ImageGalleryLightbox(
+                    images: payload.images,
+                    titles: payload.titles,
+                    onClose: { galleryPayload = nil }
+                )
+            }
+        }
+    }
+
+    private func loadDetail() async {
+        guard let client = model.apiClient else {
+            loading = false
+            error = "尚未连接服务器"
+            return
+        }
+        if detail == nil { loading = true }
+        error = nil
+        defer { loading = false }
+        do {
+            let loaded = try await client.getFolderConversation(conversationId: conversationId, tailTurns: 60)
+            detail = loaded
+        } catch let api as CodegAPIError {
+            error = api.message
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

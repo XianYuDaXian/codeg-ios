@@ -619,7 +619,7 @@ struct SidebarDrawerView: View {
 
     private func personalBotRow(_ bot: PersonalAgentRosterEntry) -> some View {
         let isSelected = isViewingPersonalAgent && selectedPersonalBotId == bot.apiBotId
-        let isWorking = bot.live.work != "idle" && !bot.live.work.isEmpty
+        let isWorking = bot.live.isBusy
         let previewText: String = {
             if let last = bot.live.lastLine?.text, !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return CodegPlainText.cleanSummary(last, maxChars: 48)

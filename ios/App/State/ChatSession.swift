@@ -21,6 +21,20 @@ struct LiveFeedbackBubble: Identifiable, Equatable {
     }
 }
 
+struct QueuedFollowupMessage: Identifiable, Equatable {
+    let id: UUID
+    let text: String
+    let attachments: [PromptAttachment]
+    let createdAt: Date
+
+    init(id: UUID = UUID(), text: String, attachments: [PromptAttachment], createdAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.attachments = attachments
+        self.createdAt = createdAt
+    }
+}
+
 struct ActivitySignal {
     var sessionId: String
     var turnId: String
@@ -63,6 +77,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingUserText: String?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
     @Published private(set) var liveFeedbackItems: [LiveFeedbackBubble] = []
+    @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
@@ -109,6 +124,11 @@ final class ChatSession: ObservableObject {
 
     var isKeysmithEligible: Bool {
         agentType == "grok" || agentType == "codex"
+    }
+
+    /// Antigravity does not support image/file interjection mid-turn; queue and auto-send on turn finish or stop.
+    var supportsImageInterjection: Bool {
+        agentType.lowercased() != "antigravity"
     }
 
     var connectionId: String? { connectionIdValue }
@@ -427,11 +447,21 @@ final class ChatSession: ObservableObject {
     }
 
     /// Mid-turn interjection ("插话") while the agent is actively prompting.
+    /// If the agent (e.g. Antigravity) does not support image/attachment interjection,
+    /// queues the message and automatically sends it once the turn completes or is manually stopped.
     func sendFeedback(text: String, attachments: [PromptAttachment]) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         guard isPrompting, let cid = connectionIdValue else {
             await send(text: text, attachments: attachments)
+            return
+        }
+        if !supportsImageInterjection && !attachments.isEmpty {
+            enqueueFollowup(
+                text: trimmed,
+                attachments: attachments,
+                reason: "Antigravity 不支持带图插话，已转为排队（回合结束或手动停止后自动发出）"
+            )
             return
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
@@ -457,16 +487,63 @@ final class ChatSession: ObservableObject {
             showTransientNotice("已插话发送给正在运行的智能体")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
             liveFeedbackItems.removeAll { $0.id == bubble.id }
-            // Turn likely finished right as user tapped — fall back to a normal prompt if no longer prompting.
             if !isPrompting {
                 await send(text: text, attachments: attachments)
+            } else if !attachments.isEmpty {
+                enqueueFollowup(
+                    text: trimmed,
+                    attachments: attachments,
+                    reason: "当前智能体不支持带附件插话，已自动转为排队发送"
+                )
             } else {
                 showTransientNotice("插话失败：\(err.message)")
             }
         } catch {
             liveFeedbackItems.removeAll { $0.id == bubble.id }
-            showTransientNotice("插话失败：\(readable(error))")
+            if !attachments.isEmpty && isPrompting {
+                enqueueFollowup(
+                    text: trimmed,
+                    attachments: attachments,
+                    reason: "带附件插话受限，已自动转为排队发送"
+                )
+            } else {
+                showTransientNotice("插话失败：\(readable(error))")
+            }
         }
+    }
+
+    func enqueueFollowup(text: String, attachments: [PromptAttachment], reason: String? = nil) {
+        queuedMessages.append(QueuedFollowupMessage(text: text, attachments: attachments))
+        if let reason, !reason.isEmpty {
+            showTransientNotice(reason)
+        }
+    }
+
+    func removeQueuedMessage(_ id: UUID) {
+        queuedMessages.removeAll { $0.id == id }
+    }
+
+    /// Cancels the in-flight turn so queued messages auto-send immediately.
+    func stopTurnAndFlushQueue() async {
+        guard !queuedMessages.isEmpty else { return }
+        if isPrompting {
+            await cancel()
+            for _ in 0..<20 {
+                if !isPrompting { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            if !isPrompting && !queuedMessages.isEmpty {
+                await flushNextQueuedMessageIfNeeded()
+            }
+        } else {
+            await flushNextQueuedMessageIfNeeded()
+        }
+    }
+
+    private func flushNextQueuedMessageIfNeeded() async {
+        guard !stopped, !isPrompting, !queuedMessages.isEmpty else { return }
+        let next = queuedMessages.removeFirst()
+        await send(text: next.text, attachments: next.attachments)
     }
 
     private func showTransientNotice(_ message: String) {
@@ -1079,6 +1156,7 @@ final class ChatSession: ObservableObject {
             Task { [weak self] in
                 await self?.loadHistory()
                 self?.onConversationChanged?()
+                await self?.flushNextQueuedMessageIfNeeded()
             }
         case .sessionStarted(let sessionId):
             agentSessionId = sessionId

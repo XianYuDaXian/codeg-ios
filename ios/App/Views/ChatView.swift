@@ -768,6 +768,10 @@ struct ChatContent: View {
                 }
             }
 
+            if !session.queuedMessages.isEmpty {
+                QueuedFollowupStrip(session: session)
+            }
+
             LiveTurnStatsBar(
                 session: session,
                 onTapTasks: onOpenAsyncTasks
@@ -841,6 +845,93 @@ private struct AuxPanelNavButton: View {
         }
         .buttonStyle(CodegButtonStyle())
         .accessibilityLabel("打开辅助面板")
+    }
+}
+
+/// Queued follow-up banner (e.g. when Antigravity cannot interject with images mid-turn):
+/// lets the user see pending queued items, remove them, or immediately stop the running turn to fire the queue.
+private struct QueuedFollowupStrip: View {
+    @ObservedObject var session: ChatSession
+    @Environment(\.codegPalette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text("已排队待发送 (\(session.queuedMessages.count)) · 结束或停止后自动发出")
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if session.isPrompting {
+                    Button {
+                        Task { await session.stopTurnAndFlushQueue() }
+                    } label: {
+                        Text("停止并立即发送")
+                            .font(CodegTheme.micro.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(palette.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                }
+            }
+
+            ForEach(session.queuedMessages) { item in
+                HStack(spacing: 8) {
+                    if let firstImg = item.attachments.first(where: { $0.isImage }),
+                       let data = firstImg.previewData,
+                       let uiImg = UIImage(data: data) {
+                        Image(uiImage: uiImg)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else if !item.attachments.isEmpty {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.accent)
+                            .frame(width: 24, height: 24)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
+                    let summary: String = {
+                        let t = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { return t }
+                        let imgCount = item.attachments.filter(\.isImage).count
+                        if imgCount > 0 { return "[\(imgCount) 张图片]" }
+                        return "[\(item.attachments.count) 个附件]"
+                    }()
+                    Text(summary)
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        session.removeQueuedMessage(item.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: 22, height: 22)
+                            .background(palette.surface, in: Circle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("取消排队")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(10)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.accent.opacity(0.35), lineWidth: 0.7))
     }
 }
 

@@ -400,6 +400,17 @@ final class CodegClient {
         return try await callPlain("personal_agent_activity", args: args)
     }
 
+    func getPersonalAgentDispatches(botId: Int?, ids: [Int]? = nil, limit: Int? = nil) async throws -> [PADispatchInfo] {
+        var args: [String: Any] = [
+            "mode": NSNull(),
+            "limit": limit ?? NSNull(),
+            "ids": ids ?? NSNull(),
+            "botId": botId ?? NSNull(),
+        ]
+        if botId == nil { args["botId"] = NSNull() }
+        return try await callPlain("personal_agent_dispatches", args: args)
+    }
+
     func getPersonalAgentOutputs(botId: Int?) async throws -> [PAOutputDoc] {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
