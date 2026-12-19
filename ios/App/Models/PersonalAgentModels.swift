@@ -266,12 +266,35 @@ struct PATurnInfo: Decodable, Equatable {
     let kind: String // "delivery" | "compaction"
     let startedAt: String
     let flush: Bool?
+    let forOwner: Bool?
 
     enum CodingKeys: String, CodingKey {
         case batchId = "batch_id"
         case kind
         case startedAt = "started_at"
         case flush
+        case forOwner = "for_owner"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        batchId = (try? c.decode(Int.self, forKey: .batchId)) ?? 0
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "delivery"
+        startedAt = (try? c.decode(String.self, forKey: .startedAt)) ?? ""
+        flush = try? c.decode(Bool.self, forKey: .flush)
+        forOwner = try? c.decode(Bool.self, forKey: .forOwner)
+    }
+}
+
+struct PALiveStep: Decodable, Equatable {
+    let kind: String?
+    let label: String?
+    let detail: String?
+
+    init(kind: String? = nil, label: String? = nil, detail: String? = nil) {
+        self.kind = kind
+        self.label = label
+        self.detail = detail
     }
 }
 
@@ -283,21 +306,26 @@ struct PALiveReplyText: Decodable, Equatable {
 struct PALiveReply: Decodable, Equatable {
     let rowId: Int
     let texts: [PALiveReplyText]
+    let current: PALiveStep?
     let ver: Int
 
     var joinedText: String {
-        texts.sorted { $0.n < $1.n }.map(\.text).joined(separator: "\n")
+        texts.sorted { $0.n < $1.n }
+            .map(\.text)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
     }
 
     enum CodingKeys: String, CodingKey {
         case rowId = "row_id"
-        case texts, ver
+        case texts, current, ver
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         rowId = (try? c.decode(Int.self, forKey: .rowId)) ?? 0
         texts = (try? c.decode([PALiveReplyText].self, forKey: .texts)) ?? []
+        current = try? c.decode(PALiveStep.self, forKey: .current)
         ver = (try? c.decode(Int.self, forKey: .ver)) ?? 0
     }
 }

@@ -89,6 +89,7 @@ final class PersonalAgentSession: ObservableObject {
     @Published private(set) var isSending = false
     @Published private(set) var liveReplyRowId: Int?
     @Published private(set) var liveReplyText: String = ""
+    @Published private(set) var liveActivityText: String = ""
     @Published private(set) var errorMessage: String?
 
     var onBotsChanged: (() -> Void)?
@@ -334,12 +335,41 @@ final class PersonalAgentSession: ObservableObject {
             if let rowId = payload["row_id"] as? Int {
                 liveReplyRowId = rowId
             }
-            if let text = payload["text"] as? String {
+            if let textsArr = payload["texts"] as? [[String: Any]] {
+                let parts: [(Int, String)] = textsArr.compactMap { item in
+                    guard let txt = item["text"] as? String else { return nil }
+                    let n = (item["n"] as? Int) ?? 0
+                    return (n, txt)
+                }
+                let joined = parts.sorted { $0.0 < $1.0 }
+                    .map(\.1)
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .joined(separator: "\n\n")
+                if !joined.isEmpty {
+                    liveReplyText = joined
+                }
+            } else if let text = payload["text"] as? String, !text.isEmpty {
                 liveReplyText = text
-            } else {
+            }
+            if let cur = payload["current"] as? [String: Any] {
+                if let lbl = cur["label"] as? String, !lbl.isEmpty {
+                    liveActivityText = lbl
+                } else if let d = cur["detail"] as? String, !d.isEmpty {
+                    liveActivityText = d
+                } else if let k = cur["kind"] as? String, !k.isEmpty {
+                    liveActivityText = Self.localizedStepKind(k)
+                }
+            }
+            if snapshot?.status.turn == nil {
                 Task { await refreshSnapshotOnly() }
             }
         case "timeline":
+            if let rawRows = payload["rows"] as? [[String: Any]],
+               let data = try? JSONSerialization.data(withJSONObject: rawRows),
+               let decoded = try? CodegJSON.plainDecoder.decode([PATimelineRow].self, from: data) {
+                mergeRows(decoded)
+                markLatestSeenIfNeeded()
+            }
             Task {
                 await syncTimelineChanges()
                 await refreshSnapshotOnly()
@@ -385,10 +415,34 @@ final class PersonalAgentSession: ObservableObject {
         snapshot = snap
         if let live = snap.status.liveReply {
             liveReplyRowId = live.rowId
-            liveReplyText = live.joinedText
+            let joined = live.joinedText
+            if !joined.isEmpty {
+                liveReplyText = joined
+            }
+            if let cur = live.current {
+                if let lbl = cur.label, !lbl.isEmpty {
+                    liveActivityText = lbl
+                } else if let d = cur.detail, !d.isEmpty {
+                    liveActivityText = d
+                } else if let k = cur.kind, !k.isEmpty {
+                    liveActivityText = Self.localizedStepKind(k)
+                }
+            }
         } else if snap.status.turn == nil {
             liveReplyRowId = nil
             liveReplyText = ""
+            liveActivityText = ""
+        }
+    }
+
+    private static func localizedStepKind(_ kind: String) -> String {
+        switch kind.lowercased() {
+        case "thinking", "think": return "正在思考…"
+        case "reading", "read": return "正在阅读材料…"
+        case "searching", "search": return "正在查找资料…"
+        case "writing", "write", "editing", "edit": return "正在整理内容…"
+        case "running", "bash", "exec": return "正在执行检查…"
+        default: return "正在一点点推进"
         }
     }
 
@@ -697,6 +751,101 @@ private struct PersonalAgentContent: View {
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
 
+    private enum DisplayEntry: Identifiable {
+        case time(key: String, label: String)
+        case row(PATimelineRow)
+        case ruleGroup(rule: String, rows: [PATimelineRow])
+
+        var id: String {
+            switch self {
+            case .time(let key, _): return key
+            case .row(let row): return "row-\(row.id)"
+            case .ruleGroup(let rule, let rows): return "rule-\(rule)-\(rows.first?.id ?? 0)"
+            }
+        }
+    }
+
+    private var displayEntries: [DisplayEntry] {
+        // Mirror Web `message-items.ts`:
+        // 1. Never render `marker` rows in chat timeline (run log only).
+        // 2. Hide discarded / `[[silent]]` replies.
+        // 3. Group consecutive `notice` rule rows of the same `rule` into ONE card ("改动还没提交 · N 条").
+        // 4. Insert centered time labels (e.g. "05:47") when > 5 min gap between items.
+        let filtered: [PATimelineRow] = session.rows.filter { row in
+            if row.kind == "marker" { return false }
+            if row.kind == "reply" {
+                let state = row.data?["state"]?.stringValue
+                if state == "discarded" { return false }
+                let trimmed = row.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isLiveRunning = (state == "running") || (session.liveReplyRowId == row.id)
+                if trimmed == "[[silent]]" { return false }
+                if trimmed.isEmpty && !isLiveRunning {
+                    // Check if `data.texts` has text
+                    let hasDataTexts = (row.data?["texts"]?.arrayValue?.isEmpty == false)
+                    if !hasDataTexts { return false }
+                }
+            }
+            return true
+        }
+
+        // Group consecutive same-rule notices
+        enum RawGroup {
+            case single(PATimelineRow)
+            case ruleGroup(rule: String, rows: [PATimelineRow])
+
+            var anchorRow: PATimelineRow {
+                switch self {
+                case .single(let r): return r
+                case .ruleGroup(_, let rs): return rs[0]
+                }
+            }
+        }
+        var grouped: [RawGroup] = []
+        for row in filtered {
+            if row.kind == "notice",
+               row.data?["notice"]?.stringValue == "rule",
+               let rule = row.data?["rule"]?.stringValue, !rule.isEmpty {
+                if case .ruleGroup(let prevRule, var prevRows) = grouped.last, prevRule == rule {
+                    prevRows.append(row)
+                    grouped[grouped.count - 1] = .ruleGroup(rule: rule, rows: prevRows)
+                    continue
+                }
+                grouped.append(.ruleGroup(rule: rule, rows: [row]))
+            } else {
+                grouped.append(.single(row))
+            }
+        }
+
+        var result: [DisplayEntry] = []
+        var prevDate: Date? = nil
+        for g in grouped {
+            let anchor = g.anchorRow
+            if let curDate = ChineseTime.parseDate(anchor.createdAt) {
+                if let last = prevDate, curDate.timeIntervalSince(last) >= 5 * 60 {
+                    result.append(.time(key: "time-\(anchor.id)", label: formatTimeDivider(curDate)))
+                }
+                prevDate = curDate
+            }
+            switch g {
+            case .single(let r):
+                result.append(.row(r))
+            case .ruleGroup(let rule, let rs):
+                result.append(.ruleGroup(rule: rule, rows: rs))
+            }
+        }
+        return result
+    }
+
+    private func formatTimeDivider(_ date: Date) -> String {
+        let df = DateFormatter()
+        if Calendar.current.isDateInToday(date) {
+            df.dateFormat = "HH:mm"
+        } else {
+            df.dateFormat = "M月d日 HH:mm"
+        }
+        return df.string(from: date)
+    }
+
     private var rowsById: [Int: PATimelineRow] {
         Dictionary(uniqueKeysWithValues: session.rows.map { ($0.id, $0) })
     }
@@ -740,66 +889,65 @@ private struct PersonalAgentContent: View {
                                 .padding(.bottom, 4)
                             }
 
-                            if session.rows.isEmpty && !session.isTurnActive {
+                            if displayEntries.isEmpty && !session.isTurnActive {
                                 emptyPersonalAgentState
                             }
 
-                            ForEach(session.rows) { row in
-                                PATimelineRowView(
-                                    row: row,
-                                    quotedRow: row.replyTo.flatMap { rowsById[$0] },
-                                    liveOverrideText: (session.liveReplyRowId == row.id && !session.liveReplyText.isEmpty) ? session.liveReplyText : nil,
-                                    isStreamingThisRow: session.isTurnActive && (session.liveReplyRowId == row.id || row.status == "streaming"),
-                                    voiceUI: voiceUI,
-                                    onReplyTo: { replyToRow = row },
-                                    onSelectText: onSelectText,
-                                    onShareText: onShareText,
-                                    onCancelReply: { Task { await session.cancelReply() } },
-                                    onActNotice: { action in
-                                        Task { await session.actNotice(noticeId: row.id, action: action) }
-                                    },
-                                    onRespondPermission: { reqId, optId in
-                                        Task { await session.respondPermission(requestId: reqId, optionId: optId) }
-                                    },
-                                    onOpenConversation: onOpenConversation
-                                )
-                                .id(row.id)
+                            ForEach(displayEntries) { entry in
+                                switch entry {
+                                case .time(_, let label):
+                                    Text(label)
+                                        .font(CodegTheme.micro.monospacedDigit())
+                                        .foregroundStyle(palette.textTertiary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 4)
+                                case .ruleGroup(let rule, let groupRows):
+                                    PARuleNoticeGroupCard(
+                                        rule: rule,
+                                        rows: groupRows,
+                                        onActNotice: { targetRow, action in
+                                            let nid = Int(targetRow.refId ?? "") ?? targetRow.id
+                                            Task { await session.actNotice(noticeId: nid, action: action) }
+                                        }
+                                    )
+                                    .id(groupRows.first?.id ?? 0)
+                                case .row(let row):
+                                    let isRowRunning = row.kind == "reply" && (row.data?["state"]?.stringValue == "running" || session.liveReplyRowId == row.id)
+                                    PATimelineRowView(
+                                        row: row,
+                                        quotedRow: row.replyTo.flatMap { rowsById[$0] },
+                                        liveOverrideText: (isRowRunning && !session.liveReplyText.isEmpty) ? session.liveReplyText : nil,
+                                        isStreamingThisRow: session.isTurnActive && isRowRunning,
+                                        voiceUI: voiceUI,
+                                        onReplyTo: { replyToRow = row },
+                                        onSelectText: onSelectText,
+                                        onShareText: onShareText,
+                                        onCancelReply: { Task { await session.cancelReply() } },
+                                        onActNotice: { action in
+                                            let nid = Int(row.refId ?? "") ?? row.id
+                                            Task { await session.actNotice(noticeId: nid, action: action) }
+                                        },
+                                        onRespondPermission: { reqId, optId in
+                                            Task { await session.respondPermission(requestId: reqId, optionId: optId) }
+                                        },
+                                        onOpenConversation: onOpenConversation
+                                    )
+                                    .id(row.id)
+                                }
                             }
 
-                            // If assistant is working on a brand-new reply whose row hasn't landed yet
+                            // If assistant is streaming a reply whose row hasn't appeared in timeline yet
                             if session.isTurnActive,
-                               let liveText = (!session.liveReplyText.isEmpty && (session.liveReplyRowId == nil || rowsById[session.liveReplyRowId!] == nil)) ? session.liveReplyText : nil {
+                               !session.liveReplyText.isEmpty,
+                               (session.liveReplyRowId == nil || rowsById[session.liveReplyRowId!] == nil) {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    MarkdownText(liveText)
-                                    streamingFooter
+                                    MarkdownText(session.liveReplyText)
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
                                 .background(palette.elevated, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.border, lineWidth: 0.5))
-                            } else if session.isTurnActive && session.liveReplyRowId == nil {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.mini).tint(palette.accent)
-                                    Text(session.statusWord)
-                                        .font(CodegTheme.caption)
-                                        .foregroundStyle(palette.textSecondary)
-                                    Spacer()
-                                    Button {
-                                        Task { await session.cancelReply() }
-                                    } label: {
-                                        Text("停止")
-                                            .font(CodegTheme.micro.weight(.semibold))
-                                            .foregroundStyle(palette.destructive)
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 24)
-                                            .background(palette.destructive.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(CodegButtonStyle())
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                                .padding(.trailing, 24)
                             }
 
                             Color.clear
@@ -876,11 +1024,18 @@ private struct PersonalAgentContent: View {
                         .padding(.horizontal, 14)
                 }
 
-                if let turn = session.snapshot?.status.turn,
-                   let started = ChineseTime.parseDate(turn.startedAt) {
-                    PATurnTimerBar(startedAt: started, kind: turn.kind) {
-                        Task { await session.cancelReply() }
-                    }
+                if session.isTurnActive {
+                    PAStatusLineBar(
+                        avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(),
+                        name: session.displayName,
+                        activityText: session.liveActivityText.isEmpty
+                            ? (session.snapshot?.status.turn?.kind == "compaction" ? "正在整理上下文…" : "正在一点点推进")
+                            : session.liveActivityText,
+                        startedAt: ChineseTime.parseDate(session.snapshot?.status.turn?.startedAt),
+                        onCancel: {
+                            Task { await session.cancelReply() }
+                        }
+                    )
                 }
 
                 PersonalAgentComposerBar(
@@ -946,41 +1101,232 @@ private struct PersonalAgentContent: View {
     }
 }
 
-private struct PATurnTimerBar: View {
+/// Web-identical Personal Agent status line above composer: `(small face) 正在一点点推进 [stop square]`.
+private struct PAStatusLineBar: View {
     @Environment(\.codegPalette) private var palette
-    let startedAt: Date
-    let kind: String
+    let avatar: PABotAvatar
+    let name: String
+    let activityText: String
+    let startedAt: Date?
     var onCancel: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
-                let secs = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
-                HStack(spacing: 4) {
-                    Image(systemName: "timer")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("\(kind == "compaction" ? "整理上下文" : "已工作") \(CodegDurationFormatter.format(seconds: secs))")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                }
+            PersonalAgentAvatarView(
+                avatar: avatar,
+                name: name,
+                isPrimary: false,
+                size: 18,
+                isWorking: true
+            )
+            Text(activityText)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(palette.textSecondary)
+                .lineLimit(1)
+
+            if let startedAt {
+                TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                    let secs = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
+                    if secs >= 3 {
+                        Text("· \(CodegDurationFormatter.format(seconds: secs))")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
             }
-            Text("·")
-                .foregroundStyle(palette.textTertiary)
-            Text("可随时发新消息")
-                .font(.system(size: 11.5))
-                .foregroundStyle(palette.textTertiary)
+
             Button(action: onCancel) {
-                Text("停止")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.destructive)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(palette.destructive.opacity(0.12), in: Capsule())
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .stroke(palette.textSecondary, lineWidth: 1.3)
+                    .frame(width: 13, height: 13)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("停止回复")
+
+            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 6)
         .padding(.vertical, 2)
+    }
+}
+
+/// Grouped rule-notice card matching Web `RuleGroupCard` (e.g., "改动还没提交 · 4 条").
+private struct PARuleNoticeGroupCard: View {
+    @Environment(\.codegPalette) private var palette
+    let rule: String
+    let rows: [PATimelineRow]
+    var onActNotice: (PATimelineRow, String) -> Void
+
+    @State private var expanded = false
+
+    private var ruleTitle: String {
+        switch rule {
+        case "uncommitted": return "改动还没提交"
+        case "failed": return "任务执行失败"
+        case "review": return "有待审阅的改动"
+        case "session": return "会话提醒"
+        case "pr_review": return "PR 等待审阅"
+        case "idle": return "事项搁置提醒"
+        case "behind": return "分支落后上游"
+        case "undo": return "近期撤销较多"
+        case "idle_bot": return "闲置助手提醒"
+        default: return rule
+        }
+    }
+
+    private var ruleIcon: String {
+        switch rule {
+        case "uncommitted": return "folder.badge.questionmark"
+        case "failed": return "exclamationmark.triangle"
+        case "review": return "hourglass"
+        case "pr_review": return "arrow.triangle.pull"
+        case "behind": return "arrow.triangle.branch"
+        default: return "bell.badge"
+        }
+    }
+
+    var body: some View {
+        let visible = expanded ? rows : Array(rows.prefix(3))
+        let hiddenCount = max(0, rows.count - visible.count)
+        let allMuted = rows.allSatisfy {
+            let st = $0.data?["state"]?.stringValue ?? $0.status ?? ""
+            return st == "muted" || st == "dismissed" || $0.data?["muted"]?.stringValue != nil || $0.data?["muted"]?.boolValue == true
+        }
+        let purple = Color(red: 0.66, green: 0.48, blue: 0.96)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: ruleIcon)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(rows.count > 1 ? "\(ruleTitle) · \(rows.count) 条" : ruleTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+            }
+            .foregroundStyle(purple)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(purple.opacity(0.14))
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { idx, item in
+                    let facts = item.data?["facts"]?.objectValue ?? [:]
+                    let name = facts["name"]?.stringValue
+                        ?? facts["title"]?.stringValue
+                        ?? facts["summary"]?.stringValue
+                        ?? item.body.replacingOccurrences(of: "\(rule):", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let path = facts["path"]?.stringValue
+                    let since = item.data?["since"]?.stringValue
+                    let st = item.data?["state"]?.stringValue ?? item.status ?? "open"
+                    let isClosed = st == "muted" || st == "dismissed" || item.data?["muted"]?.stringValue != nil || item.data?["muted"]?.boolValue == true
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name.isEmpty ? ruleTitle : name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(palette.text)
+                        if let since, let sinceText = formatSince(since) {
+                            Text("自 \(sinceText)")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                        if let path, !path.isEmpty {
+                            Text(path)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if isClosed {
+                            Label("已关掉，这类也不再提。", systemImage: "nosign")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textTertiary)
+                                .padding(.top, 2)
+                        } else {
+                            HStack(spacing: 10) {
+                                Button {
+                                    onActNotice(item, "dismiss")
+                                } label: {
+                                    Text("忽略")
+                                        .font(CodegTheme.micro.weight(.medium))
+                                        .foregroundStyle(palette.textSecondary)
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 26)
+                                        .background(palette.surface, in: Capsule())
+                                }
+                                .buttonStyle(CodegButtonStyle())
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+
+                    if idx < visible.count - 1 {
+                        Divider().overlay(palette.border.opacity(0.6))
+                    }
+                }
+
+                if hiddenCount > 0 || (expanded && rows.count > 3) {
+                    HStack(spacing: 10) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                expanded.toggle()
+                            }
+                        } label: {
+                            Text(expanded ? "收起" : "展开全部")
+                                .font(CodegTheme.caption.weight(.semibold))
+                                .foregroundStyle(palette.text)
+                                .padding(.horizontal, 14)
+                                .frame(height: 32)
+                                .background(palette.surface, in: Capsule())
+                                .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                        }
+                        .buttonStyle(CodegButtonStyle())
+
+                        if hiddenCount > 0 {
+                            Text("还有 \(hiddenCount) 条")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(14)
+
+            Divider().overlay(palette.border.opacity(0.7))
+
+            HStack(spacing: 10) {
+                if allMuted {
+                    Label("这类不会再提。在偏好里重新打开", systemImage: "bell.slash")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                } else if let first = rows.first {
+                    Button {
+                        onActNotice(first, "mute_kind")
+                    } label: {
+                        Label("此类不再提醒", systemImage: "bell.slash")
+                            .font(CodegTheme.caption.weight(.medium))
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func formatSince(_ iso: String) -> String? {
+        guard let date = ChineseTime.parseDate(iso) else { return iso }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "M月d日 EEE HH:mm"
+        return df.string(from: date)
     }
 }
 
@@ -1010,7 +1356,17 @@ private struct PATimelineRowView: View {
         if let liveOverrideText, !liveOverrideText.isEmpty {
             return liveOverrideText
         }
-        return row.body
+        if !row.body.isEmpty {
+            return row.body
+        }
+        // Fallback: in-flight / step-split replies store paragraphs in `data.texts`
+        if let texts = row.data?["texts"]?.arrayValue, !texts.isEmpty {
+            let joined = texts.compactMap { $0["text"]?.stringValue }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: "\n\n")
+            if !joined.isEmpty { return joined }
+        }
+        return ""
     }
 
     var body: some View {
@@ -1074,15 +1430,20 @@ private struct PATimelineRowView: View {
                         Button { onShareText(effectiveBody) } label: { Label("分享", systemImage: "square.and.arrow.up") }
                     }
 
-                if row.readAt != nil || row.status == "delivered" || row.status == "done" {
+                let interrupted = row.status == "interrupted"
+                let merged = row.data?["merged"]?.boolValue == true && !interrupted
+                let received = !interrupted && (row.readAt != nil || merged)
+                if received {
                     Text("👍")
-                        .font(.system(size: 13))
-                        .padding(3)
+                        .font(.system(size: 12))
+                        .frame(width: 22, height: 22)
                         .background(palette.background, in: Circle())
-                        .offset(x: -10, y: 10)
+                        .overlay(Circle().stroke(palette.border, lineWidth: 0.6))
+                        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+                        .offset(x: -8, y: 8)
                 }
             }
-            .padding(.bottom, (row.readAt != nil) ? 6 : 0)
+            .padding(.bottom, (row.readAt != nil || row.data?["merged"]?.boolValue == true) ? 8 : 0)
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 44)
@@ -1627,7 +1988,9 @@ private struct PersonalAgentComposerBar: View {
                     text: $text,
                     isFocused: $isFocused,
                     measuredHeight: $inputHeight,
-                    placeholder: "随时向\(session.displayName)发话…",
+                    placeholder: session.isTurnActive
+                        ? "\(session.displayName) 正在处理，你的消息会排在后面"
+                        : "随时向\(session.displayName)发话…",
                     textColor: UIColor(palette.text),
                     placeholderColor: UIColor(palette.textTertiary),
                     tintColor: UIColor(palette.accent),

@@ -73,6 +73,24 @@ final class CodegClient {
         }
     }
 
+    func callPlain<T: Decodable>(
+        _ command: String,
+        args: [String: Any] = [:],
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let data = try await perform(command, args: args)
+        guard !data.isEmpty else {
+            throw CodegAPIError(code: "empty", message: "响应为空", status: nil)
+        }
+        do {
+            return try CodegJSON.plainDecoder.decode(type, from: data)
+        } catch let error as CodegAPIError {
+            throw error
+        } catch {
+            throw CodegAPIError(code: "decode", message: "响应无法解析", status: nil)
+        }
+    }
+
     func callVoid(_ command: String, args: [String: Any] = [:]) async throws {
         _ = try await perform(command, args: args)
     }
@@ -250,16 +268,16 @@ final class CodegClient {
         try await call("assistant_list")
     }
 
-    // MARK: - Personal Agent (个人助手)
+    // MARK: - Personal Agent (个人助手 — wire format uses explicit snake_case CodingKeys, so decode with plainDecoder)
 
     func listPersonalAgentBots() async throws -> [PersonalAgentRosterEntry] {
-        try await call("personal_agent_bots")
+        try await callPlain("personal_agent_bots")
     }
 
     func getPersonalAgent(botId: Int?) async throws -> PersonalAgentSnapshot {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_get", args: args)
+        return try await callPlain("personal_agent_get", args: args)
     }
 
     func createPersonalAgentBot(
@@ -285,7 +303,7 @@ final class CodegClient {
         } else {
             draft["work"] = ["kind": "same_as_brain"]
         }
-        return try await call("personal_agent_bot_create", args: ["draft": draft])
+        return try await callPlain("personal_agent_bot_create", args: ["draft": draft])
     }
 
     func deletePersonalAgentBot(botId: Int, deleteWorkdir: Bool = false) async throws {
@@ -308,7 +326,7 @@ final class CodegClient {
         var args: [String: Any] = ["limit": limit]
         if let botId { args["botId"] = botId }
         if let beforeId { args["beforeId"] = beforeId }
-        return try await call("personal_agent_timeline", args: args)
+        return try await callPlain("personal_agent_timeline", args: args)
     }
 
     func getPersonalAgentTimelineChanges(botId: Int?, after: PATimelineCursor?) async throws -> PATimelineChanges {
@@ -317,7 +335,7 @@ final class CodegClient {
         if let after {
             args["after"] = ["updated_at": after.updatedAt, "id": after.id]
         }
-        return try await call("personal_agent_timeline_updated_since", args: args)
+        return try await callPlain("personal_agent_timeline_updated_since", args: args)
     }
 
     func sendPersonalAgentMessage(
@@ -330,7 +348,7 @@ final class CodegClient {
         if let botId { args["botId"] = botId }
         if let blocks, !blocks.isEmpty { args["blocks"] = blocks }
         if let replyTo { args["replyTo"] = replyTo }
-        return try await call("personal_agent_send", args: args)
+        return try await callPlain("personal_agent_send", args: args)
     }
 
     func cancelPersonalAgent(botId: Int?) async throws {
@@ -379,13 +397,13 @@ final class CodegClient {
     func getPersonalAgentActivity(botId: Int?) async throws -> PAActivityResponse {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_activity", args: args)
+        return try await callPlain("personal_agent_activity", args: args)
     }
 
     func getPersonalAgentOutputs(botId: Int?) async throws -> [PAOutputDoc] {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_outputs", args: args)
+        return try await callPlain("personal_agent_outputs", args: args)
     }
 
     func readPersonalAgentOutput(botId: Int?, path: String) async throws -> String {
@@ -398,7 +416,7 @@ final class CodegClient {
     func getPersonalAgentFiles(botId: Int?) async throws -> [PAWorkspaceFile] {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_files", args: args)
+        return try await callPlain("personal_agent_files", args: args)
     }
 
     func savePersonalAgentFile(botId: Int?, name: String, content: String) async throws {
@@ -410,13 +428,13 @@ final class CodegClient {
     func getPersonalAgentStats(botId: Int?, days: Int = 14) async throws -> PAStatsResponse {
         var args: [String: Any] = ["days": days]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_stats", args: args)
+        return try await callPlain("personal_agent_stats", args: args)
     }
 
     func listPersonalAgentRoutines(botId: Int?) async throws -> [PARoutine] {
         var args: [String: Any] = [:]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_routines", args: args)
+        return try await callPlain("personal_agent_routines", args: args)
     }
 
     func savePersonalAgentRoutine(
@@ -437,7 +455,7 @@ final class CodegClient {
         var args: [String: Any] = ["draft": draft]
         if let botId { args["botId"] = botId }
         if let routineId { args["routineId"] = routineId }
-        return try await call("personal_agent_routine_save", args: args)
+        return try await callPlain("personal_agent_routine_save", args: args)
     }
 
     func actPersonalAgentRoutine(botId: Int?, routineId: Int, action: String) async throws -> PARoutine {
@@ -446,13 +464,13 @@ final class CodegClient {
             "action": action,
         ]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_routine_act", args: args)
+        return try await callPlain("personal_agent_routine_act", args: args)
     }
 
     func searchPersonalAgentHistory(botId: Int?, query: String) async throws -> PAHistoryResults {
         var args: [String: Any] = ["query": query]
         if let botId { args["botId"] = botId }
-        return try await call("personal_agent_history_search", args: args)
+        return try await callPlain("personal_agent_history_search", args: args)
     }
 
     func actPersonalAgentNotice(botId: Int?, noticeId: Int, action: String, text: String? = nil) async throws -> PATimelineRow {
@@ -462,7 +480,7 @@ final class CodegClient {
         ]
         if let botId { args["botId"] = botId }
         if let text { args["text"] = text }
-        return try await call("personal_agent_notice_act", args: args)
+        return try await callPlain("personal_agent_notice_act", args: args)
     }
 
     func respondPersonalAgentPermission(botId: Int?, requestId: String, optionId: String) async throws {

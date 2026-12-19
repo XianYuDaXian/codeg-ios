@@ -139,11 +139,19 @@ struct FileLinkTarget: Identifiable, Equatable {
 
 // MARK: - Message Interaction Environment
 
+struct ImageGalleryPayload: Identifiable {
+    let id = UUID()
+    let images: [UIImage]
+    let titles: [String]
+    let initialIndex: Int
+}
+
 struct MessageInteractionActions {
     var onQuote: ((String) -> Void)?
     var onAsk: ((String) -> Void)?
     var onSelectText: ((String) -> Void)?
     var onOpenFile: ((FileLinkTarget) -> Void)?
+    var onOpenImages: ((ImageGalleryPayload) -> Void)?
 }
 
 private struct MessageInteractionActionsKey: EnvironmentKey {

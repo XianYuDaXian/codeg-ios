@@ -1295,6 +1295,7 @@ struct PlanBlock: View {
 
 struct BlockImage: View {
     @Environment(\.codegPalette) private var palette
+    @Environment(\.messageActions) private var messageActions
     let data: String?
     let rawData: Data?
     let mimeType: String?
@@ -1341,27 +1342,33 @@ struct BlockImage: View {
 
     var body: some View {
         if let image = resolvedImage {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 260, maxHeight: 220)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(palette.borderStrong, lineWidth: 0.5)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .onTapGesture {
+            Button {
+                if let openImages = messageActions.onOpenImages {
+                    openImages(ImageGalleryPayload(images: [image], titles: [caption], initialIndex: 0))
+                } else {
                     showFullscreen = true
                 }
-                .fullScreenCover(isPresented: $showFullscreen) {
-                    ImageAttachmentLightbox(
-                        image: image,
-                        title: caption,
-                        onEditImage: nil,
-                        onClose: { showFullscreen = false }
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 260, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.borderStrong, lineWidth: 0.5)
                     )
-                }
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .fullScreenCover(isPresented: $showFullscreen) {
+                ImageAttachmentLightbox(
+                    image: image,
+                    title: caption,
+                    onEditImage: nil,
+                    onClose: { showFullscreen = false }
+                )
+            }
         } else {
             Label(caption, systemImage: "photo")
                 .font(CodegTheme.secondary)
@@ -1381,6 +1388,7 @@ struct BlockImage: View {
 /// swipeable gallery where each photo supports pinch-to-zoom and direct thumbnail selection.
 struct PhotoStackView: View {
     @Environment(\.codegPalette) private var palette
+    @Environment(\.messageActions) private var messageActions
     let items: [ImagePieceData]
     var alignment: HorizontalAlignment = .trailing
 
@@ -1403,48 +1411,58 @@ struct PhotoStackView: View {
             BlockImage(data: only.item.data, rawData: only.item.rawData, mimeType: only.item.mimeType, uri: only.item.uri)
         } else {
             let previewSlice = Array(photos.prefix(3))
-            ZStack {
-                ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
-                    let angle: Double = idx == 0 ? 0 : (idx == 1 ? 5.0 : -6.0)
-                    let xOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? 10 : -11)
-                    let yOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? -4 : -7)
-                    let scale: CGFloat = idx == 0 ? 1.0 : (idx == 1 ? 0.95 : 0.90)
-
-                    Image(uiImage: entry.image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 210, height: 170)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(idx == 0 ? palette.borderStrong : palette.border, lineWidth: idx == 0 ? 1.0 : 0.7)
-                        )
-                        .shadow(color: .black.opacity(idx == 0 ? 0.28 : 0.16), radius: idx == 0 ? 8 : 4, y: idx == 0 ? 4 : 2)
-                        .scaleEffect(scale)
-                        .rotationEffect(.degrees(angle))
-                        .offset(x: xOff, y: yOff)
+            Button {
+                if let openImages = messageActions.onOpenImages {
+                    openImages(ImageGalleryPayload(
+                        images: photos.map(\.image),
+                        titles: photos.map(\.item.caption),
+                        initialIndex: 0
+                    ))
+                } else {
+                    showGallery = true
                 }
+            } label: {
+                ZStack {
+                    ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
+                        let angle: Double = idx == 0 ? 0 : (idx == 1 ? 5.0 : -6.0)
+                        let xOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? 10 : -11)
+                        let yOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? -4 : -7)
+                        let scale: CGFloat = idx == 0 ? 1.0 : (idx == 1 ? 0.95 : 0.90)
 
-                // Count badge pinned to bottom-right of the front card
-                HStack(spacing: 4) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("\(photos.count) 张")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        Image(uiImage: entry.image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 210, height: 170)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(idx == 0 ? palette.borderStrong : palette.border, lineWidth: idx == 0 ? 1.0 : 0.7)
+                            )
+                            .shadow(color: .black.opacity(idx == 0 ? 0.28 : 0.16), radius: idx == 0 ? 8 : 4, y: idx == 0 ? 4 : 2)
+                            .scaleEffect(scale)
+                            .rotationEffect(.degrees(angle))
+                            .offset(x: xOff, y: yOff)
+                    }
+
+                    // Count badge pinned to bottom-right of the front card
+                    HStack(spacing: 4) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("\(photos.count) 张")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.5))
+                    .frame(width: 210, height: 170, alignment: .bottomTrailing)
+                    .padding(10)
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.black.opacity(0.68), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.5))
-                .frame(width: 210, height: 170, alignment: .bottomTrailing)
-                .padding(10)
+                .frame(width: 236, height: 192)
+                .contentShape(Rectangle())
             }
-            .frame(width: 236, height: 192)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                showGallery = true
-            }
+            .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
             .fullScreenCover(isPresented: $showGallery) {
                 ImageGalleryLightbox(

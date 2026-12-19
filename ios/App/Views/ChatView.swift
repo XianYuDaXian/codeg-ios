@@ -298,6 +298,7 @@ struct ChatContent: View {
     @State private var visibleTurnLimit = 24
     @State private var selectingTextItem: ShareTextItem?
     @State private var askingExcerptItem: ShareTextItem?
+    @State private var galleryPayload: ImageGalleryPayload?
 
     private var visibleTurns: ArraySlice<MessageTurn> {
         let total = session.turns.count
@@ -443,6 +444,9 @@ struct ChatContent: View {
                             },
                             onOpenFile: { target in
                                 onOpenFileLink(target)
+                            },
+                            onOpenImages: { payload in
+                                galleryPayload = payload
                             }
                         ))
                         .environment(\.openURL, OpenURLAction { url in
@@ -564,6 +568,22 @@ struct ChatContent: View {
         .sheet(item: $askingExcerptItem) { item in
             QuickQuoteAskSheet(excerpt: item.text) { question in
                 sendQuotedAsk(excerpt: item.text, question: question)
+            }
+        }
+        .fullScreenCover(item: $galleryPayload) { payload in
+            if payload.images.count == 1, let only = payload.images.first {
+                ImageAttachmentLightbox(
+                    image: only,
+                    title: payload.titles.first ?? "图片",
+                    onEditImage: nil,
+                    onClose: { galleryPayload = nil }
+                )
+            } else {
+                ImageGalleryLightbox(
+                    images: payload.images,
+                    titles: payload.titles,
+                    onClose: { galleryPayload = nil }
+                )
             }
         }
     }
