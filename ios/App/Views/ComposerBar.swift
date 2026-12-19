@@ -27,11 +27,56 @@ struct ComposerBar: View {
     @State private var loadingPhotos = false
     @State private var pulse = false
     @State private var previewAttachment: PromptAttachment?
+    @State private var showBtwSheet = false
+    @State private var showGoalSheet = false
+    @State private var skippedKsTerms: Set<String> = []
+    @State private var mentionCategory: MentionCategory = .agents
+    @State private var cachedMentionFiles: [WorkspaceFileEntry] = []
+    @State private var cachedMentionCommits: [GitLogEntry] = []
+    @State private var loadedMentionWorkspace: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !session.asyncTasks.isEmpty {
                 AsyncTaskBannerStrip(tasks: session.asyncTasks, onTap: onOpenAsyncTasks)
+            }
+
+            // Slash ("/") command panel or Mention ("@") panel floating right above composer
+            if let slashQuery = activeSlashQuery {
+                SlashCommandPanel(
+                    commands: session.availableCommands,
+                    query: slashQuery
+                ) { cmd in
+                    let name = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
+                    text = "\(name) "
+                }
+            } else if let mentionQuery = activeMentionQuery {
+                MentionSuggestionPanel(
+                    query: mentionQuery,
+                    workspaceRoot: session.folderPath ?? model.draftFolder?.path,
+                    workspaceFiles: cachedMentionFiles,
+                    gitCommits: cachedMentionCommits,
+                    selectedCategory: $mentionCategory
+                ) { insertion in
+                    replaceTrailingMention(with: insertion)
+                }
+            }
+
+            // Keysmith rewrite hit preview panel
+            let ksHits = activeKsHits
+            if !ksHits.isEmpty {
+                KeysmithRewritePreviewCard(
+                    hits: ksHits,
+                    skipped: skippedKsTerms
+                ) { term in
+                    if skippedKsTerms.contains(term) {
+                        skippedKsTerms.remove(term)
+                    } else {
+                        skippedKsTerms.insert(term)
+                    }
+                    let skippedArray = Array(skippedKsTerms)
+                    Task { await session.syncKeysmithSkipped(skippedArray) }
+                }
             }
 
             parameterStrip
@@ -174,12 +219,34 @@ struct ComposerBar: View {
         .onAppear {
             absorbPendingAttachments()
             handlePendingComposerAction()
+            absorbPendingInsertText()
+            if session.isKeysmithEligible {
+                Task { await model.loadKsRules(for: session.agentType) }
+            }
         }
         .onChange(of: model.pendingAttachments.count) { _, _ in
             absorbPendingAttachments()
         }
         .onChange(of: model.pendingComposerAction) { _, _ in
             handlePendingComposerAction()
+        }
+        .onChange(of: model.pendingInsertText) { _, _ in
+            absorbPendingInsertText()
+        }
+        .onChange(of: text) { _, _ in
+            if activeMentionQuery != nil {
+                Task { await loadMentionResourcesIfNeeded() }
+            }
+        }
+        .sheet(isPresented: $showBtwSheet) {
+            SideQuestionSheet { question in
+                Task { await session.sendBtw(question: question) }
+            }
+        }
+        .sheet(isPresented: $showGoalSheet) {
+            GoalControlSheet { kind, objective, budget in
+                Task { await session.sendGoal(actionKind: kind, objective: objective, tokenBudget: budget) }
+            }
         }
         .fullScreenCover(item: $previewAttachment) { item in
             if let data = item.previewData, let img = UIImage(data: data) {
@@ -287,7 +354,12 @@ struct ComposerBar: View {
                     Button {
                         let next = !rewriteOn
                         model.draftKeysmithRewrite = next
-                        Task { await session.toggleKeysmithRewrite(next) }
+                        Task {
+                            await session.toggleKeysmithRewrite(next)
+                            if next {
+                                await model.loadKsRules(for: session.agentType)
+                            }
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
@@ -306,9 +378,108 @@ struct ComposerBar: View {
                     .buttonStyle(CodegButtonStyle())
                     .disabled(session.keysmithBusy)
                 }
+
+                // Side Question ("旁问") & Goal ("目标") quick buttons
+                if session.agentType == "grok" || session.availableCommands.contains(where: { $0.name.lowercased().contains("btw") || $0.name.lowercased().contains("goal") }) {
+                    Button {
+                        showBtwSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "questionmark.circle")
+                                .font(.system(size: 13))
+                            Text("旁问")
+                                .font(CodegTheme.caption.weight(.medium))
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("旁问")
+
+                    Button {
+                        showGoalSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 13))
+                            Text("目标")
+                                .font(CodegTheme.caption.weight(.medium))
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("目标")
+                }
             }
             .padding(.horizontal, 2)
         }
+    }
+
+    private var activeSlashQuery: String? {
+        guard text.hasPrefix("/") else { return nil }
+        let after = String(text.dropFirst())
+        // Close slash panel once the user has typed a space/newline after the command name
+        if after.contains(" ") || after.contains("\n") { return nil }
+        return after
+    }
+
+    private var activeMentionQuery: String? {
+        guard let atIdx = text.lastIndex(of: "@") else { return nil }
+        // Require start-of-text or whitespace right before `@` (avoid triggering inside emails)
+        if atIdx > text.startIndex {
+            let prev = text[text.index(before: atIdx)]
+            if !prev.isWhitespace && prev != "\n" { return nil }
+        }
+        let after = String(text[text.index(after: atIdx)...])
+        if after.contains(" ") || after.contains("\n") { return nil }
+        return after
+    }
+
+    private var activeKsHits: [KsRewriteHit] {
+        guard session.isKeysmithEligible else { return [] }
+        let rewriteOn = session.keysmithStatus?.rewrite ?? model.draftKeysmithRewrite
+        guard rewriteOn, !text.isEmpty else { return [] }
+        return model.matchingKsHits(for: text, agentType: session.agentType)
+    }
+
+    private func replaceTrailingMention(with insertion: String) {
+        guard let atIdx = text.lastIndex(of: "@") else {
+            text += insertion
+            return
+        }
+        text = String(text[..<atIdx]) + insertion
+    }
+
+    private func absorbPendingInsertText() {
+        guard let snippet = model.pendingInsertText, !snippet.isEmpty else { return }
+        model.pendingInsertText = nil
+        if text.isEmpty {
+            text = snippet
+        } else if text.hasSuffix(" ") || text.hasSuffix("\n") {
+            text += snippet
+        } else {
+            text += " " + snippet
+        }
+    }
+
+    private func loadMentionResourcesIfNeeded() async {
+        guard let root = session.folderPath ?? model.draftFolder?.path,
+              !root.isEmpty,
+              loadedMentionWorkspace != root,
+              let client = model.apiClient else { return }
+        loadedMentionWorkspace = root
+        async let files = try? client.listWorkspaceFiles(path: root)
+        async let commits = try? client.gitLog(path: root, limit: 30)
+        let (f, c) = await (files, commits)
+        if let f { cachedMentionFiles = f }
+        if let c { cachedMentionCommits = c.entries }
     }
 
     private var activeFolderLabel: String {

@@ -117,8 +117,12 @@ struct ModelConfigSheet: View {
                 .foregroundStyle(palette.textSecondary)
                 .padding(.leading, 4)
 
-            let available = model.agents.filter(\.available)
-            let display = available.isEmpty ? model.agents : available
+            let enabledAgents = model.agents
+                .filter { $0.enabled && $0.available }
+                .sorted { $0.sortOrder < $1.sortOrder }
+            let display = enabledAgents.isEmpty
+                ? model.agents.filter(\.enabled).sorted { $0.sortOrder < $1.sortOrder }
+                : enabledAgents
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 ForEach(display) { agent in
                     let isSelected = activeAgent == agent.agentType

@@ -28,6 +28,8 @@ enum AcpEvent: Equatable {
     case statusChanged(status: String)
     case planUpdate([PlanEntry])
     case sessionConfigOptions([SessionConfigOptionInfo])
+    case availableCommands([AvailableCommandInfo])
+    case interactionResult(GrokInteractionResult)
     case modeChanged(modeId: String)
     case grokModeChanged(permissionMode: String, planMode: Bool)
     case configOptionRejected(optionName: String, requested: String, actual: String)
@@ -119,6 +121,17 @@ enum AcpEvent: Equatable {
             return .unknown(type)
         case "session_config_options":
             return .sessionConfigOptions(CodegJSONRead.decodeConfigOptions(raw["config_options"]))
+        case "available_commands":
+            return .availableCommands(CodegJSONRead.decodeAvailableCommands(raw["commands"]))
+        case "grok_interaction_result", "interaction_result":
+            let payload = CodegJSONRead.object(raw["result"]).isEmpty ? raw : CodegJSONRead.object(raw["result"])
+            return .interactionResult(GrokInteractionResult(
+                id: CodegJSONRead.string(payload["id"]) ?? UUID().uuidString,
+                kind: CodegJSONRead.string(payload["kind"]) ?? "",
+                status: CodegJSONRead.string(payload["status"]) ?? "completed",
+                text: CodegJSONRead.string(payload["text"]),
+                reason: CodegJSONRead.string(payload["reason"])
+            ))
         case "mode_changed":
             return .modeChanged(modeId: CodegJSONRead.string(raw["mode_id"]) ?? "")
         case "grok_mode_changed":
@@ -162,7 +175,8 @@ enum CodegSnapshotParser {
             eventSeq: eventSeq,
             modes: CodegJSONRead.decodeModes(raw["modes"]),
             configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"]),
-            asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord)
+            asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord),
+            availableCommands: CodegJSONRead.decodeAvailableCommands(raw["available_commands"])
         )
     }
 }
@@ -395,6 +409,16 @@ enum CodegJSONRead {
             return nil
         }
         return decoded
+    }
+
+    static func decodeAvailableCommands(_ value: Any?) -> [AvailableCommandInfo] {
+        let items = array(value)
+        guard !items.isEmpty, JSONSerialization.isValidJSONObject(items),
+              let data = try? JSONSerialization.data(withJSONObject: items, options: []),
+              let decoded = try? CodegJSON.decoder.decode([AvailableCommandInfo].self, from: data) else {
+            return []
+        }
+        return decoded.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     static func asyncTaskRecord(_ value: Any) -> AsyncTaskRecord? {

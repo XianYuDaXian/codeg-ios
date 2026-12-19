@@ -443,7 +443,7 @@ struct AuxiliaryPanelView: View {
                 if case .image = block { return true }
                 return false
             }
-            let cleaned = CodegPlainText.cleanSummary(text, maxChars: 90)
+            let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(text), maxChars: 90)
             let preview = cleaned.isEmpty ? (hasImg ? "[图片消息]" : "（空消息）") : cleaned
             result.append(NavTurnItem(id: turn.id, index: idx, preview: preview, hasImage: hasImg))
         }

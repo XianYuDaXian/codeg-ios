@@ -5,6 +5,7 @@ struct ChatView: View {
     @Environment(\.codegPalette) private var palette
 
     let route: ChatRoute
+    @Binding var isAuxPanelOpen: Bool
     var onOpenDrawer: () -> Void
     var onNewChat: () -> Void
     var onSwitchDraftConfig: (_ agentType: String, _ folderId: Int?) -> Void
@@ -47,12 +48,27 @@ struct ChatView: View {
             }
         }
         .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.88), value: showAuxPanel)
+        .onChange(of: showAuxPanel) { _, open in
+            isAuxPanelOpen = open
+        }
+        .onChange(of: model.pendingOpenAuxOverview) { _, shouldOpen in
+            guard shouldOpen else { return }
+            model.pendingOpenAuxOverview = false
+            auxTab = .overview
+            showAuxPanel = true
+        }
         .task(id: route) {
             session?.stop()
             session = nil
             missing = false
             showAuxPanel = false
+            isAuxPanelOpen = false
             await ensureSession()
+            if model.pendingOpenAuxOverview {
+                model.pendingOpenAuxOverview = false
+                auxTab = .overview
+                showAuxPanel = true
+            }
         }
         .onChange(of: model.conversations.count) { _, _ in
             Task { await ensureSession() }
@@ -65,7 +81,10 @@ struct ChatView: View {
             session = nil
             Task { await ensureSession() }
         }
-        .onDisappear { session?.stop() }
+        .onDisappear {
+            isAuxPanelOpen = false
+            session?.stop()
+        }
         .sheet(isPresented: $showModelConfig) {
             ModelConfigSheet(
                 liveSession: session,
@@ -313,7 +332,7 @@ struct ChatContent: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 18) {
                             if session.isDraft {
                                 newChatEmptyState
                             } else {
@@ -560,6 +579,53 @@ struct ChatContent: View {
                     Task { await session.answerPlanApproval(decision: decision, feedback: feedback) }
                 }
                 .id(plan.approvalId)
+            }
+
+            if !session.grokInteractions.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(session.grokInteractions) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: item.kind == "btw" ? "questionmark.circle.fill" : "scope")
+                                .font(.system(size: 13))
+                                .foregroundStyle(item.status == "failed" ? palette.destructive : palette.accent)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.kind == "btw" ? "旁问" : "目标")
+                                        .font(CodegTheme.micro.weight(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                    if item.status == "pending" {
+                                        ProgressView().controlSize(.mini).tint(palette.accent)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        session.dismissInteraction(item.id)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(palette.textTertiary)
+                                    }
+                                    .buttonStyle(CodegButtonStyle())
+                                }
+                                if let text = item.text, !text.isEmpty {
+                                    Text(text)
+                                        .font(CodegTheme.caption)
+                                        .foregroundStyle(palette.text)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else if let reason = item.reason, !reason.isEmpty {
+                                    Text(reason)
+                                        .font(CodegTheme.caption)
+                                        .foregroundStyle(palette.textSecondary)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                    }
+                }
             }
 
             ComposerBar(

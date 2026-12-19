@@ -220,6 +220,62 @@ final class CodegClient {
         ])
     }
 
+    func updateConversationTitle(conversationId: Int, title: String) async throws {
+        try await callVoid("update_conversation_title", args: [
+            "conversationId": conversationId,
+            "title": title,
+        ])
+    }
+
+    func updateConversationStatus(conversationId: Int, status: String) async throws {
+        try await callVoid("update_conversation_status", args: [
+            "conversationId": conversationId,
+            "status": status,
+        ])
+    }
+
+    func listConversationTags() async throws -> [ConversationTagInfo] {
+        try await call("list_conversation_tags")
+    }
+
+    func updateConversationTags(conversationId: Int, add: [Int] = [], remove: [Int] = []) async throws {
+        try await callVoid("update_conversation_tags", args: [
+            "conversationId": conversationId,
+            "add": add,
+            "remove": remove,
+        ])
+    }
+
+    func assistantList() async throws -> [AssistantInfo] {
+        try await call("assistant_list")
+    }
+
+    func sendGrokInteraction(connectionId: String, command: [String: Any]) async throws -> GrokInteractionResult {
+        try await call("acp_send_grok_interaction", args: [
+            "connectionId": connectionId,
+            "command": command,
+        ])
+    }
+
+    func goalControl(connectionId: String, action: String) async throws {
+        try await callVoid("acp_goal_control", args: [
+            "connectionId": connectionId,
+            "action": action,
+        ])
+    }
+
+    func ksRulesList(agentType: String) async throws -> KsRulesResponse {
+        let data = try await perform("ks_rules_list", args: ["agentType": agentType])
+        return try CodegJSON.plainDecoder.decode(KsRulesResponse.self, from: data)
+    }
+
+    func ksPreviewSelect(connectionId: String, skipped: [String]) async throws {
+        try await callVoid("ks_preview_select", args: [
+            "connectionId": connectionId,
+            "skipped": skipped,
+        ])
+    }
+
     func getHomeDirectory() async throws -> String {
         try await call("get_home_directory")
     }

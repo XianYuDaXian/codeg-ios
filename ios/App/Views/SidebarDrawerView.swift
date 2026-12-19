@@ -16,6 +16,9 @@ struct SidebarDrawerView: View {
     var onNewChatMode: () -> Void
     var onNewConversationInFolder: (Int) -> Void
     var onOpenFolderPicker: (_ startBrowsing: Bool) -> Void
+    var onOpenConversationDetails: (DbConversationSummary) -> Void
+    var onMentionConversation: (DbConversationSummary) -> Void
+    var onSelectAssistant: (AssistantInfo) -> Void
     var onClose: () -> Void
     var onOpenServers: () -> Void
     var onOpenSettings: () -> Void
@@ -25,9 +28,13 @@ struct SidebarDrawerView: View {
     @State private var foldersExpanded = false
     @State private var expandedFolderIds: Set<Int> = []
     @State private var chatsExpanded = false
+    @State private var assistantsExpanded = false
     @State private var recentExpanded = true
     @State private var recentFilter: RecentFilter = .all
     @State private var showAllRecent = false
+    @State private var renamingConversation: DbConversationSummary?
+    @State private var renameDraft = ""
+    @State private var detailAssistant: AssistantInfo?
 
     // Cached derived lists (recomputed only when underlying data/filter changes — zero work during 120fps drag)
     @State private var cachedFolderNames: [Int: String] = [:]
@@ -60,6 +67,81 @@ struct SidebarDrawerView: View {
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
         .onChange(of: model.conversations) { _, _ in rebuildCache() }
         .onChange(of: model.folders) { _, _ in rebuildCache() }
+        .alert("重命名会话", isPresented: Binding(
+            get: { renamingConversation != nil },
+            set: { if !$0 { renamingConversation = nil } }
+        )) {
+            TextField("新标题", text: $renameDraft)
+            Button("保存") {
+                if let target = renamingConversation {
+                    let nextTitle = renameDraft
+                    renamingConversation = nil
+                    Task { await model.renameConversation(target, title: nextTitle) }
+                }
+            }
+            Button("取消", role: .cancel) { renamingConversation = nil }
+        }
+        .sheet(item: $detailAssistant) { assistant in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .font(.system(size: 28))
+                                .foregroundStyle(palette.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(assistant.name)
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(palette.text)
+                                Text(model.agentDisplayName(assistant.agentType))
+                                    .font(CodegTheme.caption)
+                                    .foregroundStyle(palette.textSecondary)
+                            }
+                        }
+                        if !assistant.description.isEmpty {
+                            Text(assistant.description)
+                                .font(CodegTheme.secondary)
+                                .foregroundStyle(palette.text)
+                        }
+                        if !assistant.instructions.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("系统指令")
+                                    .font(CodegTheme.caption.weight(.semibold))
+                                    .foregroundStyle(palette.textTertiary)
+                                Text(assistant.instructions)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                        Button {
+                            detailAssistant = nil
+                            onSelectAssistant(assistant)
+                        } label: {
+                            Text("使用此助手发起会话")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(palette.accentForeground)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(CodegButtonStyle())
+                    }
+                    .padding(16)
+                }
+                .background(palette.sheetBackground.ignoresSafeArea())
+                .navigationTitle("助手详情")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("关闭") { detailAssistant = nil }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private var header: some View {
@@ -229,6 +311,79 @@ struct SidebarDrawerView: View {
                         ) {
                             headerIconButton("square.and.pencil", label: "新建聊天") {
                                 onNewChatMode()
+                            }
+                        }
+                    }
+
+                    // 2b. 助手 (Assistants)
+                    let enabledAssistants = model.assistants.filter { a in
+                        guard a.enabled else { return false }
+                        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        guard !needle.isEmpty else { return true }
+                        return a.name.lowercased().contains(needle) || a.description.lowercased().contains(needle)
+                    }
+                    if !enabledAssistants.isEmpty || query.isEmpty {
+                        Section {
+                            if assistantsExpanded || !query.isEmpty {
+                                if enabledAssistants.isEmpty {
+                                    Text("暂无已启用的助手")
+                                        .font(CodegTheme.caption)
+                                        .foregroundStyle(palette.textTertiary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                } else {
+                                    ForEach(enabledAssistants) { assistant in
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                onSelectAssistant(assistant)
+                                            } label: {
+                                                HStack(spacing: 8) {
+                                                    Image(systemName: "sparkles.rectangle.stack")
+                                                        .font(.system(size: 13.5))
+                                                        .foregroundStyle(palette.accent)
+                                                        .frame(width: 20)
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(assistant.name)
+                                                            .font(.system(size: 13.5, weight: .medium))
+                                                            .foregroundStyle(palette.text)
+                                                            .lineLimit(1)
+                                                        if !assistant.description.isEmpty {
+                                                            Text(assistant.description)
+                                                                .font(CodegTheme.micro)
+                                                                .foregroundStyle(palette.textTertiary)
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                    Spacer(minLength: 4)
+                                                }
+                                                .padding(.vertical, 7)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(CodegButtonStyle())
+
+                                            Button {
+                                                detailAssistant = assistant
+                                            } label: {
+                                                Image(systemName: "info.circle")
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(palette.textTertiary)
+                                                    .frame(width: 28, height: 28)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(CodegButtonStyle())
+                                        }
+                                        .padding(.horizontal, 14)
+                                    }
+                                }
+                            }
+                        } header: {
+                            sectionHeader(
+                                title: "助手",
+                                count: enabledAssistants.isEmpty ? nil : enabledAssistants.count,
+                                expanded: assistantsExpanded || !query.isEmpty,
+                                onToggle: { assistantsExpanded.toggle() }
+                            ) {
+                                EmptyView()
                             }
                         }
                     }
@@ -502,17 +657,84 @@ struct SidebarDrawerView: View {
         .padding(.trailing, 8)
         .contextMenu {
             Button {
+                onNewConversationInFolder(conversation.folderId)
+            } label: {
+                Label("新建会话", systemImage: "square.and.pencil")
+            }
+
+            Button {
+                renameDraft = displayTitle(conversation)
+                renamingConversation = conversation
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+
+            Button {
                 Task { await model.togglePin(conversation) }
             } label: {
                 Label(
-                    conversation.pinnedAt == nil ? "置顶会话" : "取消置顶",
+                    conversation.pinnedAt == nil ? "置顶" : "取消置顶",
                     systemImage: conversation.pinnedAt == nil ? "pin" : "pin.slash"
                 )
             }
+
+            Button {
+                onOpenConversationDetails(conversation)
+            } label: {
+                Label("会话详情", systemImage: "info.circle")
+            }
+
+            Button {
+                onMentionConversation(conversation)
+            } label: {
+                Label("添加到会话", systemImage: "at")
+            }
+
+            if !model.conversationTags.isEmpty {
+                Menu {
+                    ForEach(model.conversationTags) { tag in
+                        Button {
+                            Task { await model.toggleConversationTag(conversation, tagId: tag.id, add: true) }
+                        } label: {
+                            Label(tag.name, systemImage: "tag")
+                        }
+                    }
+                } label: {
+                    Label("标签", systemImage: "tag")
+                }
+            }
+
+            Menu {
+                Button {
+                    Task { await model.updateConversationStatus(conversation, status: "in_progress") }
+                } label: {
+                    Label("进行中", systemImage: "circle.dotted")
+                }
+                Button {
+                    Task { await model.updateConversationStatus(conversation, status: "pending_review") }
+                } label: {
+                    Label("待审阅", systemImage: "clock")
+                }
+                Button {
+                    Task { await model.updateConversationStatus(conversation, status: "completed") }
+                } label: {
+                    Label("已完成", systemImage: "checkmark.circle")
+                }
+                Button {
+                    Task { await model.updateConversationStatus(conversation, status: "cancelled") }
+                } label: {
+                    Label("已取消", systemImage: "xmark.circle")
+                }
+            } label: {
+                Label("状态", systemImage: "circle")
+            }
+
+            Divider()
+
             Button(role: .destructive) {
                 Task { await model.deleteConversation(conversation) }
             } label: {
-                Label("删除会话", systemImage: "trash")
+                Label("删除", systemImage: "trash")
             }
         }
     }

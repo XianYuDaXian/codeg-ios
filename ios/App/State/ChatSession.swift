@@ -73,6 +73,8 @@ final class ChatSession: ObservableObject {
     @Published private(set) var noticeMessage: String?
     @Published private(set) var asyncTasks: [AsyncTaskRecord] = []
     @Published private(set) var subagents: [SubagentItem] = []
+    @Published private(set) var availableCommands: [AvailableCommandInfo] = []
+    @Published private(set) var grokInteractions: [GrokInteractionResult] = []
 
     var onConversationChanged: (() -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
@@ -522,6 +524,107 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    func syncKeysmithSkipped(_ skipped: [String]) async {
+        guard let cid = connectionIdValue, isKeysmithEligible else { return }
+        try? await client.ksPreviewSelect(connectionId: cid, skipped: skipped)
+    }
+
+    /// Side question ("旁问" / `/btw`) without interrupting the active conversation stream.
+    func sendBtw(question: String) async {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if connectionIdValue == nil {
+            await connectIfNeeded()
+        }
+        guard let cid = connectionIdValue else {
+            showTransientNotice("请先建立会话连接后再使用旁问")
+            return
+        }
+        let pendingId = UUID().uuidString
+        grokInteractions.append(GrokInteractionResult(
+            id: pendingId,
+            kind: "btw",
+            status: "pending",
+            text: "旁问：\(trimmed)",
+            reason: nil
+        ))
+        do {
+            let result = try await client.sendGrokInteraction(
+                connectionId: cid,
+                command: [
+                    "kind": "btw",
+                    "question": trimmed,
+                ]
+            )
+            grokInteractions.removeAll { $0.id == pendingId }
+            upsertGrokInteraction(result)
+        } catch {
+            grokInteractions.removeAll { $0.id == pendingId }
+            showTransientNotice("旁问发送失败：\(readable(error))")
+        }
+    }
+
+    /// Goal control ("目标" / `/goal`): set, status, pause, resume, clear.
+    func sendGoal(actionKind: String, objective: String? = nil, tokenBudget: Int? = nil) async {
+        if connectionIdValue == nil {
+            await connectIfNeeded()
+        }
+        guard let cid = connectionIdValue else {
+            showTransientNotice("请先建立会话连接后再管理目标")
+            return
+        }
+        if actionKind == "pause" || actionKind == "clear" {
+            do {
+                try await client.goalControl(connectionId: cid, action: actionKind)
+                showTransientNotice(actionKind == "pause" ? "已暂停目标模式" : "已清除当前目标")
+                return
+            } catch {
+                // Fall back to grok interaction command
+            }
+        }
+        var action: [String: Any] = ["kind": actionKind]
+        if actionKind == "set" {
+            let trimmed = (objective ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            action["objective"] = trimmed
+            if let tokenBudget, tokenBudget > 0 {
+                action["token_budget"] = tokenBudget
+            }
+        }
+        do {
+            let result = try await client.sendGrokInteraction(
+                connectionId: cid,
+                command: [
+                    "kind": "goal",
+                    "action": action,
+                ]
+            )
+            upsertGrokInteraction(result)
+            if let text = result.text, !text.isEmpty {
+                showTransientNotice(text)
+            } else {
+                showTransientNotice("已发送目标指令（\(actionKind)）")
+            }
+        } catch {
+            showTransientNotice("目标操作失败：\(readable(error))")
+        }
+    }
+
+    func dismissInteraction(_ id: String) {
+        grokInteractions.removeAll { $0.id == id }
+    }
+
+    private func upsertGrokInteraction(_ result: GrokInteractionResult) {
+        if let idx = grokInteractions.firstIndex(where: { $0.id == result.id }) {
+            grokInteractions[idx] = result
+        } else {
+            grokInteractions.append(result)
+            if grokInteractions.count > 8 {
+                grokInteractions.removeFirst(grokInteractions.count - 8)
+            }
+        }
+    }
+
     func respondPermission(optionId: String) async {
         guard let pending = pendingPermission, let cid = connectionIdValue else { return }
         do {
@@ -743,6 +846,7 @@ final class ChatSession: ObservableObject {
         if folderId == nil { folderId = snapshot.folderId }
         if let snapModes = snapshot.modes { modes = snapModes }
         if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
+        if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         asyncTasks = snapshot.asyncTasks
         syncLiveSubagentsFromBlocks()
         if isPrompting {
@@ -966,6 +1070,10 @@ final class ChatSession: ObservableObject {
             replacePlan(entries)
         case .sessionConfigOptions(let options):
             configOptions = options
+        case .availableCommands(let commands):
+            availableCommands = commands
+        case .interactionResult(let result):
+            upsertGrokInteraction(result)
         case .modeChanged(let modeId):
             if let existing = modes {
                 modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)

@@ -46,6 +46,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var folders: [FolderDetail] = []
     @Published private(set) var conversations: [DbConversationSummary] = []
     @Published private(set) var agents: [AcpAgentInfo] = []
+    @Published private(set) var assistants: [AssistantInfo] = []
+    @Published private(set) var conversationTags: [ConversationTagInfo] = []
+    @Published private(set) var ksRulesByAgent: [String: KsRulesResponse] = [:]
+    @Published var pendingInsertText: String?
+    @Published var pendingOpenAuxOverview = false
     @Published private(set) var isLoadingList = false
     @Published private(set) var listError: String?
     @Published private(set) var inbox: [InboxItem] = []
@@ -394,15 +399,23 @@ final class AppModel: ObservableObject {
             async let folderList = client.listAllFolderDetails()
             async let conversationList = client.listAllConversations()
             async let agentList = client.listAgents()
+            async let assistantList = try? client.assistantList()
+            async let tagList = try? client.listConversationTags()
             async let health = try? client.healthInfo()
             async let iosCfg = try? client.getIosServerSettings()
-            let (nextFolders, nextConversations, nextAgents, healthInfo, loadedIosCfg) = try await (
-                folderList, conversationList, agentList, health, iosCfg
+            let (nextFolders, nextConversations, nextAgents, nextAssistants, nextTags, healthInfo, loadedIosCfg) = try await (
+                folderList, conversationList, agentList, assistantList, tagList, health, iosCfg
             )
             if Task.isCancelled { return }
             folders = nextFolders
             conversations = nextConversations
             agents = nextAgents
+            if let nextAssistants {
+                assistants = nextAssistants.sorted { $0.sortOrder < $1.sortOrder }
+            }
+            if let nextTags {
+                conversationTags = nextTags
+            }
             serverVersion = healthInfo?.version
             if let loadedIosCfg {
                 serverIosSettings = loadedIosCfg
@@ -413,9 +426,10 @@ final class AppModel: ObservableObject {
                 store.update(id) { $0.latencyMs = ms }
                 servers = store.servers
             }
-            if !agents.contains(where: { $0.agentType == draftAgentType && $0.available }),
-               let firstAvailable = agents.first(where: \.available) {
-                draftAgentType = firstAvailable.agentType
+            if !agents.contains(where: { $0.agentType == draftAgentType && $0.enabled && $0.available }),
+               let firstEnabled = agents.filter({ $0.enabled && $0.available }).sorted(by: { $0.sortOrder < $1.sortOrder }).first
+                ?? agents.filter(\.enabled).sorted(by: { $0.sortOrder < $1.sortOrder }).first {
+                draftAgentType = firstEnabled.agentType
             }
             if let savedFolderId = draftFolderId, !folders.contains(where: { $0.id == savedFolderId }) {
                 draftFolderId = nil
@@ -492,6 +506,81 @@ final class AppModel: ObservableObject {
         } catch {
             banner = ShellBanner(message: readable(error), note: true)
         }
+    }
+
+    func renameConversation(_ conversation: DbConversationSummary, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let client else { return }
+        do {
+            try await client.updateConversationTitle(conversationId: conversation.id, title: trimmed)
+            await refresh()
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+        }
+    }
+
+    func updateConversationStatus(_ conversation: DbConversationSummary, status: String) async {
+        guard let client else { return }
+        do {
+            try await client.updateConversationStatus(conversationId: conversation.id, status: status)
+            await refresh()
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+        }
+    }
+
+    func toggleConversationTag(_ conversation: DbConversationSummary, tagId: Int, add: Bool) async {
+        guard let client else { return }
+        do {
+            try await client.updateConversationTags(
+                conversationId: conversation.id,
+                add: add ? [tagId] : [],
+                remove: add ? [] : [tagId]
+            )
+            await refresh()
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+        }
+    }
+
+    func loadKsRules(for agentType: String) async {
+        guard agentType == "grok" || agentType == "codex", let client else { return }
+        if let rules = try? await client.ksRulesList(agentType: agentType) {
+            ksRulesByAgent[agentType] = rules
+        }
+    }
+
+    func matchingKsHits(for text: String, agentType: String) -> [KsRewriteHit] {
+        guard !text.isEmpty, let rules = ksRulesByAgent[agentType] else { return [] }
+        let lowerText = text.lowercased()
+        var hits: [KsRewriteHit] = []
+        var seen = Set<String>()
+
+        for entry in rules.entries where entry.enabled {
+            let target = entry.effectiveTarget
+            guard !target.isEmpty else { continue }
+            for variant in entry.variants {
+                let needle = variant.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !needle.isEmpty, !seen.contains(needle.lowercased()) else { continue }
+                if lowerText.contains(needle.lowercased()) {
+                    seen.insert(needle.lowercased())
+                    hits.append(KsRewriteHit(from: needle, to: target))
+                }
+            }
+        }
+        for rule in rules.official {
+            let needle = rule.from.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !needle.isEmpty, !rule.to.isEmpty, !seen.contains(needle.lowercased()) else { continue }
+            if lowerText.contains(needle.lowercased()) {
+                seen.insert(needle.lowercased())
+                hits.append(KsRewriteHit(from: needle, to: rule.to))
+            }
+        }
+        return hits
+    }
+
+    func queueComposerInsert(_ snippet: String) {
+        pendingInsertText = snippet
     }
 
     func openServerFolder(path: String) async -> FolderDetail? {

@@ -145,6 +145,52 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
     return rawPieces
 }
 
+/// Strips injected harness/context wrapper tags from user prompts when viewing cross-agent sessions
+/// (e.g. `<image_files>...</image_files>`, `<system-reminder>...</system-reminder>`, Grok `<user_query>` interjection envelope).
+enum UserMessageSanitizer {
+    private static let interjectionPrefix = "The user sent a message while you were working:\n<user_query>\n"
+    private static let interjectionSuffix = "\n</user_query>\nIf the user is asking for a response, address the user first. After replying, complete any unfinished tasks from previous turns."
+
+    static func clean(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        // Remove injected context wrapper blocks
+        let stripPatterns = [
+            "<image_files\\b[^>]*>[\\s\\S]*?</image_files>",
+            "<system-reminder\\b[^>]*>[\\s\\S]*?</system-reminder>",
+            "<CONTEXT_SUMMARY\\b[^>]*>[\\s\\S]*?</CONTEXT_SUMMARY>",
+            "<SYSTEM_MESSAGE\\b[^>]*>[\\s\\S]*?</SYSTEM_MESSAGE>",
+            "<ADDITIONAL_METADATA\\b[^>]*>[\\s\\S]*?</ADDITIONAL_METADATA>",
+        ]
+        for pattern in stripPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+            }
+        }
+        // Unwrap Grok mid-turn interjection envelope
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(interjectionPrefix) && trimmed.hasSuffix(interjectionSuffix) {
+            let start = trimmed.index(trimmed.startIndex, offsetBy: interjectionPrefix.count)
+            let end = trimmed.index(trimmed.endIndex, offsetBy: -interjectionSuffix.count)
+            text = String(trimmed[start..<end])
+        } else {
+            // Also unwrap standalone <user_query>...</user_query> or <USER_REQUEST>...</USER_REQUEST>
+            let unwrapPatterns = [
+                "The user sent a message while you were working:\\s*<user_query>\\s*([\\s\\S]*?)\\s*</user_query>\\s*If the user is asking for a response[^\\n]*",
+                "<user_query>\\s*([\\s\\S]*?)\\s*</user_query>",
+                "<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>",
+            ]
+            for pattern in unwrapPatterns {
+                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                    text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
+                }
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 func assistantPlainText(_ blocks: [ContentBlock]) -> String {
     blocks.compactMap { block in
         if case .text(let text) = block { return text }
@@ -184,12 +230,18 @@ struct TurnView: View {
     private var userBody: some View {
         let pieces = turnPieces(turn.blocks)
         if pieces.isEmpty, let fallback = joinedText, !fallback.isEmpty {
-            UserBubble(text: fallback)
+            let cleaned = UserMessageSanitizer.clean(fallback)
+            if !cleaned.isEmpty {
+                UserBubble(text: cleaned)
+            }
         }
         ForEach(pieces) { piece in
             switch piece.body {
             case .text(let text):
-                UserBubble(text: text)
+                let cleaned = UserMessageSanitizer.clean(text)
+                if !cleaned.isEmpty {
+                    UserBubble(text: cleaned)
+                }
             case .image(let data, let mime, let uri):
                 BlockImage(data: data, mimeType: mime, uri: uri)
             default:
@@ -258,11 +310,62 @@ struct TurnView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder
     private var systemBody: some View {
-        Text(plain.isEmpty ? "系统消息" : plain)
-            .font(CodegTheme.caption)
-            .foregroundStyle(palette.textTertiary)
-            .frame(maxWidth: .infinity)
+        let pieces = turnPieces(turn.blocks)
+        if pieces.isEmpty {
+            if !plain.isEmpty {
+                systemNoticeBanner(text: plain, isError: false)
+            } else {
+                Text("系统消息")
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textTertiary)
+                    .frame(maxWidth: .infinity)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(pieces) { piece in
+                    switch piece.body {
+                    case .error(let message):
+                        systemNoticeBanner(text: message.isEmpty ? "本轮执行失败" : message, isError: true)
+                    case .text(let text):
+                        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            let looksErr = cleaned.contains("失败") || cleaned.contains("error") || cleaned.contains("RESOURCE_EXHAUSTED")
+                            systemNoticeBanner(text: cleaned, isError: looksErr)
+                        }
+                    default:
+                        pieceView(piece)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func systemNoticeBanner(text: String, isError: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.circle" : "info.circle")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(isError ? palette.destructive : palette.textSecondary)
+                .padding(.top, 1)
+            Text(text)
+                .font(CodegTheme.caption)
+                .foregroundStyle(isError ? palette.destructive : palette.textSecondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            (isError ? palette.destructive.opacity(0.08) : palette.elevated),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isError ? palette.destructive.opacity(0.28) : palette.border, lineWidth: 0.6)
+        )
     }
 
     @ViewBuilder
@@ -397,7 +500,9 @@ struct TurnStepsCollapseGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                // Avoid spring transition overlay artifacts inside ScrollView:
+                // smoothly animate layout height cleanly with clipping so subsequent turns push down in lockstep.
+                withAnimation(.easeInOut(duration: 0.2)) {
                     expanded.toggle()
                 }
             } label: {
@@ -477,7 +582,7 @@ struct TurnStepsCollapseGroup: View {
                 .padding(.leading, 18)
                 .overlay(alignment: .leading) {
                     Button {
-                        withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
                             expanded = false
                         }
                     } label: {
@@ -495,9 +600,10 @@ struct TurnStepsCollapseGroup: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("收起步骤")
                 }
-                .transition(.opacity)
+                .clipped()
             }
         }
+        .clipped()
     }
 
     @ViewBuilder

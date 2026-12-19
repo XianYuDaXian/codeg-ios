@@ -44,13 +44,14 @@ struct RootView: View {
 
     // Slide-over interactive drawer state (drag offset lives inside InteractiveDrawerHost for locked 120fps)
     @State private var drawerOpen = false
+    @State private var isAuxPanelOpen = false
 
     private let drawerWidth: CGFloat = 316
 
     var body: some View {
         InteractiveDrawerHost(
             isOpen: $drawerOpen,
-            isEnabled: !model.servers.isEmpty && model.hasToken,
+            isEnabled: !model.servers.isEmpty && model.hasToken && !isAuxPanelOpen,
             drawerWidth: drawerWidth,
             main: {
                 VStack(spacing: 0) {
@@ -96,6 +97,33 @@ struct RootView: View {
                     onOpenFolderPicker: { startBrowsing in
                         setDrawer(false)
                         sheet = .folderPicker(startBrowsing: startBrowsing)
+                    },
+                    onOpenConversationDetails: { conv in
+                        activeRoute = ChatRoute(
+                            conversationId: conv.id,
+                            agentType: conv.agentType,
+                            folderId: conv.folderId
+                        )
+                        model.pendingOpenAuxOverview = true
+                        setDrawer(false)
+                    },
+                    onMentionConversation: { conv in
+                        let clean = (conv.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "会话 #\(conv.id)"
+                        model.queueComposerInsert("[\(clean)](codeg://session/\(conv.id)) ")
+                        setDrawer(false)
+                    },
+                    onSelectAssistant: { assistant in
+                        let targetAgent = assistant.agentType.isEmpty ? model.draftAgentType : assistant.agentType
+                        model.draftAgentType = targetAgent
+                        activeRoute = ChatRoute(
+                            conversationId: nil,
+                            agentType: targetAgent,
+                            folderId: model.draftFolderId
+                        )
+                        if !assistant.uid.isEmpty {
+                            model.queueComposerInsert("[@\(assistant.name)](codeg://bot/\(assistant.uid)) ")
+                        }
+                        setDrawer(false)
                     },
                     onClose: { setDrawer(false) },
                     onOpenServers: {
@@ -212,6 +240,7 @@ struct RootView: View {
         } else {
             ChatView(
                 route: activeRoute,
+                isAuxPanelOpen: $isAuxPanelOpen,
                 onOpenDrawer: { setDrawer(true) },
                 onNewChat: { startNewDraftChat() },
                 onSwitchDraftConfig: { agent, folderId in

@@ -199,8 +199,10 @@ enum ContentBlock: Equatable, Decodable {
                 mimeType: Self.optional(container, .mimeType),
                 uri: Self.optional(container, .uri)
             )
-        case "turn_error":
-            self = .turnError(Self.optional(container, .message) ?? "")
+        case "turn_error", "error":
+            self = .turnError(Self.optional(container, .message) ?? Self.optional(container, .text) ?? "")
+        case "system_notice", "notice", "system":
+            self = .text(Self.optional(container, .message) ?? Self.optional(container, .text) ?? "")
         case "plan":
             if let entries: [PlanEntry] = Self.optional(container, .entries) {
                 self = .plan(entries)
@@ -226,10 +228,12 @@ struct AcpAgentInfo: Decodable, Equatable, Identifiable {
     let name: String
     let description: String?
     let available: Bool
+    let enabled: Bool
+    let sortOrder: Int
     var id: String { agentType }
 
     private enum CodingKeys: String, CodingKey {
-        case agentType, name, description, available
+        case agentType, name, description, available, enabled, sortOrder
     }
 
     init(from decoder: Decoder) throws {
@@ -238,6 +242,8 @@ struct AcpAgentInfo: Decodable, Equatable, Identifiable {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? agentType
         description = try container.decodeIfPresent(String.self, forKey: .description)
         available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
     }
 }
 
@@ -500,6 +506,7 @@ struct LiveSnapshotState: Equatable {
     let modes: SessionModeStateInfo?
     let configOptions: [SessionConfigOptionInfo]
     let asyncTasks: [AsyncTaskRecord]
+    let availableCommands: [AvailableCommandInfo]
 }
 
 // MARK: - Background Async Tasks & Subagents
@@ -1041,4 +1048,172 @@ struct ServerIosSettings: Codable, Equatable {
         notifyOnCompleted: true,
         notifyOnFailed: true
     )
+}
+
+// MARK: - Slash Commands, Assistants, Tags, Grok Interactions & Keysmith Rules
+
+struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
+    let name: String
+    let description: String
+    let inputHint: String?
+    var id: String { name }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, description, inputHint
+    }
+
+    init(name: String, description: String, inputHint: String? = nil) {
+        self.name = name
+        self.description = description
+        self.inputHint = inputHint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        inputHint = try c.decodeIfPresent(String.self, forKey: .inputHint)
+    }
+}
+
+struct AssistantInfo: Decodable, Equatable, Identifiable {
+    let id: Int
+    let uid: String
+    let name: String
+    let description: String
+    let agentType: String
+    let instructions: String
+    let enabled: Bool
+    let sortOrder: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case id, uid, name, description, agentType, instructions, enabled, sortOrder
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        agentType = try c.decodeIfPresent(String.self, forKey: .agentType) ?? ""
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+    }
+}
+
+struct ConversationTagInfo: Decodable, Equatable, Identifiable {
+    let id: Int
+    let name: String
+    let color: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, color
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        color = try c.decodeIfPresent(String.self, forKey: .color)
+    }
+}
+
+struct GrokInteractionResult: Decodable, Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let status: String
+    let text: String?
+    let reason: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, status, text, reason
+    }
+
+    init(id: String, kind: String, status: String, text: String? = nil, reason: String? = nil) {
+        self.id = id
+        self.kind = kind
+        self.status = status
+        self.text = text
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
+struct KsOfficialRule: Decodable, Equatable {
+    let packId: String
+    let from: String
+    let to: String
+
+    private enum CodingKeys: String, CodingKey {
+        case packId, from, to
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        packId = try c.decodeIfPresent(String.self, forKey: .packId) ?? ""
+        from = try c.decodeIfPresent(String.self, forKey: .from) ?? ""
+        to = try c.decodeIfPresent(String.self, forKey: .to) ?? ""
+    }
+}
+
+struct KsUserRule: Decodable, Equatable {
+    let id: String
+    let anchorFrom: String
+    let to: String?
+    let toSnapshot: String
+    let officialTo: String?
+    let variants: [String]
+    let enabled: Bool
+
+    var effectiveTarget: String {
+        if let to, !to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return to }
+        if let officialTo, !officialTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return officialTo }
+        return toSnapshot
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, anchorFrom, to, toSnapshot, officialTo, variants, enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        anchorFrom = try c.decodeIfPresent(String.self, forKey: .anchorFrom) ?? ""
+        to = try c.decodeIfPresent(String.self, forKey: .to)
+        toSnapshot = try c.decodeIfPresent(String.self, forKey: .toSnapshot) ?? ""
+        officialTo = try c.decodeIfPresent(String.self, forKey: .officialTo)
+        variants = try c.decodeIfPresent([String].self, forKey: .variants) ?? []
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+}
+
+struct KsRulesResponse: Decodable, Equatable {
+    let entries: [KsUserRule]
+    let official: [KsOfficialRule]
+
+    private enum CodingKeys: String, CodingKey {
+        case entries, official
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decodeIfPresent([KsUserRule].self, forKey: .entries) ?? []
+        official = try c.decodeIfPresent([KsOfficialRule].self, forKey: .official) ?? []
+    }
+}
+
+struct KsRewriteHit: Identifiable, Equatable {
+    let from: String
+    let to: String
+    var id: String { from }
 }
