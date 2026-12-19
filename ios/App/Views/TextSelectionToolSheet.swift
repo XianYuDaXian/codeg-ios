@@ -152,6 +152,13 @@ struct MessageInteractionActions {
     var onSelectText: ((String) -> Void)?
     var onOpenFile: ((FileLinkTarget) -> Void)?
     var onOpenImages: ((ImageGalleryPayload) -> Void)?
+    var onCheckMessage: ((_ message: String, _ asked: String?, _ quote: String?) -> Void)?
+    var onOpenCheckDetail: ((_ check: MessageCheckView, _ message: String, _ asked: String?) -> Void)?
+    var onForkTurn: ((_ turnId: String) -> Void)?
+    var onRewindTurn: ((_ turnId: String) -> Void)?
+    var onJumpToTurn: ((_ turnId: String) -> Void)?
+    var isForkBusy: Bool = false
+    var isCheckingBusy: Bool = false
 }
 
 private struct MessageInteractionActionsKey: EnvironmentKey {
@@ -175,6 +182,7 @@ struct TextSelectionToolSheet: View {
     let rawText: String
     var onQuote: (String) -> Void
     var onAskSubmit: (_ excerpt: String, _ question: String) -> Void
+    var onCheckSelection: ((_ quote: String?) -> Void)? = nil
 
     @State private var showRawMarkdown = false
     @State private var selectedText = ""
@@ -357,6 +365,13 @@ struct TextSelectionToolSheet: View {
                         actionPill(icon: "questionmark.circle", title: "旁问", accent: true) {
                             withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
                                 isAsking = true
+                            }
+                        }
+                        if let onCheckSelection {
+                            actionPill(icon: "checkmark.shield", title: "核查", accent: true) {
+                                let sel = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                onCheckSelection(sel.isEmpty ? nil : sel)
+                                dismiss()
                             }
                         }
                         if model.isTtsAvailable {

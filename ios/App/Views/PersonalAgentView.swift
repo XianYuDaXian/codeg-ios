@@ -1149,12 +1149,14 @@ private struct PersonalAgentContent: View {
                                         liveDispatch: nil,
                                         completedDispatchState: nil,
                                         resolvedConversationId: nil,
+                                        dispatchesById: session.dispatchesById,
+                                        dispatchConversationIds: dispatchConversationIds,
                                         voiceUI: voiceUI,
                                         onReplyTo: { replyToRow = replyRow },
                                         onSelectText: onSelectText,
                                         onShareText: onShareText,
                                         onCancelReply: { Task { await session.cancelReply() } },
-                                        onActNotice: { _ in },
+                                        onActNotice: { _, _ in },
                                         onRespondPermission: { _, _ in },
                                         onOpenConversation: onOpenConversation
                                     )
@@ -1176,14 +1178,16 @@ private struct PersonalAgentContent: View {
                                         liveDispatch: liveDispatch,
                                         completedDispatchState: doneState,
                                         resolvedConversationId: resolvedConvId,
+                                        dispatchesById: session.dispatchesById,
+                                        dispatchConversationIds: dispatchConversationIds,
                                         voiceUI: voiceUI,
                                         onReplyTo: { replyToRow = row },
                                         onSelectText: onSelectText,
                                         onShareText: onShareText,
                                         onCancelReply: { Task { await session.cancelReply() } },
-                                        onActNotice: { action in
+                                        onActNotice: { action, text in
                                             let nid = Int(row.refId ?? "") ?? row.id
-                                            Task { await session.actNotice(noticeId: nid, action: action) }
+                                            Task { await session.actNotice(noticeId: nid, action: action, text: text) }
                                         },
                                         onRespondPermission: { reqId, optId in
                                             Task { await session.respondPermission(requestId: reqId, optionId: optId) }
@@ -1603,12 +1607,14 @@ private struct PATimelineRowView: View {
     var liveDispatch: PADispatchInfo? = nil
     var completedDispatchState: String? = nil
     var resolvedConversationId: Int? = nil
+    var dispatchesById: [Int: PADispatchInfo] = [:]
+    var dispatchConversationIds: [Int: Int] = [:]
     @ObservedObject var voiceUI: VoiceUIState
     var onReplyTo: () -> Void
     var onSelectText: (String) -> Void
     var onShareText: (String) -> Void
     var onCancelReply: () -> Void
-    var onActNotice: (String) -> Void
+    var onActNotice: (_ action: String, _ text: String?) -> Void
     var onRespondPermission: (_ requestId: String, _ optionId: String) -> Void
     var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
@@ -1864,132 +1870,16 @@ private struct PATimelineRowView: View {
         .padding(.trailing, 24)
     }
 
-    // MARK: Notice Card (Matches Screenshot 5 — Purple tinted header + expandable items)
+    // MARK: Notice Card (Routed to Web-parity CheckCard / Proposal / Acceptance / Choice / Generic Cross-Session Cards)
 
     private var noticeCard: some View {
-        let title = row.data?["title"]?.stringValue
-            ?? row.data?["heading"]?.stringValue
-            ?? (effectiveBody.isEmpty ? "提醒" : effectiveBody)
-        let items = row.data?["items"]?.arrayValue ?? []
-        let muted = row.status == "muted" || row.status == "dismissed" || row.data?["muted"]?.boolValue == true
-        let visibleItems = noticeExpanded ? items : Array(items.prefix(3))
-        let hiddenCount = max(0, items.count - visibleItems.count)
-        let purple = Color(red: 0.62, green: 0.44, blue: 0.92)
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "bell.badge")
-                    .font(.system(size: 12, weight: .semibold))
-                Text(items.isEmpty ? title : "\(title) · \(items.count) 条")
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Spacer()
-                if let ts = shortTime(row.createdAt) {
-                    Text(ts)
-                        .font(CodegTheme.micro.monospacedDigit())
-                        .opacity(0.75)
-                }
-            }
-            .foregroundStyle(purple)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(purple.opacity(0.14))
-
-            if !visibleItems.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(visibleItems.enumerated()), id: \.offset) { idx, item in
-                        let name = item["title"]?.stringValue ?? item["name"]?.stringValue ?? item["label"]?.stringValue ?? "条目 \(idx + 1)"
-                        let subtitle = item["subtitle"]?.stringValue ?? item["since"]?.stringValue ?? item["detail"]?.stringValue
-                        let path = item["path"]?.stringValue
-                        let note = item["note"]?.stringValue ?? item["status"]?.stringValue
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(name)
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(palette.text)
-                            if let subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(CodegTheme.caption)
-                                    .foregroundStyle(palette.textSecondary)
-                            }
-                            if let path, !path.isEmpty {
-                                Text(path)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(palette.textTertiary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            if let note, !note.isEmpty {
-                                Text(note)
-                                    .font(CodegTheme.micro)
-                                    .foregroundStyle(palette.textTertiary)
-                            }
-                        }
-                        if idx < visibleItems.count - 1 {
-                            Divider().overlay(palette.border.opacity(0.6))
-                        }
-                    }
-
-                    if hiddenCount > 0 || (noticeExpanded && items.count > 3) {
-                        HStack(spacing: 10) {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    noticeExpanded.toggle()
-                                }
-                            } label: {
-                                Text(noticeExpanded ? "收起" : "展开全部")
-                                    .font(CodegTheme.caption.weight(.semibold))
-                                    .foregroundStyle(palette.text)
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 30)
-                                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 0.5))
-                            }
-                            .buttonStyle(CodegButtonStyle())
-
-                            if hiddenCount > 0 {
-                                Text("还有 \(hiddenCount) 条")
-                                    .font(CodegTheme.caption)
-                                    .foregroundStyle(palette.textTertiary)
-                            }
-                        }
-                    }
-                }
-                .padding(14)
-            } else if !effectiveBody.isEmpty && effectiveBody != title {
-                MarkdownText(effectiveBody)
-                    .padding(14)
-            }
-
-            Divider().overlay(palette.border.opacity(0.7))
-
-            HStack(spacing: 12) {
-                if muted {
-                    Label("已静音，此类不再提醒", systemImage: "bell.slash")
-                        .font(CodegTheme.caption)
-                        .foregroundStyle(palette.textTertiary)
-                } else {
-                    Button { onActNotice("dismiss") } label: {
-                        Label("忽略", systemImage: "xmark.circle")
-                            .font(CodegTheme.caption.weight(.medium))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                    .buttonStyle(CodegButtonStyle())
-
-                    Button { onActNotice("mute") } label: {
-                        Label("此类不再提醒", systemImage: "bell.slash")
-                            .font(CodegTheme.caption.weight(.medium))
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                    .buttonStyle(CodegButtonStyle())
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-        }
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        PANoticeCardRouter(
+            row: row,
+            dispatchesById: dispatchesById,
+            dispatchConversationIds: dispatchConversationIds,
+            onActNotice: onActNotice,
+            onOpenConversation: onOpenConversation
+        )
     }
 
     // MARK: Dispatch Card (Web-parity WorkCard — live state from dispatchesById + 主人原话 + 补充说明 + ↗ 查看执行会话)
@@ -2534,7 +2424,23 @@ private struct PersonalAgentComposerBar: View {
             importFiles(result)
         }
         .fullScreenCover(item: $previewAttachment) { item in
-            if let data = item.previewData, let img = UIImage(data: data) {
+            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
+                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
+                return (att, img)
+            }
+            if !imageItems.isEmpty {
+                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
+                ImageGalleryLightbox(
+                    images: imageItems.map(\.image),
+                    titles: imageItems.map(\.attachment.name),
+                    initialIndex: startIdx,
+                    onEditImageAt: { idx, edited in
+                        guard imageItems.indices.contains(idx) else { return }
+                        replaceEdited(imageItems[idx].attachment, with: edited)
+                    },
+                    onClose: { previewAttachment = nil }
+                )
+            } else if let data = item.previewData, let img = UIImage(data: data) {
                 ImageAttachmentLightbox(
                     image: img,
                     title: item.name,
@@ -2728,7 +2634,6 @@ private struct PersonalAgentComposerBar: View {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
                     attachments[idx] = uploaded
                 }
-                previewAttachment = uploaded
             }
         }
     }
@@ -3257,6 +3162,7 @@ struct PersonalAgentSessionPreviewSheet: View {
                 ImageGalleryLightbox(
                     images: payload.images,
                     titles: payload.titles,
+                    initialIndex: payload.initialIndex,
                     onClose: { galleryPayload = nil }
                 )
             }

@@ -33,6 +33,8 @@ enum AcpEvent: Equatable {
     case modeChanged(modeId: String)
     case grokModeChanged(permissionMode: String, planMode: Bool)
     case configOptionRejected(optionName: String, requested: String, actual: String)
+    case forkSupported(supported: Bool)
+    case rewindSupported(supported: Bool)
     case unknown(String)
 
     static func parse(_ raw: [String: Any]) -> AcpEvent {
@@ -145,6 +147,10 @@ enum AcpEvent: Equatable {
                 requested: CodegJSONRead.string(raw["requested"]) ?? "",
                 actual: CodegJSONRead.string(raw["actual"]) ?? ""
             )
+        case "fork_supported":
+            return .forkSupported(supported: CodegJSONRead.bool(raw["supported"]) ?? false)
+        case "rewind_supported":
+            return .rewindSupported(supported: CodegJSONRead.bool(raw["supported"]) ?? false)
         default:
             return .unknown(type)
         }
@@ -189,7 +195,9 @@ enum CodegSnapshotParser {
             modes: CodegJSONRead.decodeModes(raw["modes"]),
             configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"]),
             asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord),
-            availableCommands: CodegJSONRead.decodeAvailableCommands(raw["available_commands"])
+            availableCommands: CodegJSONRead.decodeAvailableCommands(raw["available_commands"]),
+            supportsFork: CodegJSONRead.bool(raw["supports_fork"]) ?? false,
+            supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false
         )
     }
 }

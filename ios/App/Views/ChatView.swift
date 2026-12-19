@@ -9,6 +9,8 @@ struct ChatView: View {
     var onOpenDrawer: () -> Void
     var onNewChat: () -> Void
     var onSwitchDraftConfig: (_ agentType: String, _ folderId: Int?) -> Void
+    var onOpenPersonalAgent: (_ botId: Int?) -> Void = { _ in }
+    var onOpenConversation: (_ conversationId: Int) -> Void = { _ in }
 
     @State private var session: ChatSession?
     @State private var missing = false
@@ -188,6 +190,8 @@ struct ChatView: View {
                 onOpenFileLink: { target in
                     auxController.openFile(target)
                 },
+                onOpenPersonalAgent: onOpenPersonalAgent,
+                onOpenConversation: onOpenConversation,
                 scrollTargetTurnId: $scrollTargetTurnId
             )
         } else if unavailable {
@@ -291,14 +295,38 @@ struct ChatContent: View {
     var onOpenModelConfig: () -> Void
     var onOpenAsyncTasks: () -> Void
     var onOpenFileLink: (FileLinkTarget) -> Void
+    var onOpenPersonalAgent: (_ botId: Int?) -> Void
+    var onOpenConversation: (_ conversationId: Int) -> Void
     @Binding var scrollTargetTurnId: String?
 
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
     @State private var visibleTurnLimit = 24
     @State private var selectingTextItem: ShareTextItem?
+    @State private var selectingAskedText: String?
     @State private var askingExcerptItem: ShareTextItem?
     @State private var galleryPayload: ImageGalleryPayload?
+    @State private var checkDetailRequest: MessageCheckDetailRequest?
+    @State private var rewindRequest: RewindTurnRequest?
+    @State private var forkConfirmTurnId: String?
+    @State private var previewProcessRequest: PASessionPreviewRequest?
+
+    private var hasPrimaryPersonalBot: Bool {
+        model.personalBots.contains(where: \.isPrimary)
+    }
+
+    private func precedingUserContext(for turnId: String) -> (id: String, text: String)? {
+        guard let idx = session.turns.firstIndex(where: { $0.id == turnId }), idx > 0 else { return nil }
+        for i in stride(from: idx - 1, through: 0, by: -1) {
+            let candidate = session.turns[i]
+            if candidate.role == "user" {
+                let raw = assistantPlainText(candidate.blocks)
+                let cleaned = UserMessageSanitizer.clean(raw)
+                return (candidate.id, cleaned)
+            }
+        }
+        return nil
+    }
 
     private var visibleTurns: ArraySlice<MessageTurn> {
         let total = session.turns.count
@@ -373,8 +401,15 @@ struct ChatContent: View {
                                         .padding(.bottom, 4)
                                     }
                                     ForEach(visibleTurns) { turn in
-                                        TurnView(turn: turn)
-                                            .id(turn.id)
+                                        let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
+                                        let turnChecks = turn.role == "assistant" ? session.checksForMessage(assistantPlainText(turn.blocks)) : []
+                                        TurnView(
+                                            turn: turn,
+                                            previousUserTurnId: prevUser?.id,
+                                            previousUserText: prevUser?.text,
+                                            messageChecks: turnChecks
+                                        )
+                                        .id(turn.id)
                                     }
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
                                         VStack(alignment: .trailing, spacing: 8) {
@@ -440,6 +475,7 @@ struct ChatContent: View {
                                 askingExcerptItem = ShareTextItem(text: excerpt)
                             },
                             onSelectText: { fullText in
+                                selectingAskedText = nil
                                 selectingTextItem = ShareTextItem(text: fullText)
                             },
                             onOpenFile: { target in
@@ -447,7 +483,41 @@ struct ChatContent: View {
                             },
                             onOpenImages: { payload in
                                 galleryPayload = payload
-                            }
+                            },
+                            onCheckMessage: (hasPrimaryPersonalBot && session.conversationId != nil) ? { message, asked, quote in
+                                Task {
+                                    if let made = await session.requestMessageCheck(
+                                        message: message,
+                                        asked: asked,
+                                        quote: quote,
+                                        again: false
+                                    ), made.state != "checking" {
+                                        checkDetailRequest = MessageCheckDetailRequest(
+                                            check: made,
+                                            message: message,
+                                            asked: asked
+                                        )
+                                    }
+                                }
+                            } : nil,
+                            onOpenCheckDetail: { check, message, asked in
+                                checkDetailRequest = MessageCheckDetailRequest(
+                                    check: check,
+                                    message: message,
+                                    asked: asked
+                                )
+                            },
+                            onForkTurn: session.canFork ? { turnId in
+                                forkConfirmTurnId = turnId
+                            } : nil,
+                            onRewindTurn: session.canRewindGrok ? { turnId in
+                                rewindRequest = RewindTurnRequest(turnId: turnId)
+                            } : nil,
+                            onJumpToTurn: { targetId in
+                                scrollTargetTurnId = targetId
+                            },
+                            isForkBusy: session.isPrompting || session.isForking,
+                            isCheckingBusy: session.isCheckingMessage
                         ))
                         .environment(\.openURL, OpenURLAction { url in
                             if url.scheme?.lowercased() == "codeg" {
@@ -562,13 +632,97 @@ struct ChatContent: View {
                 },
                 onAskSubmit: { excerpt, question in
                     sendQuotedAsk(excerpt: excerpt, question: question)
-                }
+                },
+                onCheckSelection: (hasPrimaryPersonalBot && session.conversationId != nil) ? { quote in
+                    Task {
+                        if let made = await session.requestMessageCheck(
+                            message: item.text,
+                            asked: selectingAskedText,
+                            quote: quote,
+                            again: false
+                        ), made.state != "checking" {
+                            checkDetailRequest = MessageCheckDetailRequest(
+                                check: made,
+                                message: item.text,
+                                asked: selectingAskedText
+                            )
+                        }
+                    }
+                } : nil
             )
         }
         .sheet(item: $askingExcerptItem) { item in
             QuickQuoteAskSheet(excerpt: item.text) { question in
                 sendQuotedAsk(excerpt: item.text, question: question)
             }
+        }
+        .sheet(item: $checkDetailRequest) { req in
+            let latestCheck = session.messageChecks.first(where: { $0.id == req.check.id }) ?? req.check
+            MessageCheckDetailSheet(
+                check: latestCheck,
+                isAsking: session.isCheckingMessage,
+                onRecheck: {
+                    Task {
+                        _ = await session.requestMessageCheck(
+                            message: req.message,
+                            asked: req.asked,
+                            quote: latestCheck.quote,
+                            again: true
+                        )
+                    }
+                },
+                onOpenInAssistant: { botId in
+                    let apiId = model.personalBots.first(where: { $0.id == botId })?.apiBotId
+                    onOpenPersonalAgent(apiId)
+                },
+                onOpenProcess: { convId in
+                    previewProcessRequest = PASessionPreviewRequest(
+                        conversationId: convId,
+                        title: "核查过程",
+                        agentType: nil
+                    )
+                }
+            )
+        }
+        .sheet(item: $rewindRequest) { req in
+            GrokRewindSheet(
+                session: session,
+                turnId: req.turnId,
+                onRestorePrompt: { restored in
+                    model.queueComposerInsert(restored)
+                }
+            )
+        }
+        .sheet(item: $previewProcessRequest) { req in
+            PersonalAgentSessionPreviewSheet(
+                conversationId: req.conversationId,
+                initialTitle: req.title,
+                initialAgentType: req.agentType,
+                onEnterConversation: { convId in
+                    previewProcessRequest = nil
+                    onOpenConversation(convId)
+                }
+            )
+        }
+        .confirmationDialog(
+            "从此处分叉",
+            isPresented: Binding(
+                get: { forkConfirmTurnId != nil },
+                set: { if !$0 { forkConfirmTurnId = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("确认分叉") {
+                if let tid = forkConfirmTurnId {
+                    forkConfirmTurnId = nil
+                    Task { _ = await session.forkFromTurn(turnId: tid) }
+                }
+            }
+            Button("取消", role: .cancel) {
+                forkConfirmTurnId = nil
+            }
+        } message: {
+            Text("当前会话将从这条回复处分叉继续，原会话会完整保留在会话列表中。")
         }
         .fullScreenCover(item: $galleryPayload) { payload in
             if payload.images.count == 1, let only = payload.images.first {
@@ -582,6 +736,7 @@ struct ChatContent: View {
                 ImageGalleryLightbox(
                     images: payload.images,
                     titles: payload.titles,
+                    initialIndex: payload.initialIndex,
                     onClose: { galleryPayload = nil }
                 )
             }

@@ -384,6 +384,19 @@ struct RootView: View {
                         agentType: agent,
                         folderId: folderId
                     )
+                },
+                onOpenPersonalAgent: { botId in
+                    activePersonalBotId = botId
+                    isViewingPersonalAgent = true
+                },
+                onOpenConversation: { convId in
+                    isViewingPersonalAgent = false
+                    let conv = model.conversations.first { $0.id == convId }
+                    activeRoute = ChatRoute(
+                        conversationId: convId,
+                        agentType: conv?.agentType ?? model.draftAgentType,
+                        folderId: conv?.folderId
+                    )
                 }
             )
         }

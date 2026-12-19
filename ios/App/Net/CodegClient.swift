@@ -503,6 +503,70 @@ final class CodegClient {
         try await callVoid("personal_agent_respond_permission", args: args)
     }
 
+    func personalAgentChecks(conversationId: Int) async throws -> [MessageCheckView] {
+        try await callPlain("personal_agent_checks", args: [
+            "conversationId": conversationId,
+        ])
+    }
+
+    func personalAgentCheckMessage(
+        conversationId: Int,
+        message: String,
+        asked: String?,
+        quote: String?,
+        again: Bool = false
+    ) async throws -> MessageCheckView {
+        var args: [String: Any] = [
+            "conversationId": conversationId,
+            "message": message,
+            "again": again,
+        ]
+        if let asked, !asked.isEmpty { args["asked"] = asked }
+        if let quote, !quote.isEmpty { args["quote"] = quote }
+        return try await callPlain("personal_agent_check_message", args: args)
+    }
+
+    func acpFork(
+        connectionId: String,
+        conversationId: Int?,
+        folderId: Int?,
+        forkFromTurnId: String?
+    ) async throws -> ForkResult {
+        var args: [String: Any] = ["connectionId": connectionId]
+        if let conversationId { args["conversationId"] = conversationId }
+        if let folderId { args["folderId"] = folderId }
+        if let forkFromTurnId, !forkFromTurnId.isEmpty { args["forkFromTurnId"] = forkFromTurnId }
+        return try await callPlain("acp_fork", args: args)
+    }
+
+    func acpRewind(
+        connectionId: String,
+        conversationId: Int,
+        turnId: String,
+        mode: String,
+        execute: Bool,
+        expectedFingerprint: String? = nil
+    ) async throws -> GrokRewindResult {
+        var args: [String: Any] = [
+            "connectionId": connectionId,
+            "conversationId": conversationId,
+            "turnId": turnId,
+            "mode": mode,
+            "execute": execute,
+        ]
+        if let expectedFingerprint, !expectedFingerprint.isEmpty {
+            args["expectedFingerprint"] = expectedFingerprint
+        }
+        return try await callPlain("acp_rewind", args: args)
+    }
+
+    func stopAsyncTask(connectionId: String, taskId: String) async throws -> Bool {
+        try await callPlain("acp_stop_async_task", args: [
+            "connectionId": connectionId,
+            "taskId": taskId,
+        ])
+    }
+
     func sendGrokInteraction(connectionId: String, command: [String: Any]) async throws -> GrokInteractionResult {
         try await call("acp_send_grok_interaction", args: [
             "connectionId": connectionId,

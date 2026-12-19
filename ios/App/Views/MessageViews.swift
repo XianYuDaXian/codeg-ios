@@ -245,8 +245,13 @@ struct TurnView: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.messageActions) private var messageActions
     let turn: MessageTurn
+    var previousUserTurnId: String? = nil
+    var previousUserText: String? = nil
+    var messageChecks: [MessageCheckView] = []
     @State private var copied = false
     @State private var shareItem: ShareTextItem?
+    @State private var showModelPopover = false
+    @State private var showUsagePopover = false
 
     var body: some View {
         VStack(alignment: role == "user" ? .trailing : .leading, spacing: CodegTheme.s8) {
@@ -314,20 +319,48 @@ struct TurnView: View {
             ForEach(split.finalOutputs) { piece in
                 pieceView(piece)
             }
+            if !messageChecks.isEmpty {
+                MessageCheckMarksStrip(checks: messageChecks) { check in
+                    messageActions.onOpenCheckDetail?(check, plain, previousUserText)
+                }
+            }
+            if !plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil {
+                assistantFooterRow(stepsEmpty: split.steps.isEmpty)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
             if !plain.isEmpty {
-                HStack(spacing: 2) {
+                messageContextMenuItems(for: plain, turnId: turn.id)
+            }
+        }
+    }
+
+    private var completedTimeLabel: String? {
+        guard let raw = turn.completedAt ?? turn.timestamp,
+              let date = ChineseTime.parseDate(raw) else { return nil }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df.string(from: date)
+    }
+
+    private func assistantFooterRow(stepsEmpty: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                if !plain.isEmpty {
                     Button {
                         UIPasteboard.general.string = plain
                         copied = true
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12.5))
                             Text(copied ? "已复制" : "复制")
                         }
                         .font(CodegTheme.caption)
                         .foregroundStyle(copied ? palette.success : palette.textTertiary)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 32)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
@@ -336,14 +369,15 @@ struct TurnView: View {
                         Button {
                             onSelectText(plain)
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Image(systemName: "text.cursor")
+                                    .font(.system(size: 12))
                                 Text("选词")
                             }
                             .font(CodegTheme.caption)
                             .foregroundStyle(palette.textTertiary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 32)
+                            .padding(.horizontal, 7)
+                            .frame(minHeight: 30)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())
@@ -353,14 +387,15 @@ struct TurnView: View {
                         Button {
                             onQuote(plain)
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Image(systemName: "text.quote")
+                                    .font(.system(size: 12))
                                 Text("引用")
                             }
                             .font(CodegTheme.caption)
                             .foregroundStyle(palette.textTertiary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 32)
+                            .padding(.horizontal, 7)
+                            .frame(minHeight: 30)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())
@@ -372,24 +407,162 @@ struct TurnView: View {
                         voiceUI: model.voiceUI
                     )
 
-                    if split.steps.isEmpty, let dur = turn.durationMs, dur > 0 {
-                        HStack(spacing: 3) {
-                            Image(systemName: "timer")
-                                .font(.system(size: 10.5))
-                            Text(CodegDurationFormatter.format(ms: dur))
-                                .font(CodegTheme.micro.monospacedDigit())
+                    if let onCheckMessage = messageActions.onCheckMessage {
+                        let wholeCheck = messageChecks.first { $0.quoteFp.isEmpty }
+                        Button {
+                            if let wholeCheck, let onOpen = messageActions.onOpenCheckDetail {
+                                onOpen(wholeCheck, plain, previousUserText)
+                            } else {
+                                onCheckMessage(plain, previousUserText, nil)
+                            }
+                        } label: {
+                            Image(systemName: wholeCheck != nil ? "checkmark.shield.fill" : "checkmark.shield")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(wholeCheck != nil ? palette.accent : palette.textTertiary)
+                                .frame(width: 30, height: 30)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(CodegButtonStyle())
+                        .disabled(messageActions.isCheckingBusy && wholeCheck == nil)
+                        .accessibilityLabel("让助手核查")
+                    }
+                }
+
+                if let onRewindTurn = messageActions.onRewindTurn {
+                    Button {
+                        onRewindTurn(turn.actionTurnId)
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("从此处回溯")
+                }
+
+                if let onForkTurn = messageActions.onForkTurn {
+                    Button {
+                        guard !messageActions.isForkBusy else { return }
+                        onForkTurn(turn.actionTurnId)
+                    } label: {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                            .opacity(messageActions.isForkBusy ? 0.38 : 1)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("从此处分叉")
+                }
+
+                if let modelName = turn.model, !modelName.isEmpty {
+                    Button {
+                        showModelPopover = true
+                    } label: {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("模型信息")
+                    .popover(isPresented: $showModelPopover) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("生成模型")
+                                .font(CodegTheme.micro)
+                                .foregroundStyle(palette.textTertiary)
+                            Text(modelName)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.text)
+                                .textSelection(.enabled)
+                        }
+                        .padding(12)
+                        .presentationCompactAdaptation(.popover)
+                    }
+                }
+
+                if let usage = turn.usage, usage.hasCounts {
+                    Button {
+                        showUsagePopover = true
+                    } label: {
+                        Image(systemName: "chart.bar")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("Token 用量")
+                    .popover(isPresented: $showUsagePopover) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Token 用量")
+                                .font(CodegTheme.micro.weight(.semibold))
+                                .foregroundStyle(palette.textTertiary)
+                            usageRow("输入", usage.inputTokens)
+                            if usage.outputTokens > 0 {
+                                usageRow("输出", usage.outputTokens)
+                            }
+                            if usage.cacheReadInputTokens > 0 {
+                                usageRow("缓存读取", usage.cacheReadInputTokens)
+                            }
+                            if usage.cacheCreationInputTokens > 0 {
+                                usageRow("缓存写入", usage.cacheCreationInputTokens)
+                            }
+                        }
+                        .padding(12)
+                        .frame(minWidth: 160)
+                        .presentationCompactAdaptation(.popover)
+                    }
+                }
+
+                if let prevId = previousUserTurnId, let onJump = messageActions.onJumpToTurn {
+                    Button {
+                        onJump(prevId)
+                    } label: {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("跳转到上一条用户消息")
+                }
+
+                if stepsEmpty, let dur = turn.durationMs, dur > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "timer")
+                            .font(.system(size: 10.5))
+                        Text(CodegDurationFormatter.format(ms: dur))
+                            .font(CodegTheme.micro.monospacedDigit())
+                    }
+                    .foregroundStyle(palette.textTertiary)
+                    .padding(.leading, 2)
+                }
+
+                if let ts = completedTimeLabel {
+                    Text(ts)
+                        .font(CodegTheme.micro.monospacedDigit())
                         .foregroundStyle(palette.textTertiary)
                         .padding(.leading, 4)
-                    }
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contextMenu {
-            if !plain.isEmpty {
-                messageContextMenuItems(for: plain, turnId: turn.id)
-            }
+    }
+
+    private func usageRow(_ label: String, _ count: Int) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(CodegTheme.caption)
+                .foregroundStyle(palette.textSecondary)
+            Spacer()
+            Text(CodegTokenFormatter.format(count))
+                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.text)
         }
     }
 
@@ -414,6 +587,27 @@ struct TurnView: View {
                 onAsk(content)
             } label: {
                 Label("针对消息旁问", systemImage: "questionmark.circle")
+            }
+        }
+        if let onCheckMessage = messageActions.onCheckMessage {
+            Button {
+                onCheckMessage(content, previousUserText, nil)
+            } label: {
+                Label("让助手核查", systemImage: "checkmark.shield")
+            }
+        }
+        if let onForkTurn = messageActions.onForkTurn, !messageActions.isForkBusy {
+            Button {
+                onForkTurn(turn.actionTurnId)
+            } label: {
+                Label("从此处分叉", systemImage: "arrow.triangle.branch")
+            }
+        }
+        if let onRewindTurn = messageActions.onRewindTurn {
+            Button {
+                onRewindTurn(turn.actionTurnId)
+            } label: {
+                Label("从此处回溯", systemImage: "arrow.uturn.backward")
             }
         }
         Divider()
@@ -1475,20 +1669,41 @@ struct PhotoStackView: View {
     }
 }
 
-/// Full-screen paged photo gallery with per-photo multi-finger pinch zoom and bottom thumbnail strip.
+/// Full-screen paged photo gallery with per-photo multi-finger pinch zoom, optional per-image annotation editing, and bottom thumbnail strip.
 struct ImageGalleryLightbox: View {
     let images: [UIImage]
     let titles: [String]
+    let initialIndex: Int
+    var onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)?
     var onClose: () -> Void
 
-    @State private var currentIndex = 0
+    @State private var currentIndex: Int
+    @State private var activeImages: [UIImage]
+    @State private var showEditor = false
+
+    init(
+        images: [UIImage],
+        titles: [String],
+        initialIndex: Int = 0,
+        onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.images = images
+        self.titles = titles
+        let clamped = images.isEmpty ? 0 : max(0, min(initialIndex, images.count - 1))
+        self.initialIndex = clamped
+        self.onEditImageAt = onEditImageAt
+        self.onClose = onClose
+        self._currentIndex = State(initialValue: clamped)
+        self._activeImages = State(initialValue: images)
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             TabView(selection: $currentIndex) {
-                ForEach(Array(images.enumerated()), id: \.offset) { idx, image in
+                ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, image in
                     ZoomableImageScrollView(image: image)
                         .ignoresSafeArea()
                         .tag(idx)
@@ -1509,27 +1724,51 @@ struct ImageGalleryLightbox: View {
 
                     Spacer()
 
-                    Text("\(min(currentIndex + 1, images.count)) / \(images.count)")
-                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.14), in: Capsule())
+                    if activeImages.count > 1 {
+                        Text("\(min(currentIndex + 1, activeImages.count)) / \(activeImages.count)")
+                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    } else if let title = titles.first, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(1)
+                    }
 
                     Spacer()
 
-                    Color.clear.frame(width: 38, height: 38)
+                    if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
+                        Button {
+                            showEditor = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pencil.tip.crop.circle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("编辑")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(.white.opacity(0.18), in: Capsule())
+                        }
+                    } else {
+                        Color.clear.frame(width: 38, height: 38)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
 
                 Spacer()
 
-                if images.count > 1 {
+                if activeImages.count > 1 {
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(Array(images.enumerated()), id: \.offset) { idx, img in
+                                ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, img in
                                     Button {
                                         withAnimation(.easeOut(duration: 0.2)) {
                                             currentIndex = idx
@@ -1560,6 +1799,24 @@ struct ImageGalleryLightbox: View {
                         }
                     }
                 }
+            }
+        }
+        .fullScreenCover(isPresented: $showEditor) {
+            if activeImages.indices.contains(currentIndex) {
+                let targetIdx = currentIndex
+                ImageAnnotationEditorSheet(
+                    sourceImage: activeImages[targetIdx],
+                    onSave: { edited in
+                        if activeImages.indices.contains(targetIdx) {
+                            activeImages[targetIdx] = edited
+                        }
+                        showEditor = false
+                        onEditImageAt?(targetIdx, edited)
+                    },
+                    onCancel: {
+                        showEditor = false
+                    }
+                )
             }
         }
     }

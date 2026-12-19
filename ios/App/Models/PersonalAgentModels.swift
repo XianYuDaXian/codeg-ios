@@ -781,3 +781,139 @@ struct PAHistoryHit: Decodable, Identifiable, Equatable {
 struct PAHistoryResults: Decodable {
     let hits: [PAHistoryHit]
 }
+
+// MARK: - Message Fact-Check ("让助手核查", Web MessageCheckView parity)
+
+struct MessageCheckView: Decodable, Identifiable, Equatable {
+    let id: Int
+    let botId: Int
+    let conversationId: Int
+    let messageFp: String
+    let quoteFp: String
+    let quote: String?
+    let state: String // "checking" | "done" | "failed"
+    let verdict: String? // "true" | "false" | "partly" | "unsure"
+    let evidence: String?
+    let note: String?
+    let dispatchId: Int?
+    let checkConversationId: Int?
+    let noticeId: Int?
+    let rowId: Int?
+    let createdAt: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case botId = "bot_id"
+        case conversationId = "conversation_id"
+        case messageFp = "message_fp"
+        case quoteFp = "quote_fp"
+        case quote, state, verdict, evidence, note
+        case dispatchId = "dispatch_id"
+        case checkConversationId = "check_conversation_id"
+        case noticeId = "notice_id"
+        case rowId = "row_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(Int.self, forKey: .id)) ?? 0
+        botId = (try? c.decode(Int.self, forKey: .botId)) ?? 0
+        conversationId = (try? c.decode(Int.self, forKey: .conversationId)) ?? 0
+        messageFp = (try? c.decode(String.self, forKey: .messageFp)) ?? ""
+        quoteFp = (try? c.decode(String.self, forKey: .quoteFp)) ?? ""
+        quote = try? c.decode(String.self, forKey: .quote)
+        state = (try? c.decode(String.self, forKey: .state)) ?? "checking"
+        verdict = try? c.decode(String.self, forKey: .verdict)
+        evidence = try? c.decode(String.self, forKey: .evidence)
+        note = try? c.decode(String.self, forKey: .note)
+        dispatchId = try? c.decode(Int.self, forKey: .dispatchId)
+        checkConversationId = try? c.decode(Int.self, forKey: .checkConversationId)
+        noticeId = try? c.decode(Int.self, forKey: .noticeId)
+        rowId = try? c.decode(Int.self, forKey: .rowId)
+        createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
+        updatedAt = (try? c.decode(String.self, forKey: .updatedAt)) ?? ""
+    }
+}
+
+/// Exact port of `src/lib/message-check.ts` (`fact_check::fingerprint` in Rust):
+/// FNV-1a 64-bit over UTF-8 of `\r\n -> \n` and ASCII-trimmed text, formatted as 16 lowercase hex digits.
+enum MessageCheckFingerprint {
+    static func normalize(_ text: String) -> String {
+        let lf = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let bytes = Array(lf.utf8)
+        var start = 0
+        var end = bytes.count
+        while start < end && isAsciiSpace(bytes[start]) { start += 1 }
+        while end > start && isAsciiSpace(bytes[end - 1]) { end -= 1 }
+        guard start < end else { return "" }
+        return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+
+    static func compute(_ text: String) -> String {
+        let normalized = normalize(text)
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x00000100000001b3
+        for byte in normalized.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* prime
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private static func isAsciiSpace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+    }
+}
+
+/// Shared localized labels for message fact-checks (matches `zh-CN.json` `MessageCheck`).
+enum MessageCheckFormatter {
+    static func verdictLabel(state: String, verdict: String?) -> String {
+        if state == "checking" { return "核查中…" }
+        if state == "failed" { return "没核查完" }
+        switch verdict {
+        case "true": return "属实"
+        case "false": return "不属实"
+        case "partly": return "部分属实"
+        case "unsure": return "无法判断"
+        default: return "没核查完"
+        }
+    }
+
+    static func markLabel(state: String, verdict: String?, quote: String?) -> String {
+        let word = verdictLabel(state: state, verdict: verdict)
+        if let quote, !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let oneLine = quote.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped = oneLine.count <= 18 ? oneLine : String(oneLine.prefix(18)) + "…"
+            return "核查「\(clipped)」：\(word)"
+        }
+        return "助手核查：\(word)"
+    }
+
+    static func headingLabel(state: String) -> String {
+        switch state {
+        case "checking": return "正在核查"
+        case "done": return "核查结论"
+        default: return "没核查完"
+        }
+    }
+
+    static func noteText(_ note: String?) -> String? {
+        guard let note, !note.isEmpty else { return nil }
+        if note.hasPrefix("failed:") {
+            let err = String(note.dropFirst("failed:".count))
+            return "它失败了：\(err.isEmpty ? "—" : err)"
+        }
+        switch note {
+        case "no_verdict": return "核查没给出结论。"
+        case "no_evidence": return "核查给了结论却没给证据，按无法判断算。"
+        case "restarted": return "codeg 重启时打断了它。"
+        case "stopped": return "它被停掉了。"
+        case "taken_over": return "你接手了它的会话。"
+        default: return note
+        }
+    }
+}

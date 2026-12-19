@@ -100,6 +100,29 @@ struct DbConversationDetail: Decodable {
     }
 }
 
+struct TurnUsage: Decodable, Equatable {
+    let inputTokens: Int
+    let outputTokens: Int
+    let cacheCreationInputTokens: Int
+    let cacheReadInputTokens: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = (try? c.decode(Int.self, forKey: .inputTokens)) ?? 0
+        outputTokens = (try? c.decode(Int.self, forKey: .outputTokens)) ?? 0
+        cacheCreationInputTokens = (try? c.decode(Int.self, forKey: .cacheCreationInputTokens)) ?? 0
+        cacheReadInputTokens = (try? c.decode(Int.self, forKey: .cacheReadInputTokens)) ?? 0
+    }
+
+    var hasCounts: Bool {
+        inputTokens + outputTokens + cacheCreationInputTokens + cacheReadInputTokens > 0
+    }
+}
+
 struct MessageTurn: Decodable, Identifiable, Equatable {
     let id: String
     let role: String
@@ -108,9 +131,16 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     let model: String?
     let durationMs: Int?
     let completedAt: String?
+    let sourceTurnId: String?
+    let usage: TurnUsage?
+
+    var actionTurnId: String {
+        if let s = sourceTurnId, !s.isEmpty { return s }
+        return id
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, blocks, timestamp, model, durationMs, completedAt
+        case id, role, blocks, timestamp, model, durationMs, completedAt, sourceTurnId, usage
     }
 
     init(from decoder: Decoder) throws {
@@ -122,6 +152,8 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
         model = try container.decodeIfPresent(String.self, forKey: .model)
         durationMs = try container.decodeIfPresent(Int.self, forKey: .durationMs)
         completedAt = try container.decodeIfPresent(String.self, forKey: .completedAt)
+        sourceTurnId = try container.decodeIfPresent(String.self, forKey: .sourceTurnId)
+        usage = try container.decodeIfPresent(TurnUsage.self, forKey: .usage)
     }
 }
 
@@ -510,6 +542,39 @@ struct LiveSnapshotState: Equatable {
     let configOptions: [SessionConfigOptionInfo]
     let asyncTasks: [AsyncTaskRecord]
     let availableCommands: [AvailableCommandInfo]
+    let supportsFork: Bool
+    let supportsRewind: Bool
+}
+
+struct ForkResult: Decodable, Equatable {
+    let forkedSessionId: String
+    let originalSessionId: String
+    let siblingConversationId: Int
+}
+
+struct GrokRewindResult: Decodable, Equatable {
+    let success: Bool
+    let pointFingerprint: String
+    let promptText: String?
+    let revertedFiles: [String]
+    let cleanFiles: [String]
+    let conflicts: [String]
+    let error: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case success, pointFingerprint, promptText, revertedFiles, cleanFiles, conflicts, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        success = (try? c.decode(Bool.self, forKey: .success)) ?? false
+        pointFingerprint = (try? c.decode(String.self, forKey: .pointFingerprint)) ?? ""
+        promptText = try? c.decode(String.self, forKey: .promptText)
+        revertedFiles = (try? c.decode([String].self, forKey: .revertedFiles)) ?? []
+        cleanFiles = (try? c.decode([String].self, forKey: .cleanFiles)) ?? []
+        conflicts = (try? c.decode([String].self, forKey: .conflicts)) ?? []
+        error = try? c.decode(String.self, forKey: .error)
+    }
 }
 
 // MARK: - Background Async Tasks & Subagents

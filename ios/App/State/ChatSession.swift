@@ -91,6 +91,11 @@ final class ChatSession: ObservableObject {
     @Published private(set) var subagents: [SubagentItem] = []
     @Published private(set) var availableCommands: [AvailableCommandInfo] = []
     @Published private(set) var grokInteractions: [GrokInteractionResult] = []
+    @Published private(set) var supportsFork: Bool = false
+    @Published private(set) var supportsRewind: Bool = false
+    @Published private(set) var messageChecks: [MessageCheckView] = []
+    @Published private(set) var isCheckingMessage: Bool = false
+    @Published private(set) var isForking: Bool = false
 
     var onConversationChanged: (() -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
@@ -111,6 +116,7 @@ final class ChatSession: ObservableObject {
     private var connecting = false
     private var stopped = false
     private var optimisticUserText: String?
+    private var checkPollTask: Task<Void, Never>?
     @Published private(set) var turnStartedAtMs: Int64?
 
     var isConnected: Bool {
@@ -129,6 +135,26 @@ final class ChatSession: ObservableObject {
     /// Antigravity does not support image/file interjection mid-turn; queue and auto-send on turn finish or stop.
     var supportsImageInterjection: Bool {
         agentType.lowercased() != "antigravity"
+    }
+
+    var canFork: Bool {
+        (isConnected || isPrompting) && conversationId != nil && supportsFork && connectionIdValue != nil
+    }
+
+    var canRewindGrok: Bool {
+        agentType.lowercased() == "grok" && conversationId != nil && connectionIdValue != nil
+    }
+
+    func checksForMessage(_ text: String) -> [MessageCheckView] {
+        guard !messageChecks.isEmpty, !text.isEmpty else { return [] }
+        let fp = MessageCheckFingerprint.compute(text)
+        let matched = messageChecks.filter { $0.messageFp == fp }
+        return matched.sorted { lhs, rhs in
+            let lQuote = lhs.quoteFp.isEmpty ? 0 : 1
+            let rQuote = rhs.quoteFp.isEmpty ? 0 : 1
+            if lQuote != rQuote { return lQuote < rQuote }
+            return lhs.id < rhs.id
+        }
     }
 
     var connectionId: String? { connectionIdValue }
@@ -224,6 +250,7 @@ final class ChatSession: ObservableObject {
         }
         if conversationId != nil {
             await loadHistory()
+            Task { [weak self] in await self?.loadMessageChecks() }
         }
         if connectionIdValue != nil {
             resumeSocket()
@@ -784,8 +811,157 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    // MARK: - Turn Actions: Fact-Check ("让助手核查"), Fork ("从此处分叉"), Grok Rewind ("从此处回溯")
+
+    func loadMessageChecks() async {
+        guard let cid = conversationId, cid > 0, !stopped else { return }
+        if let list = try? await client.personalAgentChecks(conversationId: cid) {
+            guard !stopped, conversationId == cid else { return }
+            messageChecks = list
+            scheduleCheckPollIfNeeded()
+        }
+    }
+
+    func requestMessageCheck(
+        message: String,
+        asked: String?,
+        quote: String? = nil,
+        again: Bool = false
+    ) async -> MessageCheckView? {
+        guard let cid = conversationId, cid > 0 else {
+            showTransientNotice("会话尚未保存，暂时无法提交核查")
+            return nil
+        }
+        let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        isCheckingMessage = true
+        defer { isCheckingMessage = false }
+        do {
+            let made = try await client.personalAgentCheckMessage(
+                conversationId: cid,
+                message: message,
+                asked: asked,
+                quote: quote,
+                again: again
+            )
+            upsertMessageCheck(made)
+            scheduleCheckPollIfNeeded()
+            if made.state == "checking" {
+                showTransientNotice("已开始核查，结果会显示在这条消息下面")
+            }
+            Task { [weak self] in await self?.loadMessageChecks() }
+            return made
+        } catch {
+            showTransientNotice("没能开始核查：\(readable(error))")
+            return nil
+        }
+    }
+
+    private func upsertMessageCheck(_ next: MessageCheckView) {
+        var rest = messageChecks.filter {
+            $0.id != next.id && !($0.messageFp == next.messageFp && $0.quoteFp == next.quoteFp)
+        }
+        rest.append(next)
+        rest.sort { $0.id < $1.id }
+        messageChecks = rest
+    }
+
+    private func scheduleCheckPollIfNeeded() {
+        let hasRunning = messageChecks.contains { $0.state == "checking" }
+        if !hasRunning {
+            checkPollTask?.cancel()
+            checkPollTask = nil
+            return
+        }
+        if checkPollTask != nil { return }
+        checkPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, !self.stopped else { return }
+                await self.loadMessageChecks()
+                if !self.messageChecks.contains(where: { $0.state == "checking" }) {
+                    self.checkPollTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func forkFromTurn(turnId: String) async -> Bool {
+        guard let cid = connectionIdValue else {
+            showTransientNotice("当前会话尚未建立连接")
+            return false
+        }
+        guard !isPrompting else {
+            showTransientNotice("当前有回合正在进行，暂不可分叉")
+            return false
+        }
+        guard !isForking else { return false }
+        isForking = true
+        defer { isForking = false }
+        do {
+            let result = try await client.acpFork(
+                connectionId: cid,
+                conversationId: conversationId,
+                folderId: folderId,
+                forkFromTurnId: turnId
+            )
+            agentSessionId = result.forkedSessionId
+            resumeSessionId = result.forkedSessionId
+            onConversationChanged?()
+            await loadHistory()
+            await loadMessageChecks()
+            showTransientNotice("已从此处分叉，原会话已保留在列表中")
+            return true
+        } catch {
+            showTransientNotice("分叉失败：\(readable(error))")
+            return false
+        }
+    }
+
+    func previewRewind(turnId: String, mode: String) async throws -> GrokRewindResult {
+        guard let cid = connectionIdValue, let convId = conversationId else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话未连接或未保存"])
+        }
+        return try await client.acpRewind(
+            connectionId: cid,
+            conversationId: convId,
+            turnId: turnId,
+            mode: mode,
+            execute: false,
+            expectedFingerprint: nil
+        )
+    }
+
+    func executeRewind(turnId: String, mode: String, fingerprint: String) async throws -> GrokRewindResult {
+        guard let cid = connectionIdValue, let convId = conversationId else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话未连接或未保存"])
+        }
+        let result = try await client.acpRewind(
+            connectionId: cid,
+            conversationId: convId,
+            turnId: turnId,
+            mode: mode,
+            execute: true,
+            expectedFingerprint: fingerprint
+        )
+        if result.success {
+            await loadHistory()
+            onConversationChanged?()
+            showTransientNotice("已回溯到指定回合")
+        }
+        return result
+    }
+
+    func stopAsyncTask(taskId: String) async -> Bool {
+        guard let cid = connectionIdValue else { return false }
+        return (try? await client.stopAsyncTask(connectionId: cid, taskId: taskId)) ?? false
+    }
+
     func stop() {
         stopped = true
+        checkPollTask?.cancel()
+        checkPollTask = nil
         if let socket {
             socket.detach(subscriptionId: subscriptionId)
             socket.disconnect()
@@ -950,6 +1126,8 @@ final class ChatSession: ObservableObject {
         if let snapModes = snapshot.modes { modes = snapModes }
         if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
+        if snapshot.supportsFork { supportsFork = true }
+        if snapshot.supportsRewind { supportsRewind = true }
         asyncTasks = snapshot.asyncTasks
         syncLiveSubagentsFromBlocks()
         if isPrompting {
@@ -1171,7 +1349,10 @@ final class ChatSession: ObservableObject {
                 folderId = linkedFolder
                 changed = true
             }
-            if changed { onConversationChanged?() }
+            if changed {
+                onConversationChanged?()
+                Task { [weak self] in await self?.loadMessageChecks() }
+            }
         case .userMessage(let message):
             let text = joinedUserText(message)
             if let text, text != optimisticUserText {
@@ -1213,6 +1394,10 @@ final class ChatSession: ObservableObject {
             }
         case .configOptionRejected(let optionName, let requested, let actual):
             noticeMessage = "\(optionName) 无法设为 \(requested)，已保持 \(actual)"
+        case .forkSupported(let supported):
+            supportsFork = supported
+        case .rewindSupported(let supported):
+            supportsRewind = supported
         case .asyncTask(let delta):
             applyAsyncTaskDelta(delta)
         case .unknown:

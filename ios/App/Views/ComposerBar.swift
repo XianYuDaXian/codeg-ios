@@ -286,7 +286,23 @@ struct ComposerBar: View {
             }
         }
         .fullScreenCover(item: $previewAttachment) { item in
-            if let data = item.previewData, let img = UIImage(data: data) {
+            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
+                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
+                return (att, img)
+            }
+            if !imageItems.isEmpty {
+                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
+                ImageGalleryLightbox(
+                    images: imageItems.map(\.image),
+                    titles: imageItems.map(\.attachment.name),
+                    initialIndex: startIdx,
+                    onEditImageAt: { idx, editedImage in
+                        guard imageItems.indices.contains(idx) else { return }
+                        replaceEditedAttachment(imageItems[idx].attachment, with: editedImage)
+                    },
+                    onClose: { previewAttachment = nil }
+                )
+            } else if let data = item.previewData, let img = UIImage(data: data) {
                 ImageAttachmentLightbox(
                     image: img,
                     title: item.name,
@@ -793,7 +809,6 @@ struct ComposerBar: View {
                 } else {
                     attachments.append(uploaded)
                 }
-                previewAttachment = uploaded
             }
         }
     }
