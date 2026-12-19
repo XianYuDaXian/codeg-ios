@@ -411,6 +411,29 @@ final class CodegClient {
         return try JSONDecoder().decode(String.self, from: data)
     }
 
+    func downloadWorkspaceFile(rootPath: String, path: String) async throws -> Data {
+        do {
+            return try await perform("download_workspace_file", args: [
+                "rootPath": rootPath,
+                "path": path,
+            ])
+        } catch {
+            // Fallback for older servers without `/api/download_workspace_file`
+            let b64 = try await readWorkspaceFileBase64(rootPath: rootPath, path: path, maxBytes: 32_000_000)
+            guard let decoded = Data(base64Encoded: b64) else {
+                throw CodegAPIError(code: nil, message: "文件解码失败", status: nil)
+            }
+            return decoded
+        }
+    }
+
+    func downloadWorkspaceDir(rootPath: String, path: String) async throws -> Data {
+        try await perform("download_workspace_dir", args: [
+            "rootPath": rootPath,
+            "path": path,
+        ])
+    }
+
     func disconnect(connectionId: String) async throws {
         try await callVoid("acp_disconnect", args: ["connectionId": connectionId])
     }

@@ -70,8 +70,8 @@ struct CodegLiveActivityWidget: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(phaseHeadline(context: context))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
@@ -91,11 +91,14 @@ struct CodegLiveActivityWidget: Widget {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(0)
 
                         expandedActionBar(context: context)
+                            .layoutPriority(2)
                     }
                     .padding(.horizontal, 2)
-                    .padding(.top, 2)
+                    .padding(.top, 1)
+                    .padding(.bottom, 2)
                 }
             } compactLeading: {
                 Image(systemName: state.isRecordingVoice ? "waveform" : CodegActivityState.symbol(for: state.activityState))
@@ -170,7 +173,7 @@ struct CodegLiveActivityWidget: Widget {
                     }
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 34)
+                    .frame(height: 32)
                     .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -191,7 +194,7 @@ struct CodegLiveActivityWidget: Widget {
                         }
                         .foregroundStyle(.white.opacity(0.9))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .frame(height: 32)
                         .background(.white.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -208,77 +211,53 @@ struct CodegLiveActivityWidget: Widget {
                         }
                         .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .frame(height: 32)
                         .background(Color.red.opacity(0.2), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
-                splitInputVoiceCapsule(context: context)
+                voiceActionButton(context: context)
             } else {
-                if let cid = state.connectionId, !cid.isEmpty {
-                    Button(intent: CodegQuickContinueIntent(
-                        serverId: attrs.serverId,
-                        sessionId: attrs.sessionId,
-                        connectionId: cid,
-                        promptText: "继续"
-                    )) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.forward")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("继续")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 34)
-                        .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                splitInputVoiceCapsule(context: context)
+                voiceActionButton(context: context, fullWidth: true)
             }
         }
-        .frame(height: 34)
+        .frame(height: 32)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Unified icon-only fixed-size capsule split left/right:
-    /// - Left: Keyboard (opens focused composer)
-    /// - Right: Background Voice Toggle (LiveActivityIntent — records & sends in background without opening App)
-    private func splitInputVoiceCapsule(context: ActivityViewContext<CodegActivityAttributes>) -> some View {
+    /// Single direct voice-mode pill button (no keyboard jump button).
+    /// Tapping starts or stops background voice capture straight from the Dynamic Island.
+    private func voiceActionButton(
+        context: ActivityViewContext<CodegActivityAttributes>,
+        fullWidth: Bool = false
+    ) -> some View {
         let state = context.state
         let attrs = context.attributes
         let cid = state.connectionId ?? ""
-        return HStack(spacing: 0) {
-            if let composeURL = link(for: context, action: "compose") {
-                Link(destination: composeURL) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 51, height: 34)
-                        .contentShape(Rectangle())
-                }
-            }
-            Rectangle()
-                .fill(.white.opacity(0.22))
-                .frame(width: 0.5, height: 16)
-            Button(intent: CodegQuickVoiceToggleIntent(
-                serverId: attrs.serverId,
-                sessionId: attrs.sessionId,
-                connectionId: cid
-            )) {
+        return Button(intent: CodegQuickVoiceToggleIntent(
+            serverId: attrs.serverId,
+            sessionId: attrs.sessionId,
+            connectionId: cid
+        )) {
+            HStack(spacing: 6) {
                 Image(systemName: state.isRecordingVoice ? "stop.fill" : "mic.fill")
-                    .font(.system(size: state.isRecordingVoice ? 12 : 14, weight: .semibold))
-                    .foregroundStyle(state.isRecordingVoice ? Color(red: 1.0, green: 0.34, blue: 0.32) : .white)
-                    .frame(width: 51, height: 34)
-                    .contentShape(Rectangle())
+                    .font(.system(size: state.isRecordingVoice ? 11.5 : 13.5, weight: .semibold))
+                Text(state.isRecordingVoice ? "停止并发送" : "语音指令")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            .foregroundStyle(state.isRecordingVoice ? Color(red: 1.0, green: 0.34, blue: 0.32) : .white)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(minWidth: fullWidth ? nil : 108)
+            .frame(height: 32)
+            .padding(.horizontal, fullWidth ? 12 : 14)
+            .background(
+                Capsule().fill(state.isRecordingVoice ? Color.red.opacity(0.26) : Color.white.opacity(0.16))
+            )
+            .contentShape(Capsule())
         }
-        .frame(width: 104, height: 34)
-        .background(
-            Capsule().fill(state.isRecordingVoice ? Color.red.opacity(0.24) : Color.white.opacity(0.15))
-        )
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: !fullWidth, vertical: true)
     }
 
     private func link(

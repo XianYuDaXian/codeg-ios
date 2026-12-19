@@ -1315,11 +1315,9 @@ struct BlockImage: View {
                         .stroke(palette.borderStrong, lineWidth: 0.5)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .highPriorityGesture(
-                    TapGesture().onEnded {
-                        showFullscreen = true
-                    }
-                )
+                .onTapGesture {
+                    showFullscreen = true
+                }
                 .fullScreenCover(isPresented: $showFullscreen) {
                     ImageAttachmentLightbox(
                         image: image,
@@ -1408,11 +1406,9 @@ struct PhotoStackView: View {
             }
             .frame(width: 236, height: 192)
             .contentShape(Rectangle())
-            .highPriorityGesture(
-                TapGesture().onEnded {
-                    showGallery = true
-                }
-            )
+            .onTapGesture {
+                showGallery = true
+            }
             .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
             .fullScreenCover(isPresented: $showGallery) {
                 ImageGalleryLightbox(

@@ -24,6 +24,8 @@ final class ActivityCoordinator {
     private var askedNotificationAuth = false
     private var lastSummaryPushAt: [String: Date] = [:]
     private var visibleSessionId: String?
+    private var deferredEndTasks: [String: Task<Void, Never>] = [:]
+    private var isDeviceLocked = false
 
     var onActiveCountChanged: ((Int) -> Void)?
 
@@ -156,7 +158,26 @@ final class ActivityCoordinator {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.isDeviceLocked = false
                 self?.enqueue { await self?.syncFromServer() }
+            }
+        })
+        observers.append(center.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isDeviceLocked = true
+            }
+        })
+        observers.append(center.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isDeviceLocked = false
             }
         })
     }
@@ -230,16 +251,36 @@ final class ActivityCoordinator {
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
+        let isViewingThisInForeground = UIApplication.shared.applicationState == .active
+            && (visibleSessionId?.isEmpty == false)
+            && visibleSessionId == enriched.sessionId
+        let wantsAlert = stateChanged && shouldAnnounce(source, previous: previous, update: enriched) && !isViewingThisInForeground
+        let alertConfig: AlertConfiguration? = wantsAlert ? Self.alertConfiguration(for: enriched) : nil
+
+        // Cancel any pending terminal auto-dismiss if the same session resumes running
+        if !CodegActivityState.isTerminal(enriched.state) {
+            deferredEndTasks.removeValue(forKey: key)?.cancel()
+        }
+
+        var deliveredViaLiveActivity = false
         if CodegActivityState.isTerminal(enriched.state) {
-            if let activity = activities.removeValue(forKey: key) {
-                await activity.update(content)
-                await activity.end(
-                    content,
-                    dismissalPolicy: .after(Date().addingTimeInterval(300))
-                )
+            if let activity = activities[key] {
+                // Keep the Live Activity interactive for 5 minutes AND pop the Dynamic Island via AlertConfiguration
+                await activity.update(content, alertConfiguration: alertConfig)
+                deliveredViaLiveActivity = true
+                deferredEndTasks[key]?.cancel()
+                deferredEndTasks[key] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 300_000_000_000)
+                    guard !Task.isCancelled, let self, self.generation == gen else { return }
+                    guard let current = self.activities[key],
+                          CodegActivityState.isTerminal(current.content.state.activityState) else { return }
+                    self.activities.removeValue(forKey: key)
+                    await current.end(current.content, dismissalPolicy: .immediate)
+                }
             }
         } else if let activity = activities[key] {
-            await activity.update(content)
+            await activity.update(content, alertConfiguration: alertConfig)
+            deliveredViaLiveActivity = true
             guard generation == gen else { return }
         } else if ActivityAuthorizationInfo().areActivitiesEnabled {
             let attributes = CodegActivityAttributes(
@@ -256,14 +297,41 @@ final class ActivityCoordinator {
                     return
                 }
                 activities[key] = activity
+                deliveredViaLiveActivity = true
+                if let alertConfig {
+                    await activity.update(content, alertConfiguration: alertConfig)
+                }
             }
         }
 
         notifyActiveCount()
-        guard generation == gen, stateChanged, shouldAnnounce(source, previous: previous, update: enriched) else {
+        guard generation == gen, wantsAlert else {
             return
         }
-        await notify(enriched)
+        // Prefer Dynamic Island / Live Activity alert when unlocked; only post a system
+        // notification banner when the device is locked or no Live Activity could be shown.
+        let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
+        if locked || !deliveredViaLiveActivity {
+            await notify(enriched)
+        }
+    }
+
+    private static func alertConfiguration(for update: ActivityUpdate) -> AlertConfiguration {
+        let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
+        let title = "Codeg\(titlePart)"
+        let body: String
+        if let pending = update.pendingActionTitle, !pending.isEmpty {
+            body = "等待确认：\(CodegPlainText.cleanSummary(pending, maxChars: 100))"
+        } else if !update.summaryText.isEmpty {
+            body = "\(CodegActivityState.title(for: update.state))：\(CodegPlainText.cleanSummary(update.summaryText, maxChars: 120))"
+        } else {
+            body = CodegActivityState.title(for: update.state)
+        }
+        return AlertConfiguration(
+            title: LocalizedStringResource(stringLiteral: title),
+            body: LocalizedStringResource(stringLiteral: body),
+            sound: .default
+        )
     }
 
     private func notifyActiveCount() {

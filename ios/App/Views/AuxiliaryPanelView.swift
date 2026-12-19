@@ -158,6 +158,7 @@ struct AuxiliaryPanelView: View {
     @State private var fileSearch = ""
     @State private var loadingFiles = false
     @State private var previewFilePath: String?
+    @State private var previewRootPath: String?
     @State private var previewFullPath: String?
     @State private var previewInsideWorkspace = true
     @State private var previewLineStart: Int?
@@ -170,6 +171,9 @@ struct AuxiliaryPanelView: View {
     @State private var markdownShowSource = false
     @State private var showImageFullscreen = false
     @State private var loadingPreview = false
+    @State private var downloadingFile = false
+    @State private var shareFileItem: ShareURLItem?
+    @State private var fileActionFeedback: String?
     @State private var copiedPreviewPath = false
 
     // Git Changes & Commits state
@@ -306,6 +310,9 @@ struct AuxiliaryPanelView: View {
         }
         .onChange(of: fileSearch) { _, _ in
             rebuildFlatRows()
+        }
+        .sheet(item: $shareFileItem) { item in
+            ShareFileActivitySheet(url: item.url)
         }
         .environment(\.openURL, OpenURLAction { url in
             if url.scheme?.lowercased() == "codeg" {
@@ -1135,6 +1142,26 @@ struct AuxiliaryPanelView: View {
 
                     Divider().overlay(palette.border)
 
+                    if downloadingFile || fileActionFeedback != nil {
+                        HStack(spacing: 6) {
+                            if downloadingFile {
+                                ProgressView().controlSize(.mini).tint(palette.accent)
+                                Text("正在从服务器下载文件…")
+                                    .font(CodegTheme.micro.weight(.medium))
+                                    .foregroundStyle(palette.accent)
+                            } else if let fb = fileActionFeedback {
+                                Text(fb)
+                                    .font(CodegTheme.micro.weight(.medium))
+                                    .foregroundStyle(palette.accent)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(palette.accentSoft)
+                        Divider().overlay(palette.border)
+                    }
+
                     if (loadingFiles || !transitionSettled) && allWorkspaceFiles.isEmpty {
                         ProgressView("加载工作区文件树…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1208,6 +1235,74 @@ struct AuxiliaryPanelView: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(CodegButtonStyle())
+                                    .contextMenu {
+                                        if row.isDir {
+                                            Button {
+                                                if isExpanded {
+                                                    expandedDirPaths.remove(row.relPath)
+                                                } else {
+                                                    expandedDirPaths.insert(row.relPath)
+                                                }
+                                            } label: {
+                                                Label(isExpanded ? "折叠目录" : "展开目录", systemImage: isExpanded ? "folder" : "folder.fill")
+                                            }
+                                            if let root = workspaceRoot {
+                                                Button {
+                                                    Task { await downloadAndShare(rootPath: root, relPath: row.relPath, isDir: true) }
+                                                } label: {
+                                                    Label("打包下载 (.zip)", systemImage: "arrow.down.circle")
+                                                }
+                                            }
+                                            Divider()
+                                            Button {
+                                                UIPasteboard.general.string = row.relPath
+                                                showFileFeedback("已复制目录路径")
+                                            } label: {
+                                                Label("复制相对路径", systemImage: "doc.on.doc")
+                                            }
+                                            Button {
+                                                model.queueComposerInsert("@\(row.relPath) ")
+                                                onClose()
+                                            } label: {
+                                                Label("引用到输入框", systemImage: "text.quote")
+                                            }
+                                        } else {
+                                            Button {
+                                                Task { await openFilePreview(row.relPath) }
+                                            } label: {
+                                                Label("预览文件", systemImage: "eye")
+                                            }
+                                            if let root = workspaceRoot {
+                                                Button {
+                                                    Task { await downloadAndShare(rootPath: root, relPath: row.relPath, isDir: false) }
+                                                } label: {
+                                                    Label("下载 / 分享文件", systemImage: "square.and.arrow.up")
+                                                }
+                                            }
+                                            Divider()
+                                            Button {
+                                                UIPasteboard.general.string = row.relPath
+                                                showFileFeedback("已复制相对路径")
+                                            } label: {
+                                                Label("复制相对路径", systemImage: "doc.on.doc")
+                                            }
+                                            if let root = workspaceRoot {
+                                                Button {
+                                                    let abs = root.hasSuffix("/") ? "\(root)\(row.relPath)" : "\(root)/\(row.relPath)"
+                                                    UIPasteboard.general.string = abs
+                                                    showFileFeedback("已复制绝对路径")
+                                                } label: {
+                                                    Label("复制绝对路径", systemImage: "link")
+                                                }
+                                            }
+                                            Button {
+                                                model.queueComposerInsert("@\(row.relPath) ")
+                                                onClose()
+                                            } label: {
+                                                Label("引用到输入框", systemImage: "text.quote")
+                                            }
+                                        }
+                                    }
                                     Divider().overlay(palette.border.opacity(0.45))
                                 }
                             }
@@ -1250,6 +1345,13 @@ struct AuxiliaryPanelView: View {
 
                 Spacer()
 
+                if let feedback = fileActionFeedback {
+                    Text(feedback)
+                        .font(CodegTheme.micro.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                }
+
                 if previewInsideWorkspace && workspaceRoot != nil {
                     Button {
                         revealInFileTree(relPath: relPath)
@@ -1259,6 +1361,25 @@ struct AuxiliaryPanelView: View {
                             .foregroundStyle(palette.textSecondary)
                     }
                     .accessibilityLabel("在文件树中定位")
+                }
+
+                if let activeRoot = previewRootPath ?? workspaceRoot {
+                    Button {
+                        Task { await downloadAndShare(rootPath: activeRoot, relPath: relPath, isDir: false) }
+                    } label: {
+                        if downloadingFile {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                                .frame(width: 18, height: 18)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 14.5))
+                                .foregroundStyle(palette.accent)
+                        }
+                    }
+                    .disabled(downloadingFile)
+                    .accessibilityLabel("下载或分享文件")
                 }
 
                 if previewFileContent != nil && (!isMD || markdownShowSource || previewLineStart != nil) {
@@ -1366,6 +1487,27 @@ struct AuxiliaryPanelView: View {
                             .padding(10)
                             .frame(maxWidth: .infinity)
                             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        if let activeRoot = previewRootPath ?? workspaceRoot {
+                            Button {
+                                Task { await downloadAndShare(rootPath: activeRoot, relPath: relPath, isDir: false) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if downloadingFile {
+                                        ProgressView().controlSize(.mini).tint(palette.accentForeground)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                    }
+                                    Text(downloadingFile ? "正在下载…" : "下载 / 分享文件")
+                                }
+                                .font(CodegTheme.caption.weight(.semibold))
+                                .foregroundStyle(palette.accentForeground)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(palette.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                            .disabled(downloadingFile)
+                        }
+
                         HStack(spacing: 10) {
                             Button {
                                 UIPasteboard.general.string = displayFullPath
@@ -1502,6 +1644,7 @@ struct AuxiliaryPanelView: View {
 
     private func clearPreviewState() {
         previewFilePath = nil
+        previewRootPath = nil
         previewFullPath = nil
         previewInsideWorkspace = true
         previewLineStart = nil
@@ -1511,6 +1654,41 @@ struct AuxiliaryPanelView: View {
         previewPDFData = nil
         previewBinaryInfo = nil
         previewError = nil
+    }
+
+    private func showFileFeedback(_ msg: String) {
+        fileActionFeedback = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if fileActionFeedback == msg {
+                fileActionFeedback = nil
+            }
+        }
+    }
+
+    private func downloadAndShare(rootPath: String, relPath: String, isDir: Bool) async {
+        guard let client = model.apiClient, !downloadingFile else { return }
+        downloadingFile = true
+        defer { downloadingFile = false }
+        do {
+            let data: Data
+            let rawName = (relPath.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+            let fileName: String
+            if isDir {
+                data = try await client.downloadWorkspaceDir(rootPath: rootPath, path: relPath)
+                fileName = rawName.isEmpty ? "workspace.zip" : "\(rawName).zip"
+            } else {
+                data = try await client.downloadWorkspaceFile(rootPath: rootPath, path: relPath)
+                fileName = rawName.isEmpty ? "download.bin" : rawName
+            }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-downloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let localURL = dir.appendingPathComponent(fileName)
+            try data.write(to: localURL, options: .atomic)
+            shareFileItem = ShareURLItem(url: localURL)
+        } catch {
+            showFileFeedback("下载失败：\(error.localizedDescription)")
+        }
     }
 
     private func revealInFileTree(relPath: String) {
@@ -1851,6 +2029,7 @@ struct AuxiliaryPanelView: View {
     ) async {
         guard let root = overrideRoot ?? workspaceRoot, let client = model.apiClient else { return }
         previewFilePath = relPath
+        previewRootPath = root
         previewFullPath = fullPath ?? (root.hasSuffix("/") ? "\(root)\(relPath)" : "\(root)/\(relPath)")
         previewInsideWorkspace = insideWorkspace
         previewLineStart = lineStart

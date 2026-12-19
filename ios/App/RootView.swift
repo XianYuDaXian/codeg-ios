@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatRoute: Hashable {
     let conversationId: Int?
@@ -358,36 +359,172 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
                 .allowsHitTesting(isOpen || progress > 0.01)
             }
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                .onChanged { value in
-                    guard isEnabled, !isAuxOpen() else { return }
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    guard abs(dx) > abs(dy) * 1.6 else { return }
-                    if !isOpen {
-                        guard value.startLocation.x <= 260, dx > 16 else { return }
-                        dragTranslation = min(drawerWidth, dx - 16)
-                    } else {
-                        guard dx < -12 else { return }
-                        dragTranslation = max(-drawerWidth, dx + 12)
-                    }
-                }
-                .onEnded { value in
-                    guard dragTranslation != 0 else { return }
-                    let predicted = value.predictedEndTranslation.width
+        .background(
+            DrawerHorizontalPanInstaller(
+                isEnabled: isEnabled,
+                isOpen: isOpen,
+                isAuxOpen: isAuxOpen,
+                drawerWidth: drawerWidth,
+                onChanged: { translation in
+                    dragTranslation = translation
+                },
+                onEnded: { translation, velocityX in
                     let nextOpen: Bool
                     if !isOpen {
-                        nextOpen = dragTranslation > drawerWidth * 0.24 || predicted > 110
+                        nextOpen = translation > drawerWidth * 0.24 || velocityX > 420
                     } else {
-                        nextOpen = !(dragTranslation < -drawerWidth * 0.22 || predicted < -110)
+                        nextOpen = !(translation < -drawerWidth * 0.22 || velocityX < -420)
                     }
                     withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
                         isOpen = nextOpen
                         dragTranslation = 0
                     }
                 }
+            )
         )
+    }
+}
+
+/// Attaches a native `UIPanGestureRecognizer` (`cancelsTouchesInView = true`) to the root hosting view
+/// so horizontal drawer swipes ALWAYS take top priority over taps (images, conversation rows, buttons)
+/// without ever interfering with vertical scrolling or clean taps.
+private struct DrawerHorizontalPanInstaller: UIViewRepresentable {
+    let isEnabled: Bool
+    let isOpen: Bool
+    let isAuxOpen: () -> Bool
+    let drawerWidth: CGFloat
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> HostAnchorView {
+        let view = HostAnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onAttach = { [weak coordinator = context.coordinator] hostView in
+            coordinator?.install(on: hostView)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: HostAnchorView, context: Context) {
+        let c = context.coordinator
+        c.isEnabled = isEnabled
+        c.isOpen = isOpen
+        c.isAuxOpen = isAuxOpen
+        c.drawerWidth = drawerWidth
+        c.onChanged = onChanged
+        c.onEnded = onEnded
+        if let target = uiView.findHostingSuperview() {
+            c.install(on: target)
+        }
+    }
+
+    final class HostAnchorView: UIView {
+        var onAttach: ((UIView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil, let target = findHostingSuperview() else { return }
+            onAttach?(target)
+        }
+
+        func findHostingSuperview() -> UIView? {
+            var cur = superview
+            var best: UIView? = superview
+            while let next = cur {
+                best = next
+                if next.superview is UIWindow {
+                    return next
+                }
+                cur = next.superview
+            }
+            return best
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = false
+        var isOpen = false
+        var isAuxOpen: () -> Bool = { false }
+        var drawerWidth: CGFloat = 316
+        var onChanged: (CGFloat) -> Void = { _ in }
+        var onEnded: (CGFloat, CGFloat) -> Void = { _, _ in }
+
+        private weak var attachedView: UIView?
+        private var pan: UIPanGestureRecognizer?
+
+        func install(on view: UIView) {
+            guard attachedView !== view else { return }
+            if let existing = pan, let prev = attachedView {
+                prev.removeGestureRecognizer(existing)
+            }
+            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.delegate = self
+            recognizer.cancelsTouchesInView = true
+            recognizer.delaysTouchesBegan = false
+            recognizer.maximumNumberOfTouches = 1
+            view.addGestureRecognizer(recognizer)
+            attachedView = view
+            pan = recognizer
+        }
+
+        deinit {
+            if let existing = pan, let prev = attachedView {
+                prev.removeGestureRecognizer(existing)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled, !isAuxOpen(), let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+                return false
+            }
+            let velocity = pan.velocity(in: view)
+            // Require clear horizontal intent so vertical scrolling & taps are untouched
+            guard abs(velocity.x) > abs(velocity.y) * 1.45 else { return false }
+            let loc = pan.location(in: view)
+            // Avoid hijacking horizontal chip/tab strips near the very top/bottom chrome
+            if !isOpen {
+                guard velocity.x > 0, loc.x <= view.bounds.width * 0.72 else { return false }
+                if loc.y > view.bounds.height - 150 { return false }
+                return true
+            } else {
+                guard velocity.x < 0 else { return false }
+                return true
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Never allow simultaneous tap/button or horizontal-scroll firing once the drawer swipe begins
+            false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Yield to horizontal ScrollViews (e.g., parameter strip / code horizontal scroll / sidebar tabs)
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               scrollView.contentSize.width > scrollView.bounds.width + 4 {
+                return true
+            }
+            return false
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let rawX = recognizer.translation(in: view).x
+            let clamped: CGFloat = isOpen ? min(0, max(-drawerWidth, rawX)) : max(0, min(drawerWidth, rawX))
+            switch recognizer.state {
+            case .began, .changed:
+                onChanged(clamped)
+            case .ended, .cancelled, .failed:
+                let vx = recognizer.velocity(in: view).x
+                onEnded(clamped, vx)
+            default:
+                break
+            }
+        }
     }
 }
 

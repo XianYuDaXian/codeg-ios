@@ -428,6 +428,21 @@ struct ShareActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+struct ShareURLItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct ShareFileActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 // MARK: - Quick Quote Ask Sheet (Long-press -> 旁问)
 
 struct QuickQuoteAskSheet: View {
