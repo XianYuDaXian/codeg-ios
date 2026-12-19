@@ -430,9 +430,10 @@ struct SubagentDrawerPanel: View {
     var body: some View {
         GeometryReader { geo in
             let panelWidth = min(geo.size.width * 0.88, 390)
+            let dismissProgress = Double(dragOffset / max(panelWidth, 1))
             ZStack(alignment: .trailing) {
                 Color.black
-                    .opacity(max(0, 0.48 * (1 - dragOffset / max(panelWidth, 1))))
+                    .opacity(max(0.0, 0.48 * (1.0 - dismissProgress)))
                     .ignoresSafeArea()
                     .onTapGesture(perform: onClose)
 

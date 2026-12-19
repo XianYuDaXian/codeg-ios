@@ -868,6 +868,11 @@ struct ServerLogRecord: Decodable, Equatable, Identifiable {
     }
 }
 
+struct SpeechPolishResponse: Decodable, Equatable {
+    let text: String
+    let polished: Bool
+}
+
 struct ServerIosSettings: Codable, Equatable {
     var barkEnabled: Bool
     var barkUrl: String
@@ -879,6 +884,8 @@ struct ServerIosSettings: Codable, Equatable {
     var speechEnabled: Bool
     var speechUrl: String
     var speechConfigured: Bool
+    var speechPolishEnabled: Bool
+    var speechPolishConfigured: Bool
     var ttsEnabled: Bool
     var ttsUrl: String
     var ttsHasApiKey: Bool
@@ -889,6 +896,7 @@ struct ServerIosSettings: Codable, Equatable {
         case barkEnabled, barkUrl, serverId
         case notifyOnRunning, notifyOnWaiting, notifyOnCompleted, notifyOnFailed
         case speechEnabled, speechUrl, speechConfigured
+        case speechPolishEnabled, speechPolishConfigured
         case ttsEnabled, ttsUrl, ttsHasApiKey, ttsConfigured
         case barkConfigured
     }
@@ -904,6 +912,8 @@ struct ServerIosSettings: Codable, Equatable {
         speechEnabled: Bool = true,
         speechUrl: String = "",
         speechConfigured: Bool = false,
+        speechPolishEnabled: Bool = false,
+        speechPolishConfigured: Bool = false,
         ttsEnabled: Bool = true,
         ttsUrl: String = "",
         ttsHasApiKey: Bool = false,
@@ -920,6 +930,8 @@ struct ServerIosSettings: Codable, Equatable {
         self.speechEnabled = speechEnabled
         self.speechUrl = speechUrl
         self.speechConfigured = speechConfigured
+        self.speechPolishEnabled = speechPolishEnabled
+        self.speechPolishConfigured = speechPolishConfigured
         self.ttsEnabled = ttsEnabled
         self.ttsUrl = ttsUrl
         self.ttsHasApiKey = ttsHasApiKey
@@ -939,6 +951,8 @@ struct ServerIosSettings: Codable, Equatable {
         speechEnabled = try c.decodeIfPresent(Bool.self, forKey: .speechEnabled) ?? true
         speechUrl = try c.decodeIfPresent(String.self, forKey: .speechUrl) ?? ""
         speechConfigured = try c.decodeIfPresent(Bool.self, forKey: .speechConfigured) ?? false
+        speechPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .speechPolishEnabled) ?? false
+        speechPolishConfigured = try c.decodeIfPresent(Bool.self, forKey: .speechPolishConfigured) ?? false
         ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
         ttsUrl = try c.decodeIfPresent(String.self, forKey: .ttsUrl) ?? ""
         ttsHasApiKey = try c.decodeIfPresent(Bool.self, forKey: .ttsHasApiKey) ?? false

@@ -381,6 +381,31 @@ final class CodegClient {
         ])
     }
 
+    /// Mid-turn interjection ("插话"). Returns "submitted" or "rerouted".
+    func submitSessionFeedback(
+        connectionId: String,
+        text: String,
+        blocks: [[String: Any]]? = nil
+    ) async throws -> String {
+        var args: [String: Any] = [
+            "connectionId": connectionId,
+            "text": text,
+        ]
+        if let blocks, !blocks.isEmpty {
+            args["blocks"] = blocks
+        }
+        let data = try await perform("submit_session_feedback", args: args)
+        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let kind = dict["kind"] as? String {
+            return kind
+        }
+        return "submitted"
+    }
+
+    func polishSpeech(text: String) async throws -> SpeechPolishResponse {
+        try await call("ios/speech_polish", args: ["text": text])
+    }
+
     private func perform(_ command: String, args: [String: Any]) async throws -> Data {
         guard let url = Self.endpoint(baseURL: baseURL, command: command) else {
             throw CodegAPIError(code: "bad_url", message: "服务器地址无效", status: nil)

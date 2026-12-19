@@ -14,6 +14,7 @@ struct ActivitySignal {
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
+    var startedAtMs: Int64?
     var forceRefresh: Bool = false
 }
 
@@ -69,6 +70,7 @@ final class ChatSession: ObservableObject {
     private var connecting = false
     private var stopped = false
     private var optimisticUserText: String?
+    private var turnStartedAtMs: Int64?
 
     var isConnected: Bool {
         if case .connected = phase { return true }
@@ -311,12 +313,13 @@ final class ChatSession: ObservableObject {
             pendingUserText = optimistic
             optimisticUserText = optimistic
             isPrompting = true
+            turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             errorMessage = nil
             emitActivity(
                 state: CodegActivityState.running,
                 turnId: nil,
-                phaseLabel: "正在思考",
-                summaryText: shown.isEmpty ? "正在分析附件…" : shown,
+                phaseLabel: "正在处理中",
+                summaryText: "",
                 forceRefresh: true
             )
             try await client.prompt(
@@ -339,6 +342,49 @@ final class ChatSession: ObservableObject {
     func cancel() async {
         guard let cid = connectionIdValue else { return }
         try? await client.cancel(connectionId: cid)
+    }
+
+    /// Mid-turn interjection ("插话") while the agent is actively prompting.
+    func sendFeedback(text: String, attachments: [PromptAttachment]) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard isPrompting, let cid = connectionIdValue else {
+            await send(text: text, attachments: attachments)
+            return
+        }
+        let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
+        let displayText = trimmed.isEmpty ? "[附件]" : trimmed
+        do {
+            let outcome = try await client.submitSessionFeedback(
+                connectionId: cid,
+                text: displayText,
+                blocks: blocks
+            )
+            if outcome == "rerouted" {
+                await send(text: text, attachments: attachments)
+                return
+            }
+            showTransientNotice("已插话发送给正在运行的智能体")
+        } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
+            // Turn likely finished right as user tapped — fall back to a normal prompt if no longer prompting.
+            if !isPrompting {
+                await send(text: text, attachments: attachments)
+            } else {
+                showTransientNotice("插话失败：\(err.message)")
+            }
+        } catch {
+            showTransientNotice("插话失败：\(readable(error))")
+        }
+    }
+
+    private func showTransientNotice(_ message: String) {
+        noticeMessage = message
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if self?.noticeMessage == message {
+                self?.noticeMessage = nil
+            }
+        }
     }
 
     func setMode(_ modeId: String) async {
@@ -624,7 +670,12 @@ final class ChatSession: ObservableObject {
         asyncTasks = snapshot.asyncTasks
         syncLiveSubagentsFromBlocks()
         if isPrompting {
+            if turnStartedAtMs == nil {
+                turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            }
             emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
+        } else {
+            turnStartedAtMs = nil
         }
     }
 
@@ -650,6 +701,7 @@ final class ChatSession: ObservableObject {
             phase = .closed
             errorMessage = "连接已断开"
             isPrompting = false
+            turnStartedAtMs = nil
             finalizeRunningInlineSubagents(status: "cancelled")
         case "lagged", "server_shutdown":
             if socket?.state == .open {
@@ -688,26 +740,12 @@ final class ChatSession: ObservableObject {
             }
             appendText(text, thinking: true)
             isPrompting = true
-            emitActivity(
-                state: CodegActivityState.running,
-                turnId: nil,
-                phaseLabel: "正在思考",
-                summaryText: currentThinkingExcerpt()
-            )
         case .toolCall(let info):
             upsertTool(info)
             if Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
             isPrompting = true
-            let toolLabel = info.title.isEmpty ? "执行工具" : info.title
-            emitActivity(
-                state: CodegActivityState.running,
-                turnId: nil,
-                phaseLabel: "执行工具 · \(toolLabel)",
-                summaryText: toolSummary(info),
-                forceRefresh: true
-            )
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append):
             updateTool(
                 id: toolCallId,
@@ -806,6 +844,7 @@ final class ChatSession: ObservableObject {
                 summaryText: finalSummary,
                 forceRefresh: true
             )
+            turnStartedAtMs = nil
             Task { [weak self] in
                 await self?.loadHistory()
                 self?.onConversationChanged?()
@@ -837,7 +876,7 @@ final class ChatSession: ObservableObject {
         case .statusChanged(let status):
             if status == "prompting" {
                 isPrompting = true
-                emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在思考", summaryText: currentSummaryExcerpt())
+                emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
             } else if status == "error" {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接出错", summaryText: errorMessage ?? "连接已中断", forceRefresh: true)
             }
@@ -867,45 +906,23 @@ final class ChatSession: ObservableObject {
     // MARK: - Live Activity Excerpt Helpers
 
     private func currentPhaseLabel() -> String {
-        if let last = liveBlocks.last {
-            switch last.kind {
-            case .thinking: return "正在思考"
-            case .text: return "正在回复"
-            case .toolCall(let info): return "执行 · \(info.title.isEmpty ? "工具" : info.title)"
-            case .plan: return "规划步骤"
-            }
-        }
-        return "正在处理"
-    }
-
-    private func currentThinkingExcerpt() -> String {
         for block in liveBlocks.reversed() {
-            if case .thinking(let text) = block.kind {
-                return compactExcerpt(text)
+            if case .text(let text) = block.kind,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "正在回复"
             }
         }
-        return currentSummaryExcerpt()
+        return "正在处理中"
     }
 
     private func currentSummaryExcerpt() -> String {
         for block in liveBlocks.reversed() {
-            switch block.kind {
-            case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            if case .text(let text) = block.kind,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return compactExcerpt(text)
-            case .toolCall(let info):
-                return toolSummary(info)
-            case .thinking(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-                return compactExcerpt(text)
-            default:
-                continue
             }
         }
         return ""
-    }
-
-    private func toolSummary(_ info: ToolCallInfo) -> String {
-        let candidate = info.rawInput ?? info.content ?? info.title
-        return compactExcerpt(candidate)
     }
 
     private func compactExcerpt(_ raw: String) -> String {
@@ -1286,6 +1303,9 @@ final class ChatSession: ObservableObject {
         let displayTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? folderName
             ?? "新对话"
+        if !CodegActivityState.isTerminal(state), turnStartedAtMs == nil {
+            turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
         onActivity?(ActivitySignal(
             sessionId: session,
             turnId: turn,
@@ -1299,6 +1319,7 @@ final class ChatSession: ObservableObject {
             pendingAllowOptionId: pendingAllowOptionId,
             pendingDenyOptionId: pendingDenyOptionId,
             connectionId: connectionIdValue,
+            startedAtMs: turnStartedAtMs,
             forceRefresh: forceRefresh
         ))
     }

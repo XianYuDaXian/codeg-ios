@@ -144,9 +144,11 @@ final class ActivityCoordinator {
             )
             activities[key] = activity
             let state = activity.content.state
+            let existingStarted = Int64(state.startedAt > 0 ? state.startedAt : state.updatedAt)
             known[key] = KnownActivity(
                 turnId: state.turnId,
                 state: state.activityState,
+                startedAt: existingStarted,
                 updatedAt: Int64(state.updatedAt),
                 sessionTitle: state.sessionTitle,
                 agentName: state.agentName
@@ -173,13 +175,29 @@ final class ActivityCoordinator {
         let resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
         let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
 
+        // Preserve original turn start time across streaming updates, foreground/background switches, and server syncs.
+        let resolvedStartedAt: Int64
+        if let previous, !CodegActivityState.isTerminal(previous.state), previous.startedAt > 0 {
+            if update.startedAt > 0 {
+                resolvedStartedAt = min(previous.startedAt, update.startedAt)
+            } else {
+                resolvedStartedAt = previous.startedAt
+            }
+        } else if update.startedAt > 0 {
+            resolvedStartedAt = update.startedAt
+        } else {
+            resolvedStartedAt = update.updatedAt
+        }
+
         var enriched = update
         enriched.sessionTitle = resolvedTitle
         enriched.agentName = resolvedAgent
+        enriched.startedAt = resolvedStartedAt
 
         known[key] = KnownActivity(
             turnId: enriched.turnId,
             state: enriched.state,
+            startedAt: resolvedStartedAt,
             updatedAt: enriched.updatedAt,
             sessionTitle: resolvedTitle,
             agentName: resolvedAgent
@@ -378,6 +396,7 @@ final class ActivityCoordinator {
             state: CodegActivityAttributes.ContentState(
                 turnId: update.turnId,
                 activityState: update.state,
+                startedAt: Double(update.startedAt > 0 ? update.startedAt : update.updatedAt),
                 updatedAt: Double(update.updatedAt),
                 sessionTitle: update.sessionTitle,
                 agentName: update.agentName,
@@ -425,6 +444,7 @@ final class ActivityCoordinator {
 private struct KnownActivity {
     var turnId: String
     var state: String
+    var startedAt: Int64
     var updatedAt: Int64
     var sessionTitle: String
     var agentName: String
@@ -440,6 +460,7 @@ private struct ActivityUpdate {
     var sessionId: String
     var turnId: String
     var state: String
+    var startedAt: Int64
     var updatedAt: Int64
     var sessionTitle: String
     var agentName: String
@@ -469,6 +490,7 @@ private struct ActivityUpdate {
         self.sessionId = sessionId
         self.turnId = turnId
         self.state = state
+        self.startedAt = Self.millis(payload["startedAt"]) ?? 0
         self.updatedAt = updatedAt
         self.sessionTitle = (payload["sessionTitle"] as? String) ?? ""
         self.agentName = (payload["agentName"] as? String) ?? ""

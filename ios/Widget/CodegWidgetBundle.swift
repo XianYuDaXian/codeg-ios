@@ -85,7 +85,8 @@ struct CodegLiveActivityWidget: Widget {
                     .foregroundStyle(accentColor(for: state.activityState))
             } compactTrailing: {
                 if isLive(state.activityState) && !context.isStale {
-                    Text(timerInterval: timerRange(state.updatedAt), countsDown: false)
+                    let origin = state.startedAt > 0 ? state.startedAt : state.updatedAt
+                    Text(timerInterval: timerRange(origin), countsDown: false)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(maxWidth: 46)
@@ -244,8 +245,8 @@ struct CodegLiveActivityWidget: Widget {
         }
     }
 
-    private func timerRange(_ updatedAt: Double) -> ClosedRange<Date> {
-        let start = Date(timeIntervalSince1970: updatedAt / 1000)
+    private func timerRange(_ startedAtMs: Double) -> ClosedRange<Date> {
+        let start = Date(timeIntervalSince1970: startedAtMs / 1000)
         let begin = min(start, Date())
         return begin...begin.addingTimeInterval(24 * 60 * 60)
     }

@@ -103,33 +103,39 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                showModelConfig = true
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(palette.accent)
-                        .frame(width: 7, height: 7)
-                    Text(agentTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                    if let sub = modelSubtitle, !sub.isEmpty {
-                        Text(sub)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(palette.textTertiary)
+            if let session {
+                ChatTopModelPill(session: session) {
+                    showModelConfig = true
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .background(palette.elevated, in: Capsule())
-                .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+            } else {
+                Button {
+                    showModelConfig = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 7, height: 7)
+                        Text(agentTitle)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                        if let sub = draftModelSubtitle, !sub.isEmpty {
+                            Text(sub)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .background(palette.elevated, in: Capsule())
+                    .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                }
+                .buttonStyle(CodegButtonStyle())
             }
-            .buttonStyle(CodegButtonStyle())
 
             Spacer(minLength: 4)
 
@@ -207,17 +213,19 @@ struct ChatView: View {
         model.agentDisplayName(session?.agentType ?? route.agentType)
     }
 
-    private var modelSubtitle: String? {
-        if let liveModel = session?.currentModelLabel, !liveModel.isEmpty {
-            return liveModel
+    private var draftModelSubtitle: String? {
+        guard route.conversationId == nil,
+              let opts = model.agentOptionsByType[route.agentType],
+              let opt = opts.configOptions.first(where: \.isModelOption) else {
+            return nil
         }
-        if let opt = model.draftAgentOptions?.configOptions.first(where: \.isModelOption) {
-            if let chosen = model.draftConfigValues[opt.id], case .select(let s) = opt.kind {
-                return s.allOptions.first(where: { $0.value == chosen })?.name ?? chosen
-            }
-            return opt.currentDisplayLabel
+        if route.agentType == model.draftAgentType,
+           let chosen = model.draftConfigValues[opt.id],
+           case .select(let s) = opt.kind,
+           let matched = s.allOptions.first(where: { $0.value == chosen }) {
+            return matched.name
         }
-        return nil
+        return opt.currentDisplayLabel
     }
 
     private func ensureSession() async {
@@ -483,5 +491,60 @@ struct ChatContent: View {
                 proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
         }
+    }
+}
+
+/// Reactive top navigation pill that observes `ChatSession` directly so model changes appear immediately
+/// without needing a tap or falling back to another agent's draft model.
+private struct ChatTopModelPill: View {
+    @ObservedObject var session: ChatSession
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    var onTap: () -> Void
+
+    private var modelLabel: String? {
+        if let live = session.currentModelLabel, !live.isEmpty {
+            return live
+        }
+        guard session.isDraft,
+              let opts = model.agentOptionsByType[session.agentType],
+              let opt = opts.configOptions.first(where: \.isModelOption) else {
+            return nil
+        }
+        if session.agentType == model.draftAgentType,
+           let chosen = model.draftConfigValues[opt.id],
+           case .select(let s) = opt.kind,
+           let matched = s.allOptions.first(where: { $0.value == chosen }) {
+            return matched.name
+        }
+        return opt.currentDisplayLabel
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(session.isPrompting ? palette.accent : (session.isConnected ? palette.accent : palette.warning))
+                    .frame(width: 7, height: 7)
+                Text(session.agentDisplayName)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                if let sub = modelLabel, !sub.isEmpty {
+                    Text(sub)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.textTertiary)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(palette.elevated, in: Capsule())
+            .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+        }
+        .buttonStyle(CodegButtonStyle())
     }
 }

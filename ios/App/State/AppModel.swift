@@ -81,6 +81,7 @@ final class AppModel: ObservableObject {
 
     // Voice & TTS
     @Published private(set) var isRecording = false
+    @Published private(set) var isPolishingSpeech = false
     @Published private(set) var speechTranscript = ""
     @Published private(set) var isSpeaking = false
     @Published private(set) var speechError: String?
@@ -131,6 +132,10 @@ final class AppModel: ObservableObject {
 
     var isTtsAvailable: Bool {
         serverIosSettings?.ttsConfigured == true
+    }
+
+    var isSpeechPolishEnabled: Bool {
+        serverIosSettings?.speechPolishConfigured == true
     }
 
     func agentDisplayName(_ type: String) -> String {
@@ -185,6 +190,21 @@ final class AppModel: ObservableObject {
             self.speechTranscript = text
             self.isRecording = false
             self.keepAlive.setAudioSuspended(false)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, self.isSpeechPolishEnabled, let client = self.client {
+                self.isPolishingSpeech = true
+                Task { @MainActor [weak self] in
+                    defer { self?.isPolishingSpeech = false }
+                    if let resp = try? await client.polishSpeech(text: trimmed),
+                       resp.polished,
+                       !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Only update if user hasn't started a new recording in the meantime
+                        if self?.isRecording == false {
+                            self?.speechTranscript = resp.text
+                        }
+                    }
+                }
+            }
         }
         voice.onState = { [weak self] state in
             guard let self else { return }
@@ -827,6 +847,9 @@ final class AppModel: ObservableObject {
             "summaryText": signal.summaryText,
             "forceRefresh": signal.forceRefresh,
         ]
+        if let started = signal.startedAtMs, started > 0 {
+            payload["startedAt"] = NSNumber(value: started)
+        }
         if let v = signal.pendingActionTitle { payload["pendingActionTitle"] = v }
         if let v = signal.pendingRequestId { payload["pendingRequestId"] = v }
         if let v = signal.pendingAllowOptionId { payload["pendingAllowOptionId"] = v }

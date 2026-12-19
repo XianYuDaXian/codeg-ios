@@ -48,6 +48,14 @@ struct ComposerBar: View {
                 .padding(.horizontal, 4)
                 .onAppear { pulse = true }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: pulse)
+            } else if model.isPolishingSpeech {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini).tint(palette.accent)
+                    Text("正在整理排版语音内容…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.accent)
+                }
+                .padding(.horizontal, 4)
             }
 
             if let error = model.speechError, !error.isEmpty {
@@ -304,27 +312,57 @@ struct ComposerBar: View {
 
     private var activeThinkingLabel: String? {
         if let live = session.currentThinkingLabel, !live.isEmpty { return live }
-        if let opt = model.draftAgentOptions?.configOptions.first(where: \.isThinkingOption) {
-            if let chosen = model.draftConfigValues[opt.id], case .select(let s) = opt.kind {
-                return s.allOptions.first(where: { $0.value == chosen })?.name ?? chosen
-            }
-            return opt.currentDisplayLabel
+        guard session.isDraft, let opts = model.agentOptionsByType[session.agentType],
+              let opt = opts.configOptions.first(where: \.isThinkingOption) else {
+            return nil
         }
-        return nil
+        if session.agentType == model.draftAgentType,
+           let chosen = model.draftConfigValues[opt.id],
+           case .select(let s) = opt.kind,
+           let matched = s.allOptions.first(where: { $0.value == chosen }) {
+            return matched.name
+        }
+        return opt.currentDisplayLabel
     }
 
     private var activeModeLabel: String? {
         if let live = session.currentModeLabel, !live.isEmpty { return live }
-        if let modes = model.draftAgentOptions?.modes {
-            let cur = model.draftModeId ?? modes.currentModeId
-            return modes.availableModes.first(where: { $0.id == cur })?.name ?? cur
+        guard session.isDraft, let modes = model.agentOptionsByType[session.agentType]?.modes else {
+            return nil
         }
-        return nil
+        if session.agentType == model.draftAgentType,
+           let cur = model.draftModeId,
+           let matched = modes.availableModes.first(where: { $0.id == cur }) {
+            return matched.name
+        }
+        return modes.availableModes.first(where: { $0.id == modes.currentModeId })?.name ?? modes.currentModeId
     }
 
     @ViewBuilder
     private var trailingButtons: some View {
+        if model.isSpeechInputAvailable || model.isRecording {
+            VoiceWaveformButton(isRecording: model.isRecording, action: toggleMic)
+        }
+
         if session.isPrompting {
+            if canInterject {
+                Button(action: sendInterjection) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("插话")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.sendForeground)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(palette.accent, in: Capsule())
+                }
+                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("插话发送")
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+
             Button {
                 Task { await session.cancel() }
             } label: {
@@ -337,10 +375,6 @@ struct ComposerBar: View {
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel("停止生成")
         } else {
-            if model.isSpeechInputAvailable || model.isRecording {
-                VoiceWaveformButton(isRecording: model.isRecording, action: toggleMic)
-            }
-
             Button(action: send) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 15, weight: .bold))
@@ -391,6 +425,7 @@ struct ComposerBar: View {
     private var fieldPrompt: String {
         if !session.isConnected { return "正在连接…" }
         if uploadCount > 0 { return "正在上传附件…" }
+        if session.isPrompting { return "输入内容可实时插话…" }
         return "发消息…"
     }
 
@@ -400,6 +435,10 @@ struct ComposerBar: View {
 
     private var canSend: Bool {
         session.isConnected && uploadCount == 0 && !session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty)
+    }
+
+    private var canInterject: Bool {
+        session.isConnected && uploadCount == 0 && session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty)
     }
 
     private func absorbPendingAttachments() {
@@ -459,6 +498,19 @@ struct ComposerBar: View {
         speechBase = ""
         isInputFocused = false
         Task { await session.send(text: body, attachments: files) }
+    }
+
+    private func sendInterjection() {
+        guard canInterject else { return }
+        applySpeech = false
+        if model.isRecording { model.stopSpeech() }
+        let body = trimmed
+        let files = attachments
+        text = ""
+        attachments = []
+        speechBase = ""
+        isInputFocused = false
+        Task { await session.sendFeedback(text: body, attachments: files) }
     }
 
     private func pasteClipboardImage() {

@@ -6,6 +6,7 @@ struct CodegActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var turnId: String
         var activityState: String
+        var startedAt: Double
         var updatedAt: Double
         var sessionTitle: String
         var agentName: String
@@ -20,6 +21,7 @@ struct CodegActivityAttributes: ActivityAttributes {
         init(
             turnId: String,
             activityState: String,
+            startedAt: Double = 0,
             updatedAt: Double,
             sessionTitle: String = "Codeg",
             agentName: String = "",
@@ -33,6 +35,7 @@ struct CodegActivityAttributes: ActivityAttributes {
         ) {
             self.turnId = turnId
             self.activityState = activityState
+            self.startedAt = startedAt > 0 ? startedAt : updatedAt
             self.updatedAt = updatedAt
             self.sessionTitle = sessionTitle
             self.agentName = agentName
