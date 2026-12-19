@@ -30,10 +30,11 @@ struct CodegLiveActivityWidget: Widget {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                            .truncationMode(.clip)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(maxWidth: 150, alignment: .leading)
+                            .clipped()
                             .mask(trailingFadeMask)
                     }
-                    .frame(maxWidth: 165, alignment: .leading)
                     .padding(.leading, 4)
                 }
 
@@ -44,8 +45,9 @@ struct CodegLiveActivityWidget: Widget {
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(1)
-                                .truncationMode(.clip)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .frame(maxWidth: 74, alignment: .leading)
+                                .clipped()
                                 .mask(trailingFadeMask)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
@@ -73,7 +75,9 @@ struct CodegLiveActivityWidget: Widget {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
                                 .lineLimit(1)
-                                .truncationMode(.clip)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .clipped()
                                 .mask(trailingFadeMask)
                             let bodyText = summaryBody(context: context)
                             if !bodyText.isEmpty {
@@ -81,7 +85,6 @@ struct CodegLiveActivityWidget: Widget {
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.88))
                                     .lineLimit(2)
-                                    .truncationMode(.clip)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .mask(bottomTrailingFadeMask)
                             }
@@ -345,7 +348,9 @@ private struct CodegLockScreenView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .truncationMode(.clip)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: 160, alignment: .leading)
+                    .clipped()
                     .mask(
                         LinearGradient(
                             stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.85), .init(color: .clear, location: 1)],
@@ -372,7 +377,6 @@ private struct CodegLockScreenView: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.84))
                     .lineLimit(3)
-                    .truncationMode(.clip)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
