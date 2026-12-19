@@ -784,16 +784,24 @@ struct SessionConfigOptionInfo: Decodable, Equatable, Identifiable {
 struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
     let name: String
     let description: String
+    let inputHint: String?
     var id: String { name }
 
     private enum CodingKeys: String, CodingKey {
-        case name, description
+        case name, description, inputHint
+    }
+
+    init(name: String, description: String, inputHint: String? = nil) {
+        self.name = name
+        self.description = description
+        self.inputHint = inputHint
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        inputHint = try c.decodeIfPresent(String.self, forKey: .inputHint)
     }
 }
 
@@ -1050,31 +1058,7 @@ struct ServerIosSettings: Codable, Equatable {
     )
 }
 
-// MARK: - Slash Commands, Assistants, Tags, Grok Interactions & Keysmith Rules
-
-struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
-    let name: String
-    let description: String
-    let inputHint: String?
-    var id: String { name }
-
-    private enum CodingKeys: String, CodingKey {
-        case name, description, inputHint
-    }
-
-    init(name: String, description: String, inputHint: String? = nil) {
-        self.name = name
-        self.description = description
-        self.inputHint = inputHint
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
-        inputHint = try c.decodeIfPresent(String.self, forKey: .inputHint)
-    }
-}
+// MARK: - Assistants, Tags, Grok Interactions & Keysmith Rules
 
 struct AssistantInfo: Decodable, Equatable, Identifiable {
     let id: Int

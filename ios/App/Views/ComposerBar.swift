@@ -43,8 +43,11 @@ struct ComposerBar: View {
 
             // Slash ("/") command panel or Mention ("@") panel floating right above composer
             if let slashQuery = activeSlashQuery {
+                let cmds = session.availableCommands.isEmpty
+                    ? (model.agentOptionsByType[session.agentType]?.availableCommands ?? [])
+                    : session.availableCommands
                 SlashCommandPanel(
-                    commands: session.availableCommands,
+                    commands: cmds,
                     query: slashQuery
                 ) { cmd in
                     let name = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
