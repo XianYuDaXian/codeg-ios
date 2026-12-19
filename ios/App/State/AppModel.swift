@@ -95,6 +95,7 @@ final class AppModel: ObservableObject {
     private weak var activeChatSession: ChatSession?
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
+    private var islandVoiceTarget: (serverId: String, sessionId: String, connectionId: String)?
 
     var apiClient: CodegClient? { client }
 
@@ -183,26 +184,54 @@ final class AppModel: ObservableObject {
         }
 
         voice.onTranscriptDelta = { [weak self] delta in
-            self?.speechTranscript += delta
+            guard let self else { return }
+            self.speechTranscript += delta
+            if let target = self.islandVoiceTarget {
+                self.activity.updateVoiceOverlay(
+                    serverId: target.serverId,
+                    sessionId: target.sessionId,
+                    isRecording: true,
+                    transcript: self.speechTranscript
+                )
+            }
         }
         voice.onFinal = { [weak self] text in
             guard let self else { return }
+            let islandTarget = self.islandVoiceTarget
+            self.islandVoiceTarget = nil
             self.speechTranscript = text
             self.isRecording = false
             self.keepAlive.setAudioSuspended(false)
+            if let target = islandTarget {
+                self.activity.updateVoiceOverlay(
+                    serverId: target.serverId,
+                    sessionId: target.sessionId,
+                    isRecording: false,
+                    transcript: text
+                )
+            }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, self.isSpeechPolishEnabled, let client = self.client {
+            guard !trimmed.isEmpty else { return }
+            if self.isSpeechPolishEnabled, let client = self.client {
                 self.isPolishingSpeech = true
                 Task { @MainActor [weak self] in
                     defer { self?.isPolishingSpeech = false }
+                    var finalText = trimmed
                     if let resp = try? await client.polishSpeech(text: trimmed),
                        resp.polished,
                        !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        // Only update if user hasn't started a new recording in the meantime
+                        finalText = resp.text
                         if self?.isRecording == false {
-                            self?.speechTranscript = resp.text
+                            self?.speechTranscript = finalText
                         }
                     }
+                    if let target = islandTarget {
+                        await self?.dispatchIslandVoiceText(finalText, target: target)
+                    }
+                }
+            } else if let target = islandTarget {
+                Task { @MainActor [weak self] in
+                    await self?.dispatchIslandVoiceText(trimmed, target: target)
                 }
             }
         }
@@ -258,6 +287,45 @@ final class AppModel: ObservableObject {
                 clientMessageId: UUID().uuidString
             )
         }
+        CodegLiveActivityActionBridge.onToggleVoice = { [weak self] serverId, sessionId, connectionId in
+            guard let self else { return }
+            if self.isRecording {
+                self.stopSpeech()
+                return
+            }
+            guard self.isSpeechInputAvailable else { return }
+            self.islandVoiceTarget = (serverId: serverId, sessionId: sessionId, connectionId: connectionId)
+            self.activity.updateVoiceOverlay(serverId: serverId, sessionId: sessionId, isRecording: true, transcript: "")
+            self.startSpeech(sessionId: sessionId)
+        }
+    }
+
+    private func dispatchIslandVoiceText(
+        _ text: String,
+        target: (serverId: String, sessionId: String, connectionId: String)
+    ) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let session = activeChatSession, session.connectionId == target.connectionId || target.connectionId.isEmpty {
+            if session.isPrompting {
+                await session.sendFeedback(text: trimmed, attachments: [])
+            } else {
+                await session.send(text: trimmed, attachments: [])
+            }
+            return
+        }
+        guard !target.connectionId.isEmpty, let client = clientForServer(target.serverId) else { return }
+        if let outcome = try? await client.submitSessionFeedback(connectionId: target.connectionId, text: trimmed),
+           outcome != "rerouted" {
+            return
+        }
+        try? await client.prompt(
+            connectionId: target.connectionId,
+            blocks: [["type": "text", "text": trimmed]],
+            folderId: nil,
+            conversationId: Int(target.sessionId),
+            clientMessageId: UUID().uuidString
+        )
     }
 
     private func clientForServer(_ serverId: String) -> CodegClient? {

@@ -17,6 +17,7 @@ struct CodegActivityAttributes: ActivityAttributes {
         var pendingAllowOptionId: String?
         var pendingDenyOptionId: String?
         var connectionId: String?
+        var isRecordingVoice: Bool
 
         init(
             turnId: String,
@@ -31,7 +32,8 @@ struct CodegActivityAttributes: ActivityAttributes {
             pendingRequestId: String? = nil,
             pendingAllowOptionId: String? = nil,
             pendingDenyOptionId: String? = nil,
-            connectionId: String? = nil
+            connectionId: String? = nil,
+            isRecordingVoice: Bool = false
         ) {
             self.turnId = turnId
             self.activityState = activityState
@@ -46,6 +48,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.pendingAllowOptionId = pendingAllowOptionId
             self.pendingDenyOptionId = pendingDenyOptionId
             self.connectionId = connectionId
+            self.isRecordingVoice = isRecordingVoice
         }
     }
 

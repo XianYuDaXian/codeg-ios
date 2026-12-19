@@ -7,6 +7,7 @@ enum CodegLiveActivityActionBridge {
     static var onRespondPermission: ((_ serverId: String, _ connectionId: String, _ requestId: String, _ optionId: String) async -> Void)?
     static var onCancel: ((_ serverId: String, _ connectionId: String) async -> Void)?
     static var onQuickPrompt: ((_ serverId: String, _ sessionId: String, _ connectionId: String, _ text: String) async -> Void)?
+    static var onToggleVoice: ((_ serverId: String, _ sessionId: String, _ connectionId: String) async -> Void)?
 }
 
 @available(iOS 17.0, *)
@@ -115,6 +116,40 @@ struct CodegQuickContinueIntent: LiveActivityIntent {
         }
         let handler = await MainActor.run { CodegLiveActivityActionBridge.onQuickPrompt }
         await handler?(serverId, sessionId, connectionId, promptText)
+        return .result()
+    }
+}
+
+@available(iOS 17.0, *)
+struct CodegQuickVoiceToggleIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "灵动岛语音输入"
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Server ID")
+    var serverId: String
+
+    @Parameter(title: "Session ID")
+    var sessionId: String
+
+    @Parameter(title: "Connection ID")
+    var connectionId: String
+
+    init() {
+        self.serverId = ""
+        self.sessionId = ""
+        self.connectionId = ""
+    }
+
+    init(serverId: String, sessionId: String, connectionId: String) {
+        self.serverId = serverId
+        self.sessionId = sessionId
+        self.connectionId = connectionId
+    }
+
+    func perform() async throws -> some IntentResult {
+        guard !serverId.isEmpty else { return .result() }
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onToggleVoice }
+        await handler?(serverId, sessionId, connectionId)
         return .result()
     }
 }

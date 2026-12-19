@@ -110,6 +110,25 @@ final class ActivityCoordinator {
         emit("session.open", UUID().uuidString, payload)
     }
 
+    func updateVoiceOverlay(serverId: String, sessionId: String, isRecording: Bool, transcript: String) {
+        enqueue { [weak self] in
+            guard let self else { return }
+            let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
+            guard let activity = self.activities[key] else { return }
+            var next = activity.content.state
+            next.isRecordingVoice = isRecording
+            if isRecording {
+                next.phaseLabel = "正在后台语音输入…"
+                let cleaned = CodegPlainText.cleanSummary(transcript, maxChars: 132)
+                if !cleaned.isEmpty {
+                    next.summaryText = cleaned
+                }
+            }
+            let content = ActivityContent(state: next, staleDate: Self.freshStaleDate(Int64(Date().timeIntervalSince1970 * 1000)))
+            await activity.update(content)
+        }
+    }
+
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
         let previous = chain
         let captured = generation
@@ -406,7 +425,8 @@ final class ActivityCoordinator {
                 pendingRequestId: update.pendingRequestId,
                 pendingAllowOptionId: update.pendingAllowOptionId,
                 pendingDenyOptionId: update.pendingDenyOptionId,
-                connectionId: update.connectionId
+                connectionId: update.connectionId,
+                isRecordingVoice: update.isRecordingVoice
             ),
             staleDate: staleDate
         )
@@ -471,6 +491,7 @@ private struct ActivityUpdate {
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
+    var isRecordingVoice: Bool
     var forceRefresh: Bool
 
     init?(payload: [String: Any]) {
@@ -501,6 +522,7 @@ private struct ActivityUpdate {
         self.pendingAllowOptionId = payload["pendingAllowOptionId"] as? String
         self.pendingDenyOptionId = payload["pendingDenyOptionId"] as? String
         self.connectionId = payload["connectionId"] as? String
+        self.isRecordingVoice = (payload["isRecordingVoice"] as? Bool) ?? false
         self.forceRefresh = (payload["forceRefresh"] as? Bool) ?? false
     }
 

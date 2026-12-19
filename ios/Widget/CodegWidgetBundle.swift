@@ -19,18 +19,22 @@ struct CodegLiveActivityWidget: Widget {
                 .widgetURL(link(for: context))
         } dynamicIsland: { context in
             let state = context.state
+            let timerOrigin = state.startedAt > 0 ? state.startedAt : state.updatedAt
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(accentColor(for: state.activityState))
-                            .frame(width: 8, height: 8)
+                            .fill(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
+                            .frame(width: 7, height: 7)
                         Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                            .truncationMode(.clip)
+                            .mask(trailingFadeMask)
                     }
-                    .padding(.leading, 2)
+                    .frame(maxWidth: 165, alignment: .leading)
+                    .padding(.leading, 4)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -38,55 +42,64 @@ struct CodegLiveActivityWidget: Widget {
                         if !state.agentName.isEmpty {
                             Text(state.agentName)
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.75))
+                                .foregroundStyle(.white.opacity(0.76))
+                                .lineLimit(1)
+                                .truncationMode(.clip)
+                                .frame(maxWidth: 74, alignment: .leading)
+                                .mask(trailingFadeMask)
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(.white.opacity(0.12), in: Capsule())
+                                .padding(.vertical, 3)
+                                .background(.white.opacity(0.11), in: Capsule())
                         }
                         if isLive(state.activityState) && !context.isStale {
-                            Text(timerInterval: timerRange(state.updatedAt), countsDown: false)
+                            Text(timerInterval: timerRange(timerOrigin), countsDown: false)
                                 .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(minWidth: 36, alignment: .trailing)
+                                .foregroundStyle(.white.opacity(0.9))
+                                .fixedSize(horizontal: true, vertical: false)
                         } else {
                             Text(CodegActivityState.compact(for: state.activityState))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(accentColor(for: state.activityState))
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    .padding(.trailing, 2)
+                    .padding(.trailing, 4)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 8) {
-                        // Thinking / tool / reply live summary
                         VStack(alignment: .leading, spacing: 3) {
                             Text(phaseHeadline(context: context))
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(accentColor(for: state.activityState))
-                            if !summaryBody(context: context).isEmpty {
-                                Text(summaryBody(context: context))
+                                .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
+                                .lineLimit(1)
+                                .truncationMode(.clip)
+                                .mask(trailingFadeMask)
+                            let bodyText = summaryBody(context: context)
+                            if !bodyText.isEmpty {
+                                Text(bodyText)
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.88))
-                                    .lineLimit(3)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                    .lineLimit(2)
+                                    .truncationMode(.clip)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .mask(bottomTrailingFadeMask)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        // Interactive quick controls right inside the island
                         expandedActionBar(context: context)
                     }
+                    .padding(.horizontal, 2)
                     .padding(.top, 2)
                 }
             } compactLeading: {
-                Image(systemName: CodegActivityState.symbol(for: state.activityState))
+                Image(systemName: state.isRecordingVoice ? "waveform" : CodegActivityState.symbol(for: state.activityState))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(accentColor(for: state.activityState))
+                    .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
             } compactTrailing: {
                 if isLive(state.activityState) && !context.isStale {
-                    let origin = state.startedAt > 0 ? state.startedAt : state.updatedAt
-                    Text(timerInterval: timerRange(origin), countsDown: false)
+                    Text(timerInterval: timerRange(timerOrigin), countsDown: false)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(maxWidth: 46)
@@ -96,11 +109,35 @@ struct CodegLiveActivityWidget: Widget {
                         .foregroundStyle(accentColor(for: state.activityState))
                 }
             } minimal: {
-                Image(systemName: context.isStale ? "clock" : CodegActivityState.symbol(for: state.activityState))
-                    .foregroundStyle(accentColor(for: state.activityState))
+                Image(systemName: state.isRecordingVoice ? "waveform" : (context.isStale ? "clock" : CodegActivityState.symbol(for: state.activityState)))
+                    .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
             }
             .widgetURL(link(for: context))
         }
+    }
+
+    private var trailingFadeMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0.0),
+                .init(color: .black, location: 0.84),
+                .init(color: .clear, location: 1.0),
+            ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    private var bottomTrailingFadeMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0.0),
+                .init(color: .black, location: 0.78),
+                .init(color: .black.opacity(0.35), location: 1.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     @ViewBuilder
@@ -119,12 +156,19 @@ struct CodegLiveActivityWidget: Widget {
                     requestId: reqId,
                     optionId: allowId
                 )) {
-                    Label("允许", systemImage: "checkmark")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 30)
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("允许")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.88, green: 0.48, blue: 0.32))
+                .buttonStyle(.plain)
 
                 if let denyId = state.pendingDenyOptionId {
                     Button(intent: CodegQuickPermissionIntent(
@@ -133,22 +177,36 @@ struct CodegLiveActivityWidget: Widget {
                         requestId: reqId,
                         optionId: denyId
                     )) {
-                        Label("拒绝", systemImage: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 30)
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("拒绝")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(.white.opacity(0.16), in: Capsule())
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white.opacity(0.7))
+                    .buttonStyle(.plain)
                 }
             } else if state.activityState == CodegActivityState.running {
                 if let cid = state.connectionId, !cid.isEmpty {
                     Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid)) {
-                        Label("停止", systemImage: "stop.fill")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("停止")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(Color.red.opacity(0.2), in: Capsule())
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
+                    .buttonStyle(.plain)
                 }
                 splitInputVoiceCapsule(context: context)
             } else {
@@ -159,45 +217,63 @@ struct CodegLiveActivityWidget: Widget {
                         connectionId: cid,
                         promptText: "继续"
                     )) {
-                        Label("继续", systemImage: "arrow.forward")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.forward")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("继续")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.88, green: 0.48, blue: 0.32))
+                    .buttonStyle(.plain)
                 }
                 splitInputVoiceCapsule(context: context)
             }
         }
+        .frame(height: 34)
     }
 
-    /// Unified icon-only rounded capsule split left/right for keyboard input & voice dictation.
+    /// Unified icon-only fixed-size capsule split left/right:
+    /// - Left: Keyboard (opens focused composer)
+    /// - Right: Background Voice Toggle (LiveActivityIntent — records & sends in background without opening App)
     private func splitInputVoiceCapsule(context: ActivityViewContext<CodegActivityAttributes>) -> some View {
-        HStack(spacing: 0) {
+        let state = context.state
+        let attrs = context.attributes
+        let cid = state.connectionId ?? ""
+        return HStack(spacing: 0) {
             if let composeURL = link(for: context, action: "compose") {
                 Link(destination: composeURL) {
                     Image(systemName: "keyboard")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .frame(width: 51, height: 34)
                         .contentShape(Rectangle())
                 }
             }
             Rectangle()
-                .fill(.white.opacity(0.2))
-                .frame(width: 0.5, height: 18)
-            if let voiceURL = link(for: context, action: "voice") {
-                Link(destination: voiceURL) {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .contentShape(Rectangle())
-                }
+                .fill(.white.opacity(0.22))
+                .frame(width: 0.5, height: 16)
+            Button(intent: CodegQuickVoiceToggleIntent(
+                serverId: attrs.serverId,
+                sessionId: attrs.sessionId,
+                connectionId: cid
+            )) {
+                Image(systemName: state.isRecordingVoice ? "stop.fill" : "mic.fill")
+                    .font(.system(size: state.isRecordingVoice ? 12 : 14, weight: .semibold))
+                    .foregroundStyle(state.isRecordingVoice ? Color(red: 1.0, green: 0.34, blue: 0.32) : .white)
+                    .frame(width: 51, height: 34)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .frame(width: 112, height: 34)
-        .background(.white.opacity(0.15), in: Capsule())
+        .frame(width: 104, height: 34)
+        .background(
+            Capsule().fill(state.isRecordingVoice ? Color.red.opacity(0.24) : Color.white.opacity(0.15))
+        )
     }
 
     private func link(
@@ -217,6 +293,9 @@ struct CodegLiveActivityWidget: Widget {
     }
 
     private func phaseHeadline(context: ActivityViewContext<CodegActivityAttributes>) -> String {
+        if context.state.isRecordingVoice {
+            return "正在后台语音输入 · 再次点击停止并发送"
+        }
         if context.isStale {
             return "连接已暂停 · 点击打开刷新"
         }
@@ -232,7 +311,8 @@ struct CodegLiveActivityWidget: Widget {
         }
         let text = context.state.summaryText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { return text }
-        return CodegActivityState.title(for: context.state.activityState)
+        if context.state.isRecordingVoice { return "请说话…" }
+        return ""
     }
 
     private func accentColor(for state: String) -> Color {
@@ -259,27 +339,41 @@ private struct CodegLockScreenView: View {
         let state = context.state
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: CodegActivityState.symbol(for: state.activityState))
-                    .foregroundStyle(Color(red: 0.88, green: 0.48, blue: 0.32))
+                Image(systemName: state.isRecordingVoice ? "waveform" : CodegActivityState.symbol(for: state.activityState))
+                    .foregroundStyle(state.isRecordingVoice ? Color.red : Color(red: 0.88, green: 0.48, blue: 0.32))
                 Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.clip)
+                    .mask(
+                        LinearGradient(
+                            stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.85), .init(color: .clear, location: 1)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                Spacer(minLength: 4)
                 if !state.agentName.isEmpty {
                     Text(state.agentName)
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                Text(state.phaseLabel.isEmpty ? CodegActivityState.compact(for: state.activityState) : state.phaseLabel)
+                Text(state.isRecordingVoice ? "语音中" : (state.phaseLabel.isEmpty ? CodegActivityState.compact(for: state.activityState) : state.phaseLabel))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             if !state.summaryText.isEmpty || state.pendingActionTitle != nil {
                 Text(state.pendingActionTitle.map { "请求执行：\($0)" } ?? state.summaryText)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(.white.opacity(0.84))
                     .lineLimit(3)
+                    .truncationMode(.clip)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(14)
