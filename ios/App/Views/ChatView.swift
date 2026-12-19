@@ -5,7 +5,7 @@ struct ChatView: View {
     @Environment(\.codegPalette) private var palette
 
     let route: ChatRoute
-    @Binding var isAuxPanelOpen: Bool
+    let auxBridge: AuxPanelBridge
     var onOpenDrawer: () -> Void
     var onNewChat: () -> Void
     var onSwitchDraftConfig: (_ agentType: String, _ folderId: Int?) -> Void
@@ -16,10 +16,11 @@ struct ChatView: View {
     @State private var booting = false
     @State private var showModelConfig = false
     @State private var showFolderPicker = false
-    @State private var showAuxPanel = false
-    @State private var auxTab: AuxiliaryPanelTab = .overview
     @State private var showAsyncTaskSheet = false
     @State private var scrollTargetTurnId: String? = nil
+
+    // Isolated controller (NOT @ObservedObject on ChatView) so aux panel transitions never re-render ChatView
+    @State private var auxController = AuxPanelController()
 
     var body: some View {
         ZStack {
@@ -30,44 +31,33 @@ struct ChatView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.background.ignoresSafeArea())
 
-            if showAuxPanel, let session {
-                AuxiliaryPanelView(
-                    session: session,
-                    activeTab: $auxTab,
-                    onJumpToTurn: { turnId in
-                        scrollTargetTurnId = turnId
-                    },
-                    onClose: {
-                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
-                            showAuxPanel = false
-                        }
-                    }
-                )
-                .transition(.move(edge: .trailing))
-                .zIndex(10)
-            }
+            AuxiliaryPanelOverlay(
+                controller: auxController,
+                session: session,
+                onJumpToTurn: { turnId in
+                    scrollTargetTurnId = turnId
+                }
+            )
+            .zIndex(10)
         }
-        .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.88), value: showAuxPanel)
-        .onChange(of: showAuxPanel) { _, open in
-            isAuxPanelOpen = open
+        .onAppear {
+            auxController.bridge = auxBridge
         }
         .onChange(of: model.pendingOpenAuxOverview) { _, shouldOpen in
             guard shouldOpen else { return }
             model.pendingOpenAuxOverview = false
-            auxTab = .overview
-            showAuxPanel = true
+            auxController.open(tab: .overview)
         }
         .task(id: route) {
+            auxController.bridge = auxBridge
             session?.stop()
             session = nil
             missing = false
-            showAuxPanel = false
-            isAuxPanelOpen = false
+            auxController.close()
             await ensureSession()
             if model.pendingOpenAuxOverview {
                 model.pendingOpenAuxOverview = false
-                auxTab = .overview
-                showAuxPanel = true
+                auxController.open(tab: .overview)
             }
         }
         .onChange(of: model.conversations.count) { _, _ in
@@ -82,7 +72,7 @@ struct ChatView: View {
             Task { await ensureSession() }
         }
         .onDisappear {
-            isAuxPanelOpen = false
+            auxController.close()
             session?.stop()
         }
         .sheet(isPresented: $showModelConfig) {
@@ -174,10 +164,7 @@ struct ChatView: View {
 
                 if let session {
                     AuxPanelNavButton(session: session) { preferredTab in
-                        auxTab = preferredTab
-                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
-                            showAuxPanel = true
-                        }
+                        auxController.open(tab: preferredTab)
                     }
                 }
             }
@@ -198,6 +185,9 @@ struct ChatView: View {
                 onOpenFolderPicker: { showFolderPicker = true },
                 onOpenModelConfig: { showModelConfig = true },
                 onOpenAsyncTasks: { showAsyncTaskSheet = true },
+                onOpenFileLink: { target in
+                    auxController.openFile(target)
+                },
                 scrollTargetTurnId: $scrollTargetTurnId
             )
         } else if unavailable {
@@ -300,10 +290,24 @@ struct ChatContent: View {
     var onOpenFolderPicker: () -> Void
     var onOpenModelConfig: () -> Void
     var onOpenAsyncTasks: () -> Void
+    var onOpenFileLink: (FileLinkTarget) -> Void
     @Binding var scrollTargetTurnId: String?
 
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
+    @State private var visibleTurnLimit = 24
+    @State private var selectingTextItem: ShareTextItem?
+    @State private var askingExcerptItem: ShareTextItem?
+
+    private var visibleTurns: ArraySlice<MessageTurn> {
+        let total = session.turns.count
+        let start = max(0, total - visibleTurnLimit)
+        return session.turns[start..<total]
+    }
+
+    private var hiddenEarlierCount: Int {
+        max(0, session.turns.count - visibleTurnLimit)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -331,109 +335,178 @@ struct ChatContent: View {
 
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            if session.isDraft {
-                                newChatEmptyState
-                            } else {
-                                ForEach(session.turns) { turn in
-                                    TurnView(turn: turn)
-                                        .id(turn.id)
-                                }
-                                if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
-                                    VStack(alignment: .trailing, spacing: 8) {
-                                        ForEach(session.pendingUserImages) { img in
-                                            BlockImage(rawData: img.data, mimeType: img.mimeType)
-                                        }
-                                        if let pending = session.pendingUserText, !pending.isEmpty {
-                                            UserBubble(text: pending)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                                }
-                                if !session.liveBlocks.isEmpty || session.isPrompting {
-                                    LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
-                                }
-                                ForEach(session.liveFeedbackItems) { item in
-                                    VStack(alignment: .trailing, spacing: 6) {
-                                        Text("已插话")
-                                            .font(CodegTheme.micro.weight(.semibold))
-                                            .foregroundStyle(palette.accent)
-                                            .padding(.trailing, 4)
-                                        ForEach(item.images) { img in
-                                            BlockImage(rawData: img.data, mimeType: img.mimeType)
-                                        }
-                                        if !item.text.isEmpty {
-                                            UserBubble(text: item.text)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                                }
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("chat-bottom")
-                                .onAppear { isNearBottom = true }
-                                .onDisappear {
-                                    if !session.isDraft { isNearBottom = false }
-                                }
+                    if session.isLoadingHistory && session.turns.isEmpty {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(palette.accent)
+                            Text("正在加载会话记录…")
+                                .font(CodegTheme.secondary)
+                                .foregroundStyle(palette.textSecondary)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: session.turns.count) { oldCount, newCount in
-                        if oldCount == 0 && newCount > 0 {
-                            // First history load: snap instantly without top-to-bottom scroll hitch
-                            scroll(proxy, animated: false)
-                            didInitialScroll = true
-                        } else if isNearBottom {
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                if session.isDraft {
+                                    newChatEmptyState
+                                } else {
+                                    if hiddenEarlierCount > 0 {
+                                        Button {
+                                            visibleTurnLimit += 30
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                    .font(.system(size: 12, weight: .medium))
+                                                Text("加载更早的对话（还有 \(hiddenEarlierCount) 轮）")
+                                                    .font(CodegTheme.caption.weight(.medium))
+                                            }
+                                            .foregroundStyle(palette.textSecondary)
+                                            .padding(.horizontal, 14)
+                                            .frame(height: 34)
+                                            .background(palette.elevated, in: Capsule())
+                                            .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                                        }
+                                        .buttonStyle(CodegButtonStyle())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.bottom, 4)
+                                    }
+                                    ForEach(visibleTurns) { turn in
+                                        TurnView(turn: turn)
+                                            .id(turn.id)
+                                    }
+                                    if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
+                                        VStack(alignment: .trailing, spacing: 8) {
+                                            ForEach(session.pendingUserImages) { img in
+                                                BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                            }
+                                            if let pending = session.pendingUserText, !pending.isEmpty {
+                                                UserBubble(text: pending)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                    }
+                                    if !session.liveBlocks.isEmpty || session.isPrompting {
+                                        LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
+                                    }
+                                    ForEach(session.liveFeedbackItems) { item in
+                                        VStack(alignment: .trailing, spacing: 6) {
+                                            Text("已插话")
+                                                .font(CodegTheme.micro.weight(.semibold))
+                                                .foregroundStyle(palette.accent)
+                                                .padding(.trailing, 4)
+                                            ForEach(item.images) { img in
+                                                BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                            }
+                                            if !item.text.isEmpty {
+                                                UserBubble(text: item.text)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                    }
+                                }
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("chat-bottom")
+                                    .onAppear { isNearBottom = true }
+                                    .onDisappear {
+                                        if !session.isDraft { isNearBottom = false }
+                                    }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .environment(\.messageActions, MessageInteractionActions(
+                            onQuote: { excerpt in
+                                insertQuotedText(excerpt)
+                            },
+                            onAsk: { excerpt in
+                                askingExcerptItem = ShareTextItem(text: excerpt)
+                            },
+                            onSelectText: { fullText in
+                                selectingTextItem = ShareTextItem(text: fullText)
+                            },
+                            onOpenFile: { target in
+                                onOpenFileLink(target)
+                            }
+                        ))
+                        .environment(\.openURL, OpenURLAction { url in
+                            if url.scheme?.lowercased() == "codeg" {
+                                model.handleOpenURL(url)
+                                return .handled
+                            }
+                            if let fileTarget = FileLinkTarget.parse(url) {
+                                onOpenFileLink(fileTarget)
+                                return .handled
+                            }
+                            return .systemAction
+                        })
+                        .onChange(of: session.turns.count) { oldCount, newCount in
+                            if oldCount == 0 && newCount > 0 {
+                                // First history load: snap instantly without top-to-bottom scroll hitch
+                                scroll(proxy, animated: false)
+                                didInitialScroll = true
+                            } else if isNearBottom {
+                                scroll(proxy, animated: true)
+                            }
+                        }
+                        .onChange(of: session.liveBlocks) { _, _ in
+                            if isNearBottom { scroll(proxy, animated: false) }
+                        }
+                        .onChange(of: session.liveFeedbackItems.count) { _, _ in
                             scroll(proxy, animated: true)
                         }
-                    }
-                    .onChange(of: session.liveBlocks) { _, _ in
-                        if isNearBottom { scroll(proxy, animated: false) }
-                    }
-                    .onChange(of: session.liveFeedbackItems.count) { _, _ in
-                        scroll(proxy, animated: true)
-                    }
-                    .onChange(of: session.isPrompting) { _, _ in
-                        if isNearBottom { scroll(proxy, animated: false) }
-                    }
-                    .onChange(of: session.pendingUserText) { _, _ in
-                        scroll(proxy, animated: true)
-                    }
-                    .onChange(of: session.pendingUserImages.count) { _, _ in
-                        scroll(proxy, animated: true)
-                    }
-                    .onChange(of: scrollTargetTurnId) { _, target in
-                        guard let target else { return }
-                        isNearBottom = false
-                        withAnimation(.easeOut(duration: 0.28)) {
-                            proxy.scrollTo(target, anchor: .top)
+                        .onChange(of: session.isPrompting) { _, _ in
+                            if isNearBottom { scroll(proxy, animated: false) }
                         }
-                        scrollTargetTurnId = nil
-                    }
-                    .onAppear {
-                        if let cid = session.conversationId {
-                            model.setVisibleConversationId(cid)
+                        .onChange(of: session.pendingUserText) { _, _ in
+                            scroll(proxy, animated: true)
                         }
-                        if !didInitialScroll {
-                            scroll(proxy, animated: false)
-                            didInitialScroll = true
+                        .onChange(of: session.pendingUserImages.count) { _, _ in
+                            scroll(proxy, animated: true)
                         }
-                        if session.connectionId != nil, case .idle = session.phase {
-                            Task { await session.start() }
+                        .onChange(of: scrollTargetTurnId) { _, target in
+                            guard let target else { return }
+                            isNearBottom = false
+                            // If jumping to a turn older than the current window, expand window first
+                            if let idx = session.turns.firstIndex(where: { $0.id == target }) {
+                                let needed = session.turns.count - idx + 4
+                                if needed > visibleTurnLimit {
+                                    visibleTurnLimit = needed
+                                }
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(target, anchor: .top)
+                                }
+                            }
+                            scrollTargetTurnId = nil
                         }
-                    }
-                    .onChange(of: session.conversationId) { _, nextId in
-                        if let nextId {
-                            model.setVisibleConversationId(nextId)
+                        .onAppear {
+                            if let cid = session.conversationId {
+                                model.setVisibleConversationId(cid)
+                            }
+                            if !didInitialScroll && !session.turns.isEmpty {
+                                scroll(proxy, animated: false)
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                }
+                                didInitialScroll = true
+                            }
+                            if session.connectionId != nil, case .idle = session.phase {
+                                Task { await session.start() }
+                            }
+                        }
+                        .onChange(of: session.conversationId) { _, nextId in
+                            if let nextId {
+                                model.setVisibleConversationId(nextId)
+                            }
                         }
                     }
 
                     // Bottom-centered floating "Scroll to Latest" button
-                    if !isNearBottom && !session.isDraft {
+                    if !isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
                         Button {
                             isNearBottom = true
                             scroll(proxy, animated: true)
@@ -462,6 +535,44 @@ struct ChatContent: View {
         .background(palette.background)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
+        }
+        .sheet(item: $selectingTextItem) { item in
+            TextSelectionToolSheet(
+                rawText: item.text,
+                onQuote: { excerpt in
+                    insertQuotedText(excerpt)
+                },
+                onAskSubmit: { excerpt, question in
+                    sendQuotedAsk(excerpt: excerpt, question: question)
+                }
+            )
+        }
+        .sheet(item: $askingExcerptItem) { item in
+            QuickQuoteAskSheet(excerpt: item.text) { question in
+                sendQuotedAsk(excerpt: item.text, question: question)
+            }
+        }
+    }
+
+    private func insertQuotedText(_ excerpt: String) {
+        let lines = excerpt
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: "\n")
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        model.queueComposerInsert("\(lines)\n\n")
+    }
+
+    private func sendQuotedAsk(excerpt: String, question: String) {
+        let shortExcerpt = CodegPlainText.cleanSummary(excerpt, maxChars: 240)
+        let combined = "关于以下内容：\n> \(shortExcerpt)\n\n\(question)"
+        let supportsBtw = session.agentType == "grok" || session.availableCommands.contains(where: { $0.name.lowercased().contains("btw") })
+        if supportsBtw {
+            Task { await session.sendBtw(question: combined) }
+        } else if session.isPrompting {
+            Task { await session.sendFeedback(text: combined, attachments: []) }
+        } else {
+            Task { await session.send(text: combined, attachments: []) }
         }
     }
 
@@ -630,6 +741,7 @@ struct ChatContent: View {
 
             ComposerBar(
                 session: session,
+                voiceUI: model.voiceUI,
                 onOpenFolderPicker: onOpenFolderPicker,
                 onOpenModelConfig: onOpenModelConfig,
                 onOpenAsyncTasks: onOpenAsyncTasks

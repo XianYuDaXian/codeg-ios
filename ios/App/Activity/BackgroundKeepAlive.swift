@@ -23,6 +23,7 @@ final class BackgroundKeepAlive {
     private var suspendedForAudio = false
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var player: AVAudioPlayer?
+    private let audioQueue = DispatchQueue(label: "com.codeg.keepalive.audio", qos: .utility)
 
     init() {
         if UserDefaults.standard.object(forKey: Self.storageKey) == nil {
@@ -66,30 +67,47 @@ final class BackgroundKeepAlive {
             }
         }
         guard !isRunning else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-            let wav = Self.silentWavData()
-            let audioPlayer = try AVAudioPlayer(data: wav)
-            audioPlayer.numberOfLoops = -1
-            audioPlayer.volume = 0.0
-            audioPlayer.prepareToPlay()
-            if audioPlayer.play() {
-                player = audioPlayer
-                isRunning = true
+        isRunning = true
+        let wav = Self.silentWavData()
+        audioQueue.async { [weak self] in
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                let audioPlayer = try AVAudioPlayer(data: wav)
+                audioPlayer.numberOfLoops = -1
+                audioPlayer.volume = 0.0
+                audioPlayer.prepareToPlay()
+                let ok = audioPlayer.play()
+                DispatchQueue.main.async {
+                    guard let self else {
+                        audioPlayer.stop()
+                        return
+                    }
+                    if ok && self.isRunning {
+                        self.player = audioPlayer
+                    } else {
+                        audioPlayer.stop()
+                        self.isRunning = false
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.isRunning = false
+                }
             }
-        } catch {
-            isRunning = false
         }
     }
 
     private func stopInternal() {
-        if let player {
-            player.stop()
-            self.player = nil
-        }
+        let existing = player
+        player = nil
         isRunning = false
+        if let existing {
+            audioQueue.async {
+                existing.stop()
+            }
+        }
         endBackgroundTaskOnly()
     }
 

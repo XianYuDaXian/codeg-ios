@@ -54,6 +54,7 @@ final class ChatSession: ObservableObject {
     private(set) var title: String?
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var isLoadingHistory: Bool = false
     @Published private(set) var turns: [MessageTurn] = []
     @Published private(set) var liveBlocks: [LiveBlock] = []
     @Published private(set) var pendingPermission: PendingPermission?
@@ -102,7 +103,7 @@ final class ChatSession: ObservableObject {
     }
 
     var isDraft: Bool {
-        turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil && pendingUserImages.isEmpty
+        conversationId == nil && turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil && pendingUserImages.isEmpty
     }
 
     var isKeysmithEligible: Bool {
@@ -165,6 +166,7 @@ final class ChatSession: ObservableObject {
         self.resumeSessionId = conversation?.externalId
         self.agentSessionId = conversation?.externalId
         self.conversationId = conversation?.id
+        self.isLoadingHistory = conversation != nil
         self.folderId = conversation?.folderId ?? folder?.id
         self.title = conversation?.title
         self.preferredModeId = preferredModeId
@@ -227,9 +229,23 @@ final class ChatSession: ObservableObject {
 
     func loadHistory() async {
         guard !stopped, let id = conversationId else { return }
+        let isInitialLoad = turns.isEmpty
+        if isInitialLoad {
+            isLoadingHistory = true
+        }
+        let startedAt = Date()
+        defer { isLoadingHistory = false }
         do {
             let detail = try await client.getFolderConversation(conversationId: id, tailTurns: 80)
             guard !stopped, conversationId == id else { return }
+            // Let any in-flight sidebar drawer close transition finish smoothly before committing a heavy turn batch
+            if isInitialLoad && detail.turns.count > 12 {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                if elapsed < 0.22 {
+                    try? await Task.sleep(nanoseconds: UInt64((0.22 - elapsed) * 1_000_000_000))
+                }
+                guard !stopped, conversationId == id else { return }
+            }
             turns = detail.turns
             if title == nil { title = detail.summary.title }
             rebuildHistoricalSubagents()

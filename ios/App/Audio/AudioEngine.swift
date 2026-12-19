@@ -104,7 +104,7 @@ final class AudioEngine {
         echoHits = 0
         invalidateSpeech()
         stopTTS(report: nil)
-        graph.shutdown()
+        graph.shutdownAsync()
         ttsClient.invalidate()
         ttsClient = TTSClient()
     }
@@ -158,14 +158,14 @@ final class AudioEngine {
             return
         }
         do {
-            try graph.activate()
+            try await graph.activateAsync()
             try await socket.waitCreated()
             guard current(generation, startedEpoch) else { return }
             try await socket.send(AudioProtocol.sessionUpdateObject(sessionType: socket.createdSessionType))
             try await socket.waitUpdated()
             guard current(generation, startedEpoch) else { return }
             acceptAudio = true
-            try graph.startCapture()
+            try await graph.startCaptureAsync()
             speechPhase = .streaming
             drainAudio()
         } catch {
@@ -202,18 +202,19 @@ final class AudioEngine {
     private func stopSpeech() {
         guard speechID != nil else { return }
         if speechPhase == .connecting {
-            failSpeech("麦克风连接尚未就绪，请重新录音。", generation: speechGen)
+            finishSpeech(text: "", generation: speechGen)
             return
         }
         guard speechPhase == .streaming else { return }
         speechPhase = .finishing
-        let tail = graph.stopCapture()
-        drainAudio()
         acceptAudio = false
         resumeCaptureAfterInterruption = false
         let generation = speechGen
         Task { [weak self] in
-            await self?.commitSpeech(tail: tail, generation: generation)
+            guard let self else { return }
+            let tail = await self.graph.stopCaptureAsync()
+            self.drainAudio()
+            await self.commitSpeech(tail: tail, generation: generation)
         }
     }
 
@@ -279,7 +280,9 @@ final class AudioEngine {
         commitTask?.cancel()
         commitTask = nil
         acceptAudio = false
-        graph.stopCapture()
+        Task { [graph] in
+            _ = await graph.stopCaptureAsync()
+        }
         socket?.close()
         socket = nil
         host?.noteSpeechFinal(text, requestId: id)
@@ -294,7 +297,9 @@ final class AudioEngine {
         commitTask?.cancel()
         commitTask = nil
         acceptAudio = false
-        graph.stopCapture()
+        Task { [graph] in
+            _ = await graph.stopCaptureAsync()
+        }
         socket?.close()
         socket = nil
         speechID = nil
@@ -313,7 +318,9 @@ final class AudioEngine {
         acceptAudio = false
         audioQueue = nil
         _ = pendingAudio.drain()
-        graph.stopCapture()
+        Task { [graph] in
+            _ = await graph.stopCaptureAsync()
+        }
         socket?.close()
         socket = nil
         fold = TranscriptFold()
@@ -395,7 +402,7 @@ final class AudioEngine {
             let playToken = generation * 1000 + index
             expectedSegmentToken = playToken
             do {
-                try graph.play(url: url, token: playToken)
+                try await graph.playAsync(url: url, token: playToken)
             } catch {
                 let failedID = ttsPlayID ?? ""
                 stopTTS(report: nil)
@@ -457,7 +464,7 @@ final class AudioEngine {
         ttsPaused = false
         spokenSentence = ""
         expectedSegmentToken = nil
-        graph.stopPlayback()
+        graph.stopPlaybackAsync()
         pauseWait?.resume()
         pauseWait = nil
         segmentWait?.resume()

@@ -26,21 +26,121 @@ enum AuxiliaryPanelTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Non-publishing bridge so `InteractiveDrawerHost` can check aux-panel state
+/// inside drag gestures without triggering RootView or ChatView re-renders.
+final class AuxPanelBridge {
+    var isOpen: Bool = false
+}
+
+/// Isolated controller for the right-edge Auxiliary Panel so opening, closing,
+/// tab switching, and opening file previews never re-render ChatView or RootView.
+@MainActor
+final class AuxPanelController: ObservableObject {
+    @Published var isOpen = false
+    @Published var activeTab: AuxiliaryPanelTab = .overview
+    @Published var pendingFileTarget: FileLinkTarget? = nil
+
+    weak var bridge: AuxPanelBridge?
+
+    func open(tab: AuxiliaryPanelTab) {
+        activeTab = tab
+        bridge?.isOpen = true
+        isOpen = true
+    }
+
+    func openFile(_ target: FileLinkTarget) {
+        pendingFileTarget = target
+        activeTab = .files
+        bridge?.isOpen = true
+        isOpen = true
+    }
+
+    func close() {
+        bridge?.isOpen = false
+        isOpen = false
+    }
+}
+
+/// GPU-composited slide-over host that observes `AuxPanelController` in complete
+/// isolation from `ChatView` and `ChatContent`, guaranteeing locked 120fps open/close.
+struct AuxiliaryPanelOverlay: View {
+    @ObservedObject var controller: AuxPanelController
+    let session: ChatSession?
+    var onJumpToTurn: (String) -> Void
+
+    @State private var isMounted = false
+    @State private var isPresented = false
+    @State private var unmountTask: Task<Void, Never>?
+
+    var body: some View {
+        GeometryReader { geo in
+            let panelWidth = min(geo.size.width * 0.90, 410)
+            if isMounted, let session {
+                AuxiliaryPanelView(
+                    session: session,
+                    controller: controller,
+                    panelWidth: panelWidth,
+                    isPresented: isPresented,
+                    onJumpToTurn: onJumpToTurn,
+                    onClose: { controller.close() }
+                )
+            }
+        }
+        .allowsHitTesting(isMounted)
+        .onChange(of: controller.isOpen) { _, open in
+            syncPresentation(open)
+        }
+        .onAppear {
+            if controller.isOpen {
+                syncPresentation(true)
+            }
+        }
+    }
+
+    private func syncPresentation(_ open: Bool) {
+        unmountTask?.cancel()
+        unmountTask = nil
+        if open {
+            isMounted = true
+            // Start offscreen, then slide in on the next frame for a true GPU spring
+            DispatchQueue.main.async {
+                withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                    isPresented = true
+                }
+            }
+        } else {
+            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.92)) {
+                isPresented = false
+            }
+            unmountTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 270_000_000)
+                guard !Task.isCancelled, !controller.isOpen else { return }
+                isMounted = false
+            }
+        }
+    }
+}
+
 /// Right-edge slide-in Auxiliary Panel mirroring Codeg Web/Desktop:
-/// Session Overview, Subagents, Workspace Files, Git Changes/Diff, and Git Commits.
+/// Session Overview, Message Nav, Subagents, Tasks, Workspace Files, Git Changes/Diff, and Git Commits.
 struct AuxiliaryPanelView: View {
     @ObservedObject var session: ChatSession
+    @ObservedObject var controller: AuxPanelController
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
 
-    @Binding var activeTab: AuxiliaryPanelTab
+    let panelWidth: CGFloat
+    let isPresented: Bool
     var onJumpToTurn: ((String) -> Void)? = nil
     var onClose: () -> Void
 
     @State private var dragOffset: CGFloat = 0
+    @State private var transitionSettled = false
 
-    // Message Navigation state
+    // Cached Message Navigation state (never recomputed in body / drag)
     @State private var navSearch = ""
+    @State private var cachedNavTurns: [NavTurnItem] = []
+    @State private var buildingNavTurns = false
 
     // Subagent tab state
     @State private var selectedSubagentId: String?
@@ -48,19 +148,27 @@ struct AuxiliaryPanelView: View {
     @State private var loadingChildId: Int?
     @State private var showSubagentPrompt = false
 
-    // Workspace File Tree & Preview state
+    // Cached Workspace File Tree & Preview state (never rebuilt in body / drag)
     @State private var allWorkspaceFiles: [WorkspaceFileEntry] = []
+    @State private var dirChildrenCache: [String: [WorkspaceTreeNode]] = [:]
+    @State private var cachedFlatRows: [FlatTreeRow] = []
     @State private var expandedDirPaths: Set<String> = []
     @State private var fileSearch = ""
     @State private var loadingFiles = false
     @State private var previewFilePath: String?
+    @State private var previewFullPath: String?
+    @State private var previewInsideWorkspace = true
+    @State private var previewLineStart: Int?
+    @State private var previewLineEnd: Int?
     @State private var previewFileContent: String?
     @State private var previewImage: UIImage?
     @State private var previewPDFData: Data?
+    @State private var previewBinaryInfo: String?
     @State private var previewError: String?
     @State private var markdownShowSource = false
     @State private var showImageFullscreen = false
     @State private var loadingPreview = false
+    @State private var copiedPreviewPath = false
 
     // Git Changes & Commits state
     @State private var gitBranch: String?
@@ -75,6 +183,8 @@ struct AuxiliaryPanelView: View {
     @State private var committing = false
     @State private var gitFeedback: String?
 
+    private var activeTab: AuxiliaryPanelTab { controller.activeTab }
+
     private var workspaceRoot: String? {
         let p = session.folderPath ?? model.draftFolder?.path
         let trimmed = p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -82,57 +192,92 @@ struct AuxiliaryPanelView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let panelWidth = min(geo.size.width * 0.90, 410)
-            let dismissProgress = Double(dragOffset / max(panelWidth, 1))
-            ZStack(alignment: .trailing) {
-                Color.black
-                    .opacity(max(0.0, 0.48 * (1.0 - dismissProgress)))
-                    .ignoresSafeArea()
-                    .onTapGesture(perform: onClose)
+        let baseProgress: CGFloat = isPresented ? 1.0 : 0.0
+        let dragProgress = max(0.0, min(1.0, baseProgress - (dragOffset / max(panelWidth, 1))))
+        ZStack(alignment: .trailing) {
+            Color.black
+                .opacity(0.48 * Double(dragProgress))
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
 
-                VStack(spacing: 0) {
-                    panelHeader
-                    tabStrip
-                    Divider().overlay(palette.border)
-                    tabContent
-                }
-                .frame(width: panelWidth)
-                .frame(maxHeight: .infinity)
-                .background(palette.background.ignoresSafeArea())
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(palette.borderStrong).frame(width: 0.6).ignoresSafeArea()
-                }
-                .offset(x: max(0, dragOffset))
-                .gesture(
-                    DragGesture(minimumDistance: 16)
-                        .onChanged { value in
-                            // Avoid conflicting with horizontal tab strip scrolling near the top
-                            guard value.startLocation.y > 105 else { return }
-                            guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
-                            if value.translation.width > 0 {
-                                dragOffset = value.translation.width
-                            }
-                        }
-                        .onEnded { value in
-                            if dragOffset > panelWidth * 0.28 || value.predictedEndTranslation.width > panelWidth * 0.45 {
-                                onClose()
-                            } else {
-                                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
-                                    dragOffset = 0
-                                }
-                            }
-                        }
-                )
+            VStack(spacing: 0) {
+                panelHeader
+                tabStrip
+                Divider().overlay(palette.border)
+                tabContent
             }
+            .frame(width: panelWidth)
+            .frame(maxHeight: .infinity)
+            .background(palette.background.ignoresSafeArea())
+            .overlay(alignment: .leading) {
+                Rectangle().fill(palette.borderStrong).frame(width: 0.6).ignoresSafeArea()
+            }
+            .offset(x: isPresented ? max(0, dragOffset) : panelWidth)
+            .gesture(
+                DragGesture(minimumDistance: 16)
+                    .onChanged { value in
+                        // Avoid conflicting with horizontal tab strip scrolling near the top
+                        guard value.startLocation.y > 105 else { return }
+                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                        if value.translation.width > 0 {
+                            dragOffset = value.translation.width
+                        }
+                    }
+                    .onEnded { value in
+                        if dragOffset > panelWidth * 0.28 || value.predictedEndTranslation.width > panelWidth * 0.45 {
+                            onClose()
+                        } else {
+                            withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                                dragOffset = 0
+                            }
+                        }
+                    }
+            )
         }
         .task {
+            // Let the slide-in spring animation run at locked 120fps before kicking off heavy work
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            transitionSettled = true
+            await rebuildNavCache()
+            if let pending = controller.pendingFileTarget {
+                controller.pendingFileTarget = nil
+                await openFileLinkTarget(pending)
+            } else {
+                await refreshActiveTab()
+            }
             await loadBranch()
-            await refreshActiveTab()
         }
-        .onChange(of: activeTab) { _, _ in
+        .onChange(of: controller.activeTab) { _, _ in
+            guard transitionSettled else { return }
             Task { await refreshActiveTab() }
         }
+        .onChange(of: controller.pendingFileTarget) { _, target in
+            guard let target, transitionSettled else { return }
+            controller.pendingFileTarget = nil
+            Task { await openFileLinkTarget(target) }
+        }
+        .onChange(of: session.turns.count) { _, _ in
+            guard transitionSettled else { return }
+            Task { await rebuildNavCache() }
+        }
+        .onChange(of: expandedDirPaths) { _, _ in
+            rebuildFlatRows()
+        }
+        .onChange(of: fileSearch) { _, _ in
+            rebuildFlatRows()
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if url.scheme?.lowercased() == "codeg" {
+                model.handleOpenURL(url)
+                onClose()
+                return .handled
+            }
+            if let fileTarget = FileLinkTarget.parse(url) {
+                controller.openFile(fileTarget)
+                return .handled
+            }
+            return .systemAction
+        })
     }
 
     // MARK: - Header & Tabs
@@ -193,9 +338,7 @@ struct AuxiliaryPanelView: View {
                     let selected = activeTab == tab
                     let badge = tabBadge(tab)
                     Button {
-                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
-                            activeTab = tab
-                        }
+                        controller.activeTab = tab
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: tab.icon)
@@ -229,7 +372,7 @@ struct AuxiliaryPanelView: View {
     private func tabBadge(_ tab: AuxiliaryPanelTab) -> Int? {
         switch tab {
         case .nav:
-            let count = userNavTurns.count
+            let count = cachedNavTurns.count
             return count == 0 ? nil : count
         case .subagents:
             return session.subagents.isEmpty ? nil : session.subagents.count
@@ -423,38 +566,52 @@ struct AuxiliaryPanelView: View {
         }
     }
 
-    private struct NavTurnItem: Identifiable {
+    private struct NavTurnItem: Identifiable, Sendable {
         let id: String
         let index: Int
         let preview: String
         let hasImage: Bool
     }
 
-    private var userNavTurns: [NavTurnItem] {
-        var result: [NavTurnItem] = []
-        var idx = 0
-        for turn in session.turns where turn.role == "user" {
-            idx += 1
-            let text = turn.blocks.compactMap { block -> String? in
-                if case .text(let s) = block { return s }
-                return nil
-            }.joined(separator: " ")
-            let hasImg = turn.blocks.contains { block in
-                if case .image = block { return true }
-                return false
-            }
-            let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(text), maxChars: 90)
-            let preview = cleaned.isEmpty ? (hasImg ? "[图片消息]" : "（空消息）") : cleaned
-            result.append(NavTurnItem(id: turn.id, index: idx, preview: preview, hasImage: hasImg))
+    private func rebuildNavCache() async {
+        let turnsSnapshot = session.turns
+        if turnsSnapshot.isEmpty {
+            cachedNavTurns = []
+            return
         }
-        return result
+        if cachedNavTurns.isEmpty {
+            buildingNavTurns = true
+        }
+        let items: [NavTurnItem] = await Task.detached(priority: .userInitiated) {
+            var result: [NavTurnItem] = []
+            var idx = 0
+            for turn in turnsSnapshot where turn.role == "user" {
+                idx += 1
+                var texts: [String] = []
+                var hasImg = false
+                for block in turn.blocks {
+                    switch block {
+                    case .text(let s): texts.append(s)
+                    case .image: hasImg = true
+                    default: break
+                    }
+                }
+                let joined = texts.joined(separator: " ")
+                let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(joined), maxChars: 90)
+                let preview = cleaned.isEmpty ? (hasImg ? "[图片消息]" : "（空消息）") : cleaned
+                result.append(NavTurnItem(id: turn.id, index: idx, preview: preview, hasImage: hasImg))
+            }
+            return result
+        }.value
+        cachedNavTurns = items
+        buildingNavTurns = false
     }
 
     private var navTab: some View {
         let needle = navSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let items = needle.isEmpty
-            ? userNavTurns
-            : userNavTurns.filter { $0.preview.lowercased().contains(needle) || "#\($0.index)".contains(needle) }
+            ? cachedNavTurns
+            : cachedNavTurns.filter { $0.preview.lowercased().contains(needle) || "#\($0.index)".contains(needle) }
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
@@ -482,9 +639,17 @@ struct AuxiliaryPanelView: View {
 
             Divider().overlay(palette.border)
 
-            if items.isEmpty {
+            if (buildingNavTurns || !transitionSettled) && cachedNavTurns.isEmpty && !session.turns.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView().tint(palette.accent)
+                    Text("正在整理消息目录…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if items.isEmpty {
                 ContentUnavailableView(
-                    userNavTurns.isEmpty ? "暂无对话消息" : "没有匹配的消息",
+                    cachedNavTurns.isEmpty ? "暂无对话消息" : "没有匹配的消息",
                     systemImage: "list.bullet.indent",
                     description: Text("发送消息后，可在此目录一键定位到任意回合。")
                 )
@@ -769,7 +934,13 @@ struct AuxiliaryPanelView: View {
 
     // MARK: - 3. 文件树浏览与常见文件查看 (File Tree & Preview)
 
-    private struct FlatTreeRow: Identifiable {
+    private struct WorkspaceTreeNode: Sendable {
+        let name: String
+        let relPath: String
+        let isDir: Bool
+    }
+
+    private struct FlatTreeRow: Identifiable, Sendable {
         let id: String
         let name: String
         let relPath: String
@@ -778,10 +949,59 @@ struct AuxiliaryPanelView: View {
         let childCount: Int
     }
 
-    private var flattenedFileTree: [FlatTreeRow] {
+    private func rebuildFileTreeCache(from files: [WorkspaceFileEntry]) async {
+        let built: [String: [WorkspaceTreeNode]] = await Task.detached(priority: .userInitiated) {
+            var childrenByParent: [String: [WorkspaceTreeNode]] = [:]
+            var knownDirs: Set<String> = [""]
+
+            func registerNode(relPath: String, isDir: Bool) {
+                let norm = relPath
+                    .replacingOccurrences(of: "\\", with: "/")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !norm.isEmpty else { return }
+                let comps = norm.split(separator: "/").map(String.init)
+                var cur = ""
+                for i in 0..<(comps.count - 1) {
+                    let parent = cur
+                    cur = cur.isEmpty ? comps[i] : "\(cur)/\(comps[i])"
+                    if !knownDirs.contains(cur) {
+                        knownDirs.insert(cur)
+                        childrenByParent[parent, default: []].append(WorkspaceTreeNode(name: comps[i], relPath: cur, isDir: true))
+                    }
+                }
+                let parent = comps.count > 1 ? comps.dropLast().joined(separator: "/") : ""
+                let leaf = comps.last ?? norm
+                if isDir {
+                    if !knownDirs.contains(norm) {
+                        knownDirs.insert(norm)
+                        childrenByParent[parent, default: []].append(WorkspaceTreeNode(name: leaf, relPath: norm, isDir: true))
+                    }
+                } else {
+                    childrenByParent[parent, default: []].append(WorkspaceTreeNode(name: leaf, relPath: norm, isDir: false))
+                }
+            }
+
+            for entry in files {
+                let isDir = entry.kind == "dir" || entry.kind == "directory"
+                registerNode(relPath: entry.path, isDir: isDir)
+            }
+            for (k, list) in childrenByParent {
+                childrenByParent[k] = list.sorted { a, b in
+                    if a.isDir != b.isDir { return a.isDir }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+            }
+            return childrenByParent
+        }.value
+
+        dirChildrenCache = built
+        rebuildFlatRows()
+    }
+
+    private func rebuildFlatRows() {
         let needle = fileSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !needle.isEmpty {
-            return allWorkspaceFiles
+            cachedFlatRows = allWorkspaceFiles
                 .filter { $0.path.lowercased().contains(needle) || $0.name.lowercased().contains(needle) }
                 .prefix(200)
                 .map { entry in
@@ -794,53 +1014,14 @@ struct AuxiliaryPanelView: View {
                         childCount: 0
                     )
                 }
-        }
-
-        // Build parent -> direct children map from normalized relative paths
-        var childrenByParent: [String: [(name: String, relPath: String, isDir: Bool)]] = [:]
-        var knownDirs: Set<String> = [""]
-
-        func registerNode(relPath: String, isDir: Bool) {
-            let norm = relPath
-                .replacingOccurrences(of: "\\", with: "/")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !norm.isEmpty else { return }
-            let comps = norm.split(separator: "/").map(String.init)
-            // Ensure all ancestor directories exist in the tree
-            var cur = ""
-            for i in 0..<(comps.count - 1) {
-                let parent = cur
-                cur = cur.isEmpty ? comps[i] : "\(cur)/\(comps[i])"
-                if !knownDirs.contains(cur) {
-                    knownDirs.insert(cur)
-                    childrenByParent[parent, default: []].append((name: comps[i], relPath: cur, isDir: true))
-                }
-            }
-            let parent = comps.count > 1 ? comps.dropLast().joined(separator: "/") : ""
-            let leaf = comps.last ?? norm
-            if isDir {
-                if !knownDirs.contains(norm) {
-                    knownDirs.insert(norm)
-                    childrenByParent[parent, default: []].append((name: leaf, relPath: norm, isDir: true))
-                }
-            } else {
-                childrenByParent[parent, default: []].append((name: leaf, relPath: norm, isDir: false))
-            }
-        }
-
-        for entry in allWorkspaceFiles {
-            let isDir = entry.kind == "dir" || entry.kind == "directory"
-            registerNode(relPath: entry.path, isDir: isDir)
+            return
         }
 
         var rows: [FlatTreeRow] = []
         func walk(parent: String, depth: Int) {
-            let kids = (childrenByParent[parent] ?? []).sorted { a, b in
-                if a.isDir != b.isDir { return a.isDir }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
+            guard let kids = dirChildrenCache[parent] else { return }
             for item in kids {
-                let subCount = item.isDir ? (childrenByParent[item.relPath]?.count ?? 0) : 0
+                let subCount = item.isDir ? (dirChildrenCache[item.relPath]?.count ?? 0) : 0
                 rows.append(FlatTreeRow(
                     id: item.relPath,
                     name: item.name,
@@ -855,19 +1036,27 @@ struct AuxiliaryPanelView: View {
             }
         }
         walk(parent: "", depth: 0)
-        return rows
+        cachedFlatRows = rows
     }
 
     private var filesTab: some View {
         Group {
-            if workspaceRoot == nil {
+            if let previewPath = previewFilePath {
+                filePreviewPane(relPath: previewPath)
+            } else if controller.pendingFileTarget != nil {
+                VStack(spacing: 10) {
+                    ProgressView().tint(palette.accent)
+                    Text("正在读取文件…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if workspaceRoot == nil {
                 ContentUnavailableView(
                     "当前为聊天模式",
                     systemImage: "folder",
-                    description: Text("绑定工作区目录后，可在此以树状结构浏览项目文件与预览常见文档、Markdown 与图片。")
+                    description: Text("绑定工作区目录后，可在此以树状结构浏览项目文件；也可直接点击对话里的文件超链接打开预览。")
                 )
-            } else if let previewPath = previewFilePath {
-                filePreviewPane(relPath: previewPath)
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -905,10 +1094,10 @@ struct AuxiliaryPanelView: View {
 
                     Divider().overlay(palette.border)
 
-                    if loadingFiles && allWorkspaceFiles.isEmpty {
+                    if (loadingFiles || !transitionSettled) && allWorkspaceFiles.isEmpty {
                         ProgressView("加载工作区文件树…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if flattenedFileTree.isEmpty {
+                    } else if cachedFlatRows.isEmpty {
                         ContentUnavailableView(
                             fileSearch.isEmpty ? "工作区为空" : "没有匹配的文件",
                             systemImage: "folder"
@@ -916,16 +1105,14 @@ struct AuxiliaryPanelView: View {
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 0) {
-                                ForEach(flattenedFileTree) { row in
+                                ForEach(cachedFlatRows) { row in
                                     let isExpanded = expandedDirPaths.contains(row.relPath)
                                     Button {
                                         if row.isDir {
-                                            withAnimation(.easeOut(duration: 0.16)) {
-                                                if isExpanded {
-                                                    expandedDirPaths.remove(row.relPath)
-                                                } else {
-                                                    expandedDirPaths.insert(row.relPath)
-                                                }
+                                            if isExpanded {
+                                                expandedDirPaths.remove(row.relPath)
+                                            } else {
+                                                expandedDirPaths.insert(row.relPath)
                                             }
                                         } else {
                                             Task { await openFilePreview(row.relPath) }
@@ -992,14 +1179,11 @@ struct AuxiliaryPanelView: View {
 
     private func filePreviewPane(relPath: String) -> some View {
         let isMD = isMarkdownFile(relPath)
+        let displayFullPath = previewFullPath ?? relPath
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    previewFilePath = nil
-                    previewFileContent = nil
-                    previewImage = nil
-                    previewPDFData = nil
-                    previewError = nil
+                    clearPreviewState()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
@@ -1009,13 +1193,32 @@ struct AuxiliaryPanelView: View {
                     .foregroundStyle(palette.accent)
                 }
 
-                Text((relPath as NSString).lastPathComponent)
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text((relPath as NSString).lastPathComponent)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let start = previewLineStart {
+                        let rangeText = (previewLineEnd != nil && previewLineEnd! > start) ? "L\(start)-L\(previewLineEnd!)" : "L\(start)"
+                        Text(rangeText)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                    }
+                }
 
                 Spacer()
+
+                if previewInsideWorkspace && workspaceRoot != nil {
+                    Button {
+                        revealInFileTree(relPath: relPath)
+                    } label: {
+                        Image(systemName: "folder.badge.gearshape")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .accessibilityLabel("在文件树中定位")
+                }
 
                 if isMD && previewFileContent != nil {
                     Button(markdownShowSource ? "渲染" : "源码") {
@@ -1028,15 +1231,19 @@ struct AuxiliaryPanelView: View {
                     .background(palette.accentSoft, in: Capsule())
                 }
 
-                if let text = previewFileContent {
-                    Button {
-                        UIPasteboard.general.string = text
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 13))
-                            .foregroundStyle(palette.textSecondary)
+                Button {
+                    UIPasteboard.general.string = previewFileContent ?? displayFullPath
+                    copiedPreviewPath = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        copiedPreviewPath = false
                     }
+                } label: {
+                    Image(systemName: copiedPreviewPath ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 13))
+                        .foregroundStyle(copiedPreviewPath ? palette.success : palette.textSecondary)
                 }
+                .accessibilityLabel(previewFileContent != nil ? "复制内容" : "复制路径")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1044,8 +1251,13 @@ struct AuxiliaryPanelView: View {
             Divider().overlay(palette.border)
 
             if loadingPreview {
-                ProgressView("读取文件…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView().tint(palette.accent)
+                    Text("正在读取文件…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let img = previewImage {
                 VStack(spacing: 12) {
                     Spacer()
@@ -1076,33 +1288,158 @@ struct AuxiliaryPanelView: View {
                 }
             } else if let pdfData = previewPDFData {
                 PDFPreviewRepresentable(data: pdfData)
+            } else if let binaryMsg = previewBinaryInfo {
+                ScrollView {
+                    VStack(spacing: 14) {
+                        Image(systemName: fileIconName(relPath))
+                            .font(.system(size: 36))
+                            .foregroundStyle(palette.accent)
+                            .frame(width: 68, height: 68)
+                            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .padding(.top, 24)
+                        Text((relPath as NSString).lastPathComponent)
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.text)
+                            .multilineTextAlignment(.center)
+                        Text(binaryMsg)
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textSecondary)
+                            .multilineTextAlignment(.center)
+                        Text(displayFullPath)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(palette.textTertiary)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.center)
+                            .padding(10)
+                            .frame(maxWidth: .infinity)
+                            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = displayFullPath
+                                copiedPreviewPath = true
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                    copiedPreviewPath = false
+                                }
+                            } label: {
+                                Label(copiedPreviewPath ? "已复制路径" : "复制路径", systemImage: copiedPreviewPath ? "checkmark" : "doc.on.doc")
+                                    .font(CodegTheme.caption.weight(.semibold))
+                                    .foregroundStyle(palette.text)
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                            }
+                            .buttonStyle(CodegButtonStyle())
+
+                            if previewInsideWorkspace && workspaceRoot != nil {
+                                Button {
+                                    revealInFileTree(relPath: relPath)
+                                } label: {
+                                    Label("在文件树定位", systemImage: "folder")
+                                        .font(CodegTheme.caption.weight(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .frame(maxWidth: .infinity, minHeight: 38)
+                                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(CodegButtonStyle())
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
             } else if let err = previewError {
                 ContentUnavailableView(
                     "无法预览此文件",
                     systemImage: "doc.questionmark",
-                    description: Text(err)
+                    description: Text("\(err)\n\n\(displayFullPath)")
                 )
             } else if let content = previewFileContent {
-                if isMD && !markdownShowSource {
+                if isMD && !markdownShowSource && previewLineStart == nil {
                     ScrollView {
                         MarkdownText(content)
                             .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(content)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.text)
-                            .textSelection(.enabled)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .background(palette.codeBackground)
+                    codePreviewWithLines(content: content, highlightStart: previewLineStart, highlightEnd: previewLineEnd)
                 }
             } else {
                 ContentUnavailableView("文件内容为空", systemImage: "doc")
             }
+        }
+    }
+
+    private func codePreviewWithLines(content: String, highlightStart: Int?, highlightEnd: Int?) -> some View {
+        let lines = content.components(separatedBy: "\n")
+        let endLine = highlightEnd ?? highlightStart
+        return ScrollViewReader { proxy in
+            ScrollView([.vertical, .horizontal]) {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        let lineNo = idx + 1
+                        let isHighlighted: Bool = {
+                            guard let s = highlightStart, let e = endLine else { return false }
+                            return lineNo >= s && lineNo <= e
+                        }()
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("\(lineNo)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(isHighlighted ? palette.accent : palette.textTertiary)
+                                .frame(minWidth: 32, alignment: .trailing)
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.text)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 1.5)
+                        .background(isHighlighted ? palette.accent.opacity(0.18) : Color.clear)
+                        .id("line-\(lineNo)")
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .background(palette.codeBackground)
+            .onAppear {
+                if let target = highlightStart {
+                    let anchorLine = max(1, target - 3)
+                    DispatchQueue.main.async {
+                        proxy.scrollTo("line-\(anchorLine)", anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+
+    private func clearPreviewState() {
+        previewFilePath = nil
+        previewFullPath = nil
+        previewInsideWorkspace = true
+        previewLineStart = nil
+        previewLineEnd = nil
+        previewFileContent = nil
+        previewImage = nil
+        previewPDFData = nil
+        previewBinaryInfo = nil
+        previewError = nil
+    }
+
+    private func revealInFileTree(relPath: String) {
+        let norm = relPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let comps = norm.split(separator: "/").map(String.init)
+        var cur = ""
+        for i in 0..<max(0, comps.count - 1) {
+            cur = cur.isEmpty ? comps[i] : "\(cur)/\(comps[i])"
+            expandedDirPaths.insert(cur)
+        }
+        clearPreviewState()
+        if allWorkspaceFiles.isEmpty {
+            Task { await loadFiles() }
+        } else {
+            rebuildFlatRows()
         }
     }
 
@@ -1183,7 +1520,7 @@ struct AuxiliaryPanelView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    if loadingChanges && gitChanges.isEmpty {
+                    if (loadingChanges || !transitionSettled) && gitChanges.isEmpty {
                         ProgressView("读取 Git 状态…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if gitChanges.isEmpty {
@@ -1296,7 +1633,7 @@ struct AuxiliaryPanelView: View {
         Group {
             if workspaceRoot == nil {
                 ContentUnavailableView("无 Git 工作区", systemImage: "clock.arrow.circlepath")
-            } else if loadingLogs && gitLogs.isEmpty {
+            } else if (loadingLogs || !transitionSettled) && gitLogs.isEmpty {
                 ProgressView("加载提交历史…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if gitLogs.isEmpty {
@@ -1376,25 +1713,71 @@ struct AuxiliaryPanelView: View {
         if loadingChildId == childId { loadingChildId = nil }
     }
 
+    private func isBinaryArchiveFile(_ path: String) -> Bool {
+        ["ipa", "exe", "dmg", "pkg", "zip", "tar", "gz", "7z", "rar", "apk", "aab", "dll", "so", "dylib", "o", "a", "bin", "wasm", "mp4", "mov", "mp3", "wav", "m4a", "sqlite", "db"].contains(fileExtension(path))
+    }
+
     private func loadFiles() async {
         guard let root = workspaceRoot, let client = model.apiClient else { return }
         loadingFiles = true
         defer { loadingFiles = false }
         if let list = try? await client.listWorkspaceFiles(path: root) {
             allWorkspaceFiles = list
+            await rebuildFileTreeCache(from: list)
         }
     }
 
-    private func openFilePreview(_ relPath: String) async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+    private func openFileLinkTarget(_ target: FileLinkTarget) async {
+        guard let resolved = target.resolveForServer(workspaceRoot: workspaceRoot) else {
+            previewFilePath = target.fileName
+            previewFullPath = target.path
+            previewInsideWorkspace = false
+            previewLineStart = target.lineStart
+            previewLineEnd = target.lineEnd
+            previewBinaryInfo = "此路径需要绑定工作区目录或使用完整绝对路径才能预览。"
+            return
+        }
+        await openFilePreview(
+            resolved.relPath,
+            overrideRoot: resolved.rootPath,
+            fullPath: target.path,
+            insideWorkspace: resolved.isInsideWorkspace,
+            lineStart: target.lineStart,
+            lineEnd: target.lineEnd
+        )
+        // Preload workspace tree in background if we haven't yet so "在文件树定位" is instant
+        if resolved.isInsideWorkspace && allWorkspaceFiles.isEmpty {
+            Task { await loadFiles() }
+        }
+    }
+
+    private func openFilePreview(
+        _ relPath: String,
+        overrideRoot: String? = nil,
+        fullPath: String? = nil,
+        insideWorkspace: Bool = true,
+        lineStart: Int? = nil,
+        lineEnd: Int? = nil
+    ) async {
+        guard let root = overrideRoot ?? workspaceRoot, let client = model.apiClient else { return }
         previewFilePath = relPath
+        previewFullPath = fullPath ?? (root.hasSuffix("/") ? "\(root)\(relPath)" : "\(root)/\(relPath)")
+        previewInsideWorkspace = insideWorkspace
+        previewLineStart = lineStart
+        previewLineEnd = lineEnd
         previewFileContent = nil
         previewImage = nil
         previewPDFData = nil
+        previewBinaryInfo = nil
         previewError = nil
-        markdownShowSource = false
+        markdownShowSource = lineStart != nil
         loadingPreview = true
         defer { loadingPreview = false }
+
+        if isBinaryArchiveFile(relPath) {
+            previewBinaryInfo = "该文件为二进制/归档格式（.\(fileExtension(relPath))），不支持直接文本预览。"
+            return
+        }
 
         do {
             if isImageFile(relPath) {

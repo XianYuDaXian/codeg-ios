@@ -413,6 +413,5 @@ struct MarkdownText: View {
         Markdown(text)
             .markdownTheme(.codeg(palette: palette))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled)
     }
 }

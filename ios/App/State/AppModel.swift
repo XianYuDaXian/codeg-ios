@@ -15,6 +15,19 @@ struct ShellBanner: Equatable {
 }
 
 /// App-wide server, list, theme, draft preferences, direct attachment handoff, voice, and Live Activity state.
+/// Isolated voice & TTS UI state so recording start/stop, streaming transcripts,
+/// and TTS playback never trigger re-renders of RootView, ChatView, or the message list.
+@MainActor
+final class VoiceUIState: ObservableObject {
+    @Published var isRecording = false
+    @Published var isStoppingSpeech = false
+    @Published var isPolishingSpeech = false
+    @Published var speechTranscript = ""
+    @Published var isSpeaking = false
+    @Published var speakingTurnId: String?
+    @Published var speechError: String?
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     private static let appearanceKey = "codeg.ios.appearance"
@@ -84,13 +97,15 @@ final class AppModel: ObservableObject {
     @Published var pendingComposerAction: String?
     @Published var pendingOpenConversationId: Int?
 
-    // Voice & TTS
-    @Published private(set) var isRecording = false
-    @Published private(set) var isPolishingSpeech = false
-    @Published private(set) var speechTranscript = ""
-    @Published private(set) var isSpeaking = false
-    @Published private(set) var speakingTurnId: String?
-    @Published private(set) var speechError: String?
+    // Isolated Voice & TTS state (not @Published on AppModel to avoid full-tree re-renders)
+    let voiceUI = VoiceUIState()
+
+    var isRecording: Bool { voiceUI.isRecording }
+    var isPolishingSpeech: Bool { voiceUI.isPolishingSpeech }
+    var speechTranscript: String { voiceUI.speechTranscript }
+    var isSpeaking: Bool { voiceUI.isSpeaking }
+    var speakingTurnId: String? { voiceUI.speakingTurnId }
+    var speechError: String? { voiceUI.speechError }
 
     private let store = ServerStore()
     private let voice = VoiceController()
@@ -191,13 +206,13 @@ final class AppModel: ObservableObject {
 
         voice.onTranscriptDelta = { [weak self] delta in
             guard let self else { return }
-            self.speechTranscript += delta
+            self.voiceUI.speechTranscript += delta
             if let target = self.islandVoiceTarget {
                 self.activity.updateVoiceOverlay(
                     serverId: target.serverId,
                     sessionId: target.sessionId,
                     isRecording: true,
-                    transcript: self.speechTranscript
+                    transcript: self.voiceUI.speechTranscript
                 )
             }
         }
@@ -205,8 +220,9 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             let islandTarget = self.islandVoiceTarget
             self.islandVoiceTarget = nil
-            self.speechTranscript = text
-            self.isRecording = false
+            self.voiceUI.speechTranscript = text
+            self.voiceUI.isRecording = false
+            self.voiceUI.isStoppingSpeech = false
             self.keepAlive.setAudioSuspended(false)
             if let target = islandTarget {
                 self.activity.updateVoiceOverlay(
@@ -219,16 +235,16 @@ final class AppModel: ObservableObject {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             if self.isSpeechPolishEnabled, let client = self.client {
-                self.isPolishingSpeech = true
+                self.voiceUI.isPolishingSpeech = true
                 Task { @MainActor [weak self] in
-                    defer { self?.isPolishingSpeech = false }
+                    defer { self?.voiceUI.isPolishingSpeech = false }
                     var finalText = trimmed
                     if let resp = try? await client.polishSpeech(text: trimmed),
                        resp.polished,
                        !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finalText = resp.text
-                        if self?.isRecording == false {
-                            self?.speechTranscript = finalText
+                        if self?.voiceUI.isRecording == false {
+                            self?.voiceUI.speechTranscript = finalText
                         }
                     }
                     if let target = islandTarget {
@@ -244,18 +260,19 @@ final class AppModel: ObservableObject {
         voice.onState = { [weak self] state in
             guard let self else { return }
             let playing = state == "playing"
-            self.isSpeaking = playing
+            self.voiceUI.isSpeaking = playing
             if !playing {
-                self.speakingTurnId = nil
+                self.voiceUI.speakingTurnId = nil
             }
-            self.keepAlive.setAudioSuspended(playing || self.isRecording)
+            self.keepAlive.setAudioSuspended(playing || self.voiceUI.isRecording)
         }
         voice.onError = { [weak self] message in
             guard let self else { return }
-            self.speechError = message
-            self.isRecording = false
-            self.isSpeaking = false
-            self.speakingTurnId = nil
+            self.voiceUI.speechError = message
+            self.voiceUI.isRecording = false
+            self.voiceUI.isStoppingSpeech = false
+            self.voiceUI.isSpeaking = false
+            self.voiceUI.speakingTurnId = nil
             self.keepAlive.setAudioSuspended(false)
         }
 
@@ -665,8 +682,10 @@ final class AppModel: ObservableObject {
         client = nil
         voice.reset()
         voiceKey = nil
-        isRecording = false
-        isSpeaking = false
+        voiceUI.isRecording = false
+        voiceUI.isStoppingSpeech = false
+        voiceUI.isSpeaking = false
+        voiceUI.speakingTurnId = nil
         folders = []
         conversations = []
         agents = []
@@ -901,56 +920,61 @@ final class AppModel: ObservableObject {
 
     func startSpeech(sessionId: String?) {
         guard let server = activeServer, let token = store.token(for: server.id) else {
-            speechError = "还没有可用的服务器令牌"
+            voiceUI.speechError = "还没有可用的服务器令牌"
             return
         }
         let speechURL = effectiveSpeechURL
         guard !speechURL.isEmpty else {
-            speechError = "服务端未启用或未配置语音输入"
+            voiceUI.speechError = "服务端未启用或未配置语音输入"
             return
         }
-        speechError = nil
-        isRecording = true
-        speechTranscript = ""
+        voiceUI.speechError = nil
+        voiceUI.isStoppingSpeech = false
+        voiceUI.isRecording = true
+        voiceUI.speechTranscript = ""
         keepAlive.setAudioSuspended(true)
         voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
     }
 
     func stopSpeech() {
+        // Flip UI state immediately so the waveform button animates back on the very first frame (120fps)
+        voiceUI.isRecording = false
+        voiceUI.isStoppingSpeech = true
         voice.stop()
     }
 
     func cancelSpeech() {
         voice.cancel()
-        isRecording = false
-        keepAlive.setAudioSuspended(isSpeaking)
+        voiceUI.isRecording = false
+        voiceUI.isStoppingSpeech = false
+        keepAlive.setAudioSuspended(voiceUI.isSpeaking)
     }
 
     func clearSpeechError() {
-        speechError = nil
+        voiceUI.speechError = nil
     }
 
     func speak(_ text: String, turnId: String? = nil) {
         guard let server = activeServer, let token = store.token(for: server.id) else {
-            speechError = "还没有可用的服务器令牌"
+            voiceUI.speechError = "还没有可用的服务器令牌"
             return
         }
         guard isTtsAvailable else {
-            speechError = "服务端未启用或未配置文字转语音"
+            voiceUI.speechError = "服务端未启用或未配置文字转语音"
             return
         }
-        speechError = nil
-        isSpeaking = true
-        speakingTurnId = turnId
+        voiceUI.speechError = nil
+        voiceUI.isSpeaking = true
+        voiceUI.speakingTurnId = turnId
         keepAlive.setAudioSuspended(true)
         voice.speak(text: text, server: server, token: token)
     }
 
     func stopSpeaking() {
         voice.stopSpeaking()
-        isSpeaking = false
-        speakingTurnId = nil
-        keepAlive.setAudioSuspended(isRecording)
+        voiceUI.isSpeaking = false
+        voiceUI.speakingTurnId = nil
+        keepAlive.setAudioSuspended(voiceUI.isRecording)
     }
 
     // MARK: - Internal Helpers
@@ -961,9 +985,10 @@ final class AppModel: ObservableObject {
             if voiceKey != nil {
                 voice.reset()
                 voiceKey = nil
-                isRecording = false
-                isSpeaking = false
-                speakingTurnId = nil
+                voiceUI.isRecording = false
+                voiceUI.isStoppingSpeech = false
+                voiceUI.isSpeaking = false
+                voiceUI.speakingTurnId = nil
             }
             return
         }
@@ -972,9 +997,11 @@ final class AppModel: ObservableObject {
         if key != voiceKey {
             voice.reset()
             voiceKey = key
-            isRecording = false
-            isSpeaking = false
-            speechTranscript = ""
+            voiceUI.isRecording = false
+            voiceUI.isStoppingSpeech = false
+            voiceUI.isSpeaking = false
+            voiceUI.speakingTurnId = nil
+            voiceUI.speechTranscript = ""
         }
         activity.handle(
             "activity.configure",

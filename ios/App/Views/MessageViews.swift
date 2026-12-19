@@ -151,21 +151,29 @@ enum UserMessageSanitizer {
     private static let interjectionPrefix = "The user sent a message while you were working:\n<user_query>\n"
     private static let interjectionSuffix = "\n</user_query>\nIf the user is asking for a response, address the user first. After replying, complete any unfinished tasks from previous turns."
 
+    private static let stripRegexes: [NSRegularExpression] = [
+        "<image_files\\b[^>]*>[\\s\\S]*?</image_files>",
+        "<system-reminder\\b[^>]*>[\\s\\S]*?</system-reminder>",
+        "<CONTEXT_SUMMARY\\b[^>]*>[\\s\\S]*?</CONTEXT_SUMMARY>",
+        "<SYSTEM_MESSAGE\\b[^>]*>[\\s\\S]*?</SYSTEM_MESSAGE>",
+        "<ADDITIONAL_METADATA\\b[^>]*>[\\s\\S]*?</ADDITIONAL_METADATA>",
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let unwrapRegexes: [NSRegularExpression] = [
+        "The user sent a message while you were working:\\s*<user_query>\\s*([\\s\\S]*?)\\s*</user_query>\\s*If the user is asking for a response[^\\n]*",
+        "<user_query>\\s*([\\s\\S]*?)\\s*</user_query>",
+        "<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>",
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
     static func clean(_ raw: String) -> String {
+        // Fast path: skip regex passes if the string contains no XML-like wrapper tags
+        if !raw.contains("<") {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        // Remove injected context wrapper blocks
-        let stripPatterns = [
-            "<image_files\\b[^>]*>[\\s\\S]*?</image_files>",
-            "<system-reminder\\b[^>]*>[\\s\\S]*?</system-reminder>",
-            "<CONTEXT_SUMMARY\\b[^>]*>[\\s\\S]*?</CONTEXT_SUMMARY>",
-            "<SYSTEM_MESSAGE\\b[^>]*>[\\s\\S]*?</SYSTEM_MESSAGE>",
-            "<ADDITIONAL_METADATA\\b[^>]*>[\\s\\S]*?</ADDITIONAL_METADATA>",
-        ]
-        for pattern in stripPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
-            }
+        for regex in stripRegexes {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
         }
         // Unwrap Grok mid-turn interjection envelope
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,18 +181,10 @@ enum UserMessageSanitizer {
             let start = trimmed.index(trimmed.startIndex, offsetBy: interjectionPrefix.count)
             let end = trimmed.index(trimmed.endIndex, offsetBy: -interjectionSuffix.count)
             text = String(trimmed[start..<end])
-        } else {
-            // Also unwrap standalone <user_query>...</user_query> or <USER_REQUEST>...</USER_REQUEST>
-            let unwrapPatterns = [
-                "The user sent a message while you were working:\\s*<user_query>\\s*([\\s\\S]*?)\\s*</user_query>\\s*If the user is asking for a response[^\\n]*",
-                "<user_query>\\s*([\\s\\S]*?)\\s*</user_query>",
-                "<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>",
-            ]
-            for pattern in unwrapPatterns {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                    text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
-                }
+        } else if trimmed.contains("<") {
+            for regex in unwrapRegexes {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
             }
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,8 +201,10 @@ func assistantPlainText(_ blocks: [ContentBlock]) -> String {
 struct TurnView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
+    @Environment(\.messageActions) private var messageActions
     let turn: MessageTurn
     @State private var copied = false
+    @State private var shareItem: ShareTextItem?
 
     var body: some View {
         VStack(alignment: role == "user" ? .trailing : .leading, spacing: CodegTheme.s8) {
@@ -221,6 +223,9 @@ struct TurnView: View {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 copied = false
             }
+        }
+        .sheet(item: $shareItem) { item in
+            ShareActivitySheet(text: item.text)
         }
     }
 
@@ -265,7 +270,7 @@ struct TurnView: View {
                 pieceView(piece)
             }
             if !plain.isEmpty {
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     Button {
                         UIPasteboard.general.string = plain
                         copied = true
@@ -282,32 +287,98 @@ struct TurnView: View {
                     }
                     .buttonStyle(CodegButtonStyle())
 
-                    if model.isTtsAvailable || (model.isSpeaking && model.speakingTurnId == turn.id) {
-                        let isThisTurnSpeaking = model.isSpeaking && model.speakingTurnId == turn.id
+                    if let onSelectText = messageActions.onSelectText {
                         Button {
-                            if isThisTurnSpeaking {
-                                model.stopSpeaking()
-                            } else {
-                                model.speak(plain, turnId: turn.id)
-                            }
+                            onSelectText(plain)
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: isThisTurnSpeaking ? "stop.circle" : "speaker.wave.2")
-                                Text(isThisTurnSpeaking ? "停止朗读" : "朗读")
+                                Image(systemName: "text.cursor")
+                                Text("选词")
                             }
                             .font(CodegTheme.caption)
-                            .foregroundStyle(isThisTurnSpeaking ? palette.accent : palette.textTertiary)
+                            .foregroundStyle(palette.textTertiary)
                             .padding(.horizontal, 8)
                             .frame(minHeight: 32)
-                            .background(isThisTurnSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())
                     }
+
+                    if let onQuote = messageActions.onQuote {
+                        Button {
+                            onQuote(plain)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.quote")
+                                Text("引用")
+                            }
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textTertiary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(CodegButtonStyle())
+                    }
+
+                    TurnSpeakButton(
+                        turnId: turn.id,
+                        text: plain,
+                        voiceUI: model.voiceUI
+                    )
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            if !plain.isEmpty {
+                messageContextMenuItems(for: plain, turnId: turn.id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func messageContextMenuItems(for content: String, turnId: String?) -> some View {
+        if let onSelectText = messageActions.onSelectText {
+            Button {
+                onSelectText(content)
+            } label: {
+                Label("自由选择文字", systemImage: "text.cursor")
+            }
+        }
+        if let onQuote = messageActions.onQuote {
+            Button {
+                onQuote(content)
+            } label: {
+                Label("引用到输入框", systemImage: "text.quote")
+            }
+        }
+        if let onAsk = messageActions.onAsk {
+            Button {
+                onAsk(content)
+            } label: {
+                Label("针对消息旁问", systemImage: "questionmark.circle")
+            }
+        }
+        Divider()
+        Button {
+            UIPasteboard.general.string = content
+            copied = true
+        } label: {
+            Label("复制全文", systemImage: "doc.on.doc")
+        }
+        if model.isTtsAvailable {
+            Button {
+                model.speak(content, turnId: turnId)
+            } label: {
+                Label("朗读内容", systemImage: "speaker.wave.2")
+            }
+        }
+        Button {
+            shareItem = ShareTextItem(text: content)
+        } label: {
+            Label("分享文本", systemImage: "square.and.arrow.up")
+        }
     }
 
     @ViewBuilder
@@ -712,8 +783,11 @@ struct LiveTurnView: View {
 }
 
 struct UserBubble: View {
+    @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
+    @Environment(\.messageActions) private var messageActions
     let text: String
+    @State private var shareItem: ShareTextItem?
 
     var body: some View {
         HStack {
@@ -721,7 +795,6 @@ struct UserBubble: View {
             Text(text)
                 .font(CodegTheme.body)
                 .foregroundStyle(palette.userBubbleText)
-                .textSelection(.enabled)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 10)
                 .background(
@@ -744,6 +817,84 @@ struct UserBubble: View {
                     )
                     .stroke(palette.border, lineWidth: 0.5)
                 )
+                .contextMenu {
+                    if let onSelectText = messageActions.onSelectText {
+                        Button {
+                            onSelectText(text)
+                        } label: {
+                            Label("自由选择文字", systemImage: "text.cursor")
+                        }
+                    }
+                    if let onQuote = messageActions.onQuote {
+                        Button {
+                            onQuote(text)
+                        } label: {
+                            Label("引用到输入框", systemImage: "text.quote")
+                        }
+                    }
+                    if let onAsk = messageActions.onAsk {
+                        Button {
+                            onAsk(text)
+                        } label: {
+                            Label("针对消息旁问", systemImage: "questionmark.circle")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        UIPasteboard.general.string = text
+                    } label: {
+                        Label("复制全文", systemImage: "doc.on.doc")
+                    }
+                    if model.isTtsAvailable {
+                        Button {
+                            model.speak(text, turnId: nil)
+                        } label: {
+                            Label("朗读内容", systemImage: "speaker.wave.2")
+                        }
+                    }
+                    Button {
+                        shareItem = ShareTextItem(text: text)
+                    } label: {
+                        Label("分享文本", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .sheet(item: $shareItem) { item in
+                    ShareActivitySheet(text: item.text)
+                }
+        }
+    }
+}
+
+/// Isolated leaf button observing `VoiceUIState` directly so TTS state toggles never re-render TurnView.
+private struct TurnSpeakButton: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    let turnId: String
+    let text: String
+    @ObservedObject var voiceUI: VoiceUIState
+
+    var body: some View {
+        let isThisTurnSpeaking = voiceUI.isSpeaking && voiceUI.speakingTurnId == turnId
+        if model.isTtsAvailable || isThisTurnSpeaking {
+            Button {
+                if isThisTurnSpeaking {
+                    model.stopSpeaking()
+                } else {
+                    model.speak(text, turnId: turnId)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isThisTurnSpeaking ? "stop.circle" : "speaker.wave.2")
+                    Text(isThisTurnSpeaking ? "停止朗读" : "朗读")
+                }
+                .font(CodegTheme.caption)
+                .foregroundStyle(isThisTurnSpeaking ? palette.accent : palette.textTertiary)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 32)
+                .background(isThisTurnSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
         }
     }
 }
@@ -1066,6 +1217,13 @@ struct BlockImage: View {
     let uri: String?
     @State private var showFullscreen = false
 
+    private static let decodedCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 48
+        cache.totalCostLimit = 40 * 1024 * 1024
+        return cache
+    }()
+
     init(data: String? = nil, rawData: Data? = nil, mimeType: String?, uri: String? = nil) {
         self.data = data
         self.rawData = rawData
@@ -1074,11 +1232,21 @@ struct BlockImage: View {
     }
 
     private var resolvedImage: UIImage? {
-        if let rawData, let image = UIImage(data: rawData) {
-            return image
+        if let rawData {
+            let key = "raw-\(rawData.count)-\(rawData.prefix(32).base64EncodedString())" as NSString
+            if let cached = Self.decodedCache.object(forKey: key) { return cached }
+            if let image = UIImage(data: rawData) {
+                Self.decodedCache.setObject(image, forKey: key)
+                return image
+            }
         }
-        if let raw = data, !raw.isEmpty, let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
-            return image
+        if let raw = data, !raw.isEmpty {
+            let key = "b64-\(raw.count)-\(raw.prefix(48))" as NSString
+            if let cached = Self.decodedCache.object(forKey: key) { return cached }
+            if let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
+                Self.decodedCache.setObject(image, forKey: key)
+                return image
+            }
         }
         return nil
     }

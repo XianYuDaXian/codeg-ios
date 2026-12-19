@@ -44,14 +44,16 @@ struct RootView: View {
 
     // Slide-over interactive drawer state (drag offset lives inside InteractiveDrawerHost for locked 120fps)
     @State private var drawerOpen = false
-    @State private var isAuxPanelOpen = false
+    // Non-publishing bridge so toggling the right aux panel never triggers RootView re-renders
+    @State private var auxBridge = AuxPanelBridge()
 
     private let drawerWidth: CGFloat = 316
 
     var body: some View {
         InteractiveDrawerHost(
             isOpen: $drawerOpen,
-            isEnabled: !model.servers.isEmpty && model.hasToken && !isAuxPanelOpen,
+            isEnabled: !model.servers.isEmpty && model.hasToken,
+            isAuxOpen: { auxBridge.isOpen },
             drawerWidth: drawerWidth,
             main: {
                 VStack(spacing: 0) {
@@ -240,7 +242,7 @@ struct RootView: View {
         } else {
             ChatView(
                 route: activeRoute,
-                isAuxPanelOpen: $isAuxPanelOpen,
+                auxBridge: auxBridge,
                 onOpenDrawer: { setDrawer(true) },
                 onNewChat: { startNewDraftChat() },
                 onSwitchDraftConfig: { agent, folderId in
@@ -292,6 +294,7 @@ struct RootView: View {
 private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
     @Binding var isOpen: Bool
     let isEnabled: Bool
+    let isAuxOpen: () -> Bool
     let drawerWidth: CGFloat
     let main: Main
     let drawer: Drawer
@@ -301,12 +304,14 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
     init(
         isOpen: Binding<Bool>,
         isEnabled: Bool,
+        isAuxOpen: @escaping () -> Bool,
         drawerWidth: CGFloat,
         @ViewBuilder main: () -> Main,
         @ViewBuilder drawer: () -> Drawer
     ) {
         self._isOpen = isOpen
         self.isEnabled = isEnabled
+        self.isAuxOpen = isAuxOpen
         self.drawerWidth = drawerWidth
         self.main = main()
         self.drawer = drawer()
@@ -356,7 +361,7 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 14, coordinateSpace: .local)
                 .onChanged { value in
-                    guard isEnabled else { return }
+                    guard isEnabled, !isAuxOpen() else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
                     guard abs(dx) > abs(dy) * 1.35 else { return }

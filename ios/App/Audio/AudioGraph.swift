@@ -9,8 +9,11 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     private var ttsPlayer: AVAudioPlayer?
     private let pump = PCMPump()
     private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+    private let hardwareQueue = DispatchQueue(label: "com.codeg.audio.hardware", qos: .userInitiated)
 
     private var activated = false
+    private var activeCategory: AVAudioSession.Category?
+    private var activeMode: AVAudioSession.Mode?
     private var capturing = false
     private var keepEngine = false
     private var playerPaused = false
@@ -54,6 +57,9 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
         mode: AVAudioSession.Mode,
         options: AVAudioSession.CategoryOptions
     ) throws {
+        if activated && activeCategory == category && activeMode == mode {
+            return
+        }
         do {
             try session.setCategory(category, mode: mode, options: options)
             try session.setActive(true)
@@ -65,6 +71,68 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
             try session.setActive(true)
         }
         activated = true
+        activeCategory = category
+        activeMode = mode
+    }
+
+    func activateAsync() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            hardwareQueue.async {
+                do {
+                    try self.activate()
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func startCaptureAsync() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            hardwareQueue.async {
+                do {
+                    try self.startCapture()
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func stopCaptureAsync() async -> Data? {
+        await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            hardwareQueue.async {
+                let tail = self.stopCapture()
+                cont.resume(returning: tail)
+            }
+        }
+    }
+
+    func playAsync(url: URL, token: Int) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            hardwareQueue.async {
+                do {
+                    try self.play(url: url, token: token)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func stopPlaybackAsync() {
+        hardwareQueue.async {
+            self.stopPlayback()
+        }
+    }
+
+    func shutdownAsync() {
+        hardwareQueue.async {
+            self.shutdown()
+        }
     }
 
     func activate() throws {
@@ -241,6 +309,9 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     func shutdown() {
         capturing = false
         keepEngine = false
+        activated = false
+        activeCategory = nil
+        activeMode = nil
         ttsPlayer?.delegate = nil
         ttsPlayer?.stop()
         ttsPlayer = nil

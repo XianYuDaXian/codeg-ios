@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct ComposerBar: View {
     @ObservedObject var session: ChatSession
+    @ObservedObject var voiceUI: VoiceUIState
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -84,7 +85,7 @@ struct ComposerBar: View {
 
             parameterStrip
 
-            if model.isRecording {
+            if voiceUI.isRecording {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
@@ -97,7 +98,15 @@ struct ComposerBar: View {
                 .padding(.horizontal, 4)
                 .onAppear { pulse = true }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: pulse)
-            } else if model.isPolishingSpeech {
+            } else if voiceUI.isStoppingSpeech {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini).tint(palette.accent)
+                    Text("正在完成语音转写…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 4)
+            } else if voiceUI.isPolishingSpeech {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini).tint(palette.accent)
                     Text("正在整理排版语音内容…")
@@ -107,7 +116,7 @@ struct ComposerBar: View {
                 .padding(.horizontal, 4)
             }
 
-            if let error = model.speechError, !error.isEmpty {
+            if let error = voiceUI.speechError, !error.isEmpty {
                 Button(error) { model.clearSpeechError() }
                     .font(CodegTheme.caption)
                     .foregroundStyle(palette.destructive)
@@ -213,9 +222,9 @@ struct ComposerBar: View {
                 loadingPhotos = false
             }
         }
-        .onChange(of: model.speechTranscript) { _, transcript in
+        .onChange(of: voiceUI.speechTranscript) { _, transcript in
             guard applySpeech else { return }
-            if model.isRecording || !transcript.isEmpty {
+            if voiceUI.isRecording || voiceUI.isStoppingSpeech || voiceUI.isPolishingSpeech || !transcript.isEmpty {
                 text = speechBase + transcript
             }
         }
@@ -527,8 +536,8 @@ struct ComposerBar: View {
 
     @ViewBuilder
     private var trailingButtons: some View {
-        if model.isSpeechInputAvailable || model.isRecording {
-            VoiceWaveformButton(isRecording: model.isRecording, action: toggleMic)
+        if model.isSpeechInputAvailable || voiceUI.isRecording {
+            VoiceWaveformButton(isRecording: voiceUI.isRecording, action: toggleMic)
         }
 
         if session.isPrompting {
@@ -703,7 +712,7 @@ struct ComposerBar: View {
         if action == "compose" {
             isInputFocused = true
         } else if action == "voice" {
-            if model.isSpeechInputAvailable && !model.isRecording {
+            if model.isSpeechInputAvailable && !voiceUI.isRecording {
                 toggleMic()
             }
         }
@@ -728,7 +737,7 @@ struct ComposerBar: View {
     }
 
     private func toggleMic() {
-        if model.isRecording {
+        if voiceUI.isRecording {
             model.stopSpeech()
         } else {
             speechBase = text
@@ -740,7 +749,7 @@ struct ComposerBar: View {
     private func send() {
         guard canSend else { return }
         applySpeech = false
-        if model.isRecording { model.stopSpeech() }
+        if voiceUI.isRecording { model.stopSpeech() }
         let body = trimmed
         let files = attachments
         text = ""
@@ -753,7 +762,7 @@ struct ComposerBar: View {
     private func sendInterjection() {
         guard canInterject else { return }
         applySpeech = false
-        if model.isRecording { model.stopSpeech() }
+        if voiceUI.isRecording { model.stopSpeech() }
         let body = trimmed
         let files = attachments
         text = ""

@@ -1,0 +1,614 @@
+import SwiftUI
+import UIKit
+
+// MARK: - File Link Parsing & Resolution
+
+struct FileLinkTarget: Identifiable, Equatable {
+    let id = UUID()
+    let rawURL: URL
+    let path: String
+    let lineStart: Int?
+    let lineEnd: Int?
+
+    var fileName: String {
+        let norm = path.replacingOccurrences(of: "\\", with: "/")
+        return (norm as NSString).lastPathComponent
+    }
+
+    var lineBadge: String? {
+        guard let start = lineStart else { return nil }
+        if let end = lineEnd, end > start {
+            return "L\(start)-L\(end)"
+        }
+        return "L\(start)"
+    }
+
+    /// Parses `file:///...`, local absolute paths, or relative workspace file links
+    /// (with optional `#L10`, `#L10-L25`, `#L10-25`, or `:10` suffixes).
+    static func parse(_ url: URL) -> FileLinkTarget? {
+        let scheme = url.scheme?.lowercased()
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "codeg" {
+            return nil
+        }
+
+        var rawPath: String
+        var fragment = url.fragment
+
+        if scheme == "file" {
+            // `url.path` on iOS decodes percent-escapes; Windows file:///C:/... arrives as "/C:/..."
+            rawPath = url.path
+            if rawPath.count >= 3,
+               rawPath.first == "/",
+               rawPath[rawPath.index(after: rawPath.startIndex)].isLetter,
+               rawPath[rawPath.index(rawPath.startIndex, offsetBy: 2)] == ":" {
+                rawPath = String(rawPath.dropFirst())
+            }
+        } else if scheme == nil || scheme == "" {
+            rawPath = url.path.removingPercentEncoding ?? url.path
+        } else if let s = scheme, s.count == 1, s.first?.isLetter == true {
+            // Bare Windows path parsed as single-letter scheme like "C:/Users/..."
+            let full = url.absoluteString.removingPercentEncoding ?? url.absoluteString
+            if let hashIdx = full.firstIndex(of: "#") {
+                rawPath = String(full[..<hashIdx])
+                fragment = String(full[full.index(after: hashIdx)...])
+            } else {
+                rawPath = full
+            }
+        } else {
+            return nil
+        }
+
+        rawPath = rawPath.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return nil }
+
+        var lineStart: Int? = nil
+        var lineEnd: Int? = nil
+
+        if let frag = fragment, !frag.isEmpty {
+            let parsed = parseLineRange(frag)
+            lineStart = parsed.0
+            lineEnd = parsed.1
+        } else if let colonRange = rawPath.range(of: #":(\d+)(?:-(\d+))?$"#, options: .regularExpression) {
+            let suffix = String(rawPath[colonRange]).dropFirst()
+            let parsed = parseLineRange(String(suffix))
+            lineStart = parsed.0
+            lineEnd = parsed.1
+            rawPath = String(rawPath[..<colonRange.lowerBound])
+        }
+
+        return FileLinkTarget(rawURL: url, path: rawPath, lineStart: lineStart, lineEnd: lineEnd)
+    }
+
+    private static func parseLineRange(_ raw: String) -> (Int?, Int?) {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "L", with: "")
+            .replacingOccurrences(of: "l", with: "")
+        let parts = cleaned.split(separator: "-")
+        guard let first = parts.first, let start = Int(first), start > 0 else { return (nil, nil) }
+        if parts.count >= 2, let end = Int(parts[1]), end >= start {
+            return (start, end)
+        }
+        return (start, nil)
+    }
+
+    /// Resolves into `(rootPath, relPath, isInsideWorkspace)` for Codeg's `read_file_preview` / `read_workspace_file_base64`.
+    func resolveForServer(workspaceRoot: String?) -> (rootPath: String, relPath: String, isInsideWorkspace: Bool)? {
+        let normPath = Self.normalizePath(path)
+        let isAbsolute = normPath.hasPrefix("/") || Self.isWindowsAbsolute(normPath)
+
+        if let root = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty {
+            let normRoot = Self.normalizePath(root).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let compareRoot = Self.isWindowsAbsolute(normRoot) ? normRoot.lowercased() : normRoot
+            let comparePath = Self.isWindowsAbsolute(normPath) ? normPath.lowercased() : normPath
+
+            if !isAbsolute {
+                let rel = normPath.hasPrefix("./") ? String(normPath.dropFirst(2)) : normPath
+                return (rootPath: root, relPath: rel, isInsideWorkspace: true)
+            }
+
+            if comparePath.hasPrefix(compareRoot + "/") {
+                let dropLen = normRoot.count + 1
+                let rel = String(normPath.dropFirst(dropLen))
+                if !rel.isEmpty {
+                    return (rootPath: root, relPath: rel, isInsideWorkspace: true)
+                }
+            }
+        }
+
+        // Outside active workspace (or chat mode without workspace): split into (parentDir, fileName)
+        guard isAbsolute else { return nil }
+        let ns = normPath as NSString
+        let dir = ns.deletingLastPathComponent
+        let file = ns.lastPathComponent
+        guard !dir.isEmpty, !file.isEmpty else { return nil }
+        return (rootPath: dir, relPath: file, isInsideWorkspace: false)
+    }
+
+    private static func normalizePath(_ p: String) -> String {
+        var s = p.replacingOccurrences(of: "\\", with: "/")
+        while s.contains("//") && !s.hasPrefix("//") {
+            s = s.replacingOccurrences(of: "//", with: "/")
+        }
+        return s
+    }
+
+    private static func isWindowsAbsolute(_ p: String) -> Bool {
+        p.count >= 2 && p.first?.isLetter == true && p[p.index(after: p.startIndex)] == ":"
+    }
+}
+
+// MARK: - Message Interaction Environment
+
+struct MessageInteractionActions {
+    var onQuote: ((String) -> Void)?
+    var onAsk: ((String) -> Void)?
+    var onSelectText: ((String) -> Void)?
+    var onOpenFile: ((FileLinkTarget) -> Void)?
+}
+
+private struct MessageInteractionActionsKey: EnvironmentKey {
+    static let defaultValue = MessageInteractionActions()
+}
+
+extension EnvironmentValues {
+    var messageActions: MessageInteractionActions {
+        get { self[MessageInteractionActionsKey.self] }
+        set { self[MessageInteractionActionsKey.self] = newValue }
+    }
+}
+
+// MARK: - Native Free Text Selection Tool + Codeg Action Bubble
+
+struct TextSelectionToolSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    let rawText: String
+    var onQuote: (String) -> Void
+    var onAskSubmit: (_ excerpt: String, _ question: String) -> Void
+
+    @State private var showRawMarkdown = false
+    @State private var selectedText = ""
+    @State private var isAsking = false
+    @State private var askQuestion = ""
+    @State private var toastMessage: String?
+    @State private var sharePayload: ShareTextItem?
+
+    private var displayText: String {
+        showRawMarkdown ? rawText : Self.readablePlainText(rawText)
+    }
+
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#)
+    private static let imageRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\([^\)]+\)"#)
+    private static let headingRegex = try? NSRegularExpression(pattern: #"(?m)^\s{0,3}#{1,6}\s+"#)
+    private static let fenceRegex = try? NSRegularExpression(pattern: #"(?m)^```[a-zA-Z0-9_-]*\s*$"#)
+
+    private static func readablePlainText(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        if let r = imageRegex {
+            text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "$1")
+        }
+        if let r = linkRegex {
+            text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "$1")
+        }
+        if let r = headingRegex {
+            text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+        if let r = fenceRegex {
+            text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+        text = text.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var effectiveTargetText: String {
+        let sel = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sel.isEmpty ? displayText : sel
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                // Status hint banner
+                HStack(spacing: 8) {
+                    Image(systemName: selectedText.isEmpty ? "text.cursor" : "selection.pin.in.out")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text(selectedText.isEmpty ? "长按任意文字并拖动蓝点自由选词，或直接操作全文" : "已选中 \(selectedText.count) 个字符")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if let toastMessage {
+                        Text(toastMessage)
+                            .font(CodegTheme.micro.weight(.semibold))
+                            .foregroundStyle(palette.success)
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(palette.surface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(palette.border).frame(height: 0.5)
+                }
+
+                // Real UIKit selectable text view with custom edit menu actions
+                SelectableTextViewRepresentable(
+                    text: displayText,
+                    textColor: UIColor(palette.text),
+                    tintColor: UIColor(palette.accent),
+                    isMonospace: showRawMarkdown,
+                    isTtsAvailable: model.isTtsAvailable,
+                    onSelectionChanged: { sel in
+                        selectedText = sel
+                    },
+                    onQuoteAction: { sel in
+                        performQuote(sel)
+                    },
+                    onAskAction: { sel in
+                        selectedText = sel
+                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                            isAsking = true
+                        }
+                    },
+                    onSpeakAction: { sel in
+                        performSpeak(sel)
+                    }
+                )
+                .background(palette.background)
+
+                // Floating Codeg Selection Action Bubble (mirrors web SelectionActionBubble)
+                selectionActionBar
+            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle("选择文字")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(showRawMarkdown ? "纯文本" : "源码") {
+                        showRawMarkdown.toggle()
+                        selectedText = ""
+                    }
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .font(.system(size: 15, weight: .semibold))
+                }
+            }
+            .sheet(item: $sharePayload) { item in
+                ShareActivitySheet(text: item.text)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var selectionActionBar: some View {
+        VStack(spacing: 8) {
+            if isAsking {
+                HStack(spacing: 8) {
+                    TextField("针对选中内容提问…", text: $askQuestion, axis: .vertical)
+                        .lineLimit(1...3)
+                        .font(.system(size: 14))
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            isAsking = false
+                            askQuestion = ""
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(palette.textSecondary)
+                            .frame(width: 34, height: 34)
+                            .background(palette.elevated, in: Circle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+
+                    let canSubmit = !askQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button {
+                        let q = askQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !q.isEmpty else { return }
+                        onAskSubmit(effectiveTargetText, q)
+                        dismiss()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(palette.sendForeground)
+                            .frame(width: 34, height: 34)
+                            .background(palette.accent, in: Circle())
+                            .opacity(canSubmit ? 1 : 0.35)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .disabled(!canSubmit)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        actionPill(icon: "doc.on.doc", title: selectedText.isEmpty ? "复制全文" : "复制") {
+                            UIPasteboard.general.string = effectiveTargetText
+                            flashToast("已复制")
+                        }
+                        actionPill(icon: "text.quote", title: "引用", accent: true) {
+                            performQuote(effectiveTargetText)
+                        }
+                        actionPill(icon: "questionmark.circle", title: "旁问", accent: true) {
+                            withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                                isAsking = true
+                            }
+                        }
+                        if model.isTtsAvailable {
+                            actionPill(icon: "speaker.wave.2", title: "朗读") {
+                                performSpeak(effectiveTargetText)
+                            }
+                        }
+                        actionPill(icon: "square.and.arrow.up", title: "分享") {
+                            sharePayload = ShareTextItem(text: effectiveTargetText)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+        .background(palette.surface)
+        .overlay(alignment: .top) {
+            Rectangle().fill(palette.border).frame(height: 0.5)
+        }
+    }
+
+    private func actionPill(icon: String, title: String, accent: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(accent ? palette.accent : palette.text)
+            .padding(.horizontal, 13)
+            .frame(height: 36)
+            .background(accent ? palette.accentSoft : palette.elevated, in: Capsule())
+            .overlay(Capsule().stroke(accent ? palette.accent.opacity(0.35) : palette.border, lineWidth: 0.6))
+        }
+        .buttonStyle(CodegButtonStyle())
+    }
+
+    private func performQuote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onQuote(trimmed)
+        dismiss()
+    }
+
+    private func performSpeak(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        model.speak(trimmed, turnId: nil)
+        flashToast("开始朗读")
+    }
+
+    private func flashToast(_ msg: String) {
+        withAnimation { toastMessage = msg }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            withAnimation {
+                if toastMessage == msg { toastMessage = nil }
+            }
+        }
+    }
+}
+
+struct ShareTextItem: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+struct ShareActivitySheet: UIViewControllerRepresentable {
+    let text: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Quick Quote Ask Sheet (Long-press -> 旁问)
+
+struct QuickQuoteAskSheet: View {
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    let excerpt: String
+    var onSubmit: (_ question: String) -> Void
+
+    @State private var question = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("引用内容", systemImage: "text.quote")
+                        .font(CodegTheme.micro.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                    Text(CodegPlainText.cleanSummary(excerpt, maxChars: 240))
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(4)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+
+                TextField("输入你想旁问的问题…", text: $question, axis: .vertical)
+                    .lineLimit(3...6)
+                    .focused($focused)
+                    .font(CodegTheme.body)
+                    .foregroundStyle(palette.text)
+                    .padding(12)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.borderStrong, lineWidth: 0.6))
+
+                Spacer()
+            }
+            .padding(16)
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle("针对消息旁问")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送") {
+                        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !q.isEmpty else { return }
+                        onSubmit(q)
+                        dismiss()
+                    }
+                    .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - Selectable UITextView with Custom iOS Edit Menu
+
+private final class CodegSelectableTextView: UITextView {
+    var isTtsAvailable = false
+    var onQuoteSelection: ((String) -> Void)?
+    var onAskSelection: ((String) -> Void)?
+    var onSpeakSelection: ((String) -> Void)?
+
+    private var currentSelectedString: String {
+        guard let range = selectedTextRange, let s = text(in: range) else { return "" }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    override func editMenu(for textRange: UITextRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        let selected = (text(in: textRange) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selected.isEmpty else { return UIMenu(children: suggestedActions) }
+
+        var custom: [UIAction] = [
+            UIAction(title: "引用", image: UIImage(systemName: "text.quote")) { [weak self] _ in
+                self?.onQuoteSelection?(selected)
+            },
+            UIAction(title: "旁问", image: UIImage(systemName: "questionmark.circle")) { [weak self] _ in
+                self?.onAskSelection?(selected)
+            },
+        ]
+        if isTtsAvailable {
+            custom.append(
+                UIAction(title: "朗读", image: UIImage(systemName: "speaker.wave.2")) { [weak self] _ in
+                    self?.onSpeakSelection?(selected)
+                }
+            )
+        }
+        return UIMenu(children: custom + suggestedActions)
+    }
+}
+
+private struct SelectableTextViewRepresentable: UIViewRepresentable {
+    let text: String
+    let textColor: UIColor
+    let tintColor: UIColor
+    let isMonospace: Bool
+    let isTtsAvailable: Bool
+    let onSelectionChanged: (String) -> Void
+    let onQuoteAction: (String) -> Void
+    let onAskAction: (String) -> Void
+    let onSpeakAction: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelectionChanged: onSelectionChanged)
+    }
+
+    func makeUIView(context: Context) -> CodegSelectableTextView {
+        let tv = CodegSelectableTextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = true
+        tv.backgroundColor = .clear
+        tv.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 24, right: 16)
+        tv.alwaysBounceVertical = true
+        tv.delegate = context.coordinator
+        applyStyle(to: tv)
+        return tv
+    }
+
+    func updateUIView(_ tv: CodegSelectableTextView, context: Context) {
+        context.coordinator.onSelectionChanged = onSelectionChanged
+        tv.isTtsAvailable = isTtsAvailable
+        tv.onQuoteSelection = onQuoteAction
+        tv.onAskSelection = onAskAction
+        tv.onSpeakSelection = onSpeakAction
+        if tv.text != text {
+            tv.text = text
+        }
+        applyStyle(to: tv)
+    }
+
+    private func applyStyle(to tv: CodegSelectableTextView) {
+        tv.tintColor = tintColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 6
+        let font: UIFont = isMonospace
+            ? .monospacedSystemFont(ofSize: 13.5, weight: .regular)
+            : .systemFont(ofSize: 16, weight: .regular)
+        let selectedRange = tv.selectedRange
+        tv.typingAttributes = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: paragraph,
+        ]
+        tv.attributedText = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraph,
+            ]
+        )
+        if selectedRange.location + selectedRange.length <= (text as NSString).length {
+            tv.selectedRange = selectedRange
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onSelectionChanged: (String) -> Void
+
+        init(onSelectionChanged: @escaping (String) -> Void) {
+            self.onSelectionChanged = onSelectionChanged
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let range = textView.selectedTextRange, let sel = textView.text(in: range) else {
+                onSelectionChanged("")
+                return
+            }
+            onSelectionChanged(sel)
+        }
+    }
+}
