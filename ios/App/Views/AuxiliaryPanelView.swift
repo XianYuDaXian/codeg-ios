@@ -838,7 +838,7 @@ struct AuxiliaryPanelView: View {
         guard let client = model.apiClient, !currentDirPath.isEmpty else { return }
         loadingFiles = true
         defer { loadingFiles = false }
-        if let list = try? await client.listDirectoryWithFiles(path: currentDirPath) {
+        if let list = try? await client.listWorkspaceFiles(path: currentDirPath) {
             dirEntries = list.sorted { lhs, rhs in
                 let lDir = lhs.kind == "dir" || lhs.kind == "directory"
                 let rDir = rhs.kind == "dir" || rhs.kind == "directory"
