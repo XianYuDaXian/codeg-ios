@@ -396,6 +396,7 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
         }
         let files = FileCoordinator(emit: emit)
         files.presenter = self
+        files.bind(modulePayload())
         files.onCredential = audio.onCredential
         files.onImportTarget = { [weak self] target, staged in
             Task { @MainActor in
@@ -442,7 +443,10 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
         web.allowsBackForwardNavigationGestures = false
         web.navigationDelegate = self
         web.uiDelegate = self
+        #if DEBUG
         web.isInspectable = true
+        #endif
+        web.allowsLinkPreview = false
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(web)
@@ -898,6 +902,13 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
             return
         }
         let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+        if navigationAction.targetFrame?.isMainFrame == true,
+           let url = navigationAction.request.url, (scheme == "http" || scheme == "https"),
+           !originsMatch(url, context.baseURL) || url.path.hasPrefix("/api/") {
+            decisionHandler(.cancel)
+            if navigationAction.navigationType == .linkActivated { UIApplication.shared.open(url) }
+            return
+        }
         if scheme == "javascript" {
             decisionHandler(.cancel)
             return

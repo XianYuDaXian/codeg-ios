@@ -33,7 +33,7 @@ enum Bridge {
         hello, speechStart, speechStop, speechCancel, speechDelta, speechFinal,
         ttsPlay, ttsPause, ttsResume, ttsStop, ttsState, sidebarOpen, auxOpen,
         shareText, filesPick, filesList, filesImport, filesAck, filesPreview,
-        activityUpdate, sessionOpen, menuShow, menuResult, error,
+        activityUpdate, "activity.configure", "files.items", "files.imported", "files.session", sessionOpen, menuShow, menuResult, error,
     ]
     static let uploadBytes = 20 * 1024 * 1024
     static let previewBytes = 200 * 1024 * 1024
@@ -125,7 +125,7 @@ func dispatchScript(type: String, id: String, payload: [String: Any]) -> String?
     guard let data = try? JSONSerialization.data(withJSONObject: detail),
           JSONSerialization.isValidJSONObject(detail) else { return nil }
     let encoded = data.base64EncodedString()
-    return "window.dispatchEvent(new CustomEvent('codeg:native',{detail:JSON.parse(atob('\(encoded)'))}))"
+    return "window.dispatchEvent(new CustomEvent('codeg:native',{detail:JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('\(encoded)'), c => c.charCodeAt(0))))}))"
 }
 
 func normalizeBaseURL(_ raw: String) -> String? {
@@ -154,7 +154,7 @@ func normalizeSpeechURL(_ raw: String) -> String? {
     if text.isEmpty { return "" }
     guard let parts = URLComponents(string: text),
           let scheme = parts.scheme?.lowercased(),
-          ["ws", "wss", "http", "https"].contains(scheme),
+          ["ws", "wss"].contains(scheme),
           let host = parts.host, !host.isEmpty,
           parts.user == nil, parts.password == nil else { return nil }
     return parts.url?.absoluteString

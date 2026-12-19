@@ -268,6 +268,12 @@ private struct ServerEditor: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Toggle("常用，排在前面", isOn: $pinned)
+                if let serverId {
+                    LabeledContent("Server ID") {
+                        Text(serverId.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Button("复制服务器 ID") { UIPasteboard.general.string = serverId.uuidString }
+                }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
                 if !status.isEmpty { Text(status).font(.footnote) }
                 Button("测试连接") {

@@ -7,11 +7,6 @@ import UniformTypeIdentifiers
 
 /// `NativeEmit` is declared by the app shell. Events: `files.items`, `files.imported`, `error`.
 @MainActor
-enum FileBridge {
-    static weak var current: FileCoordinator?
-}
-
-@MainActor
 final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate, UIAdaptivePresentationControllerDelegate {
     private let emit: NativeEmit
     weak var presenter: UIViewController?
@@ -21,13 +16,16 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     var onImportTarget: ((UUID, StagedPayload) -> Void)?
     var sessionLabel: String?
 
+    private var currentServer: String?
+
     func bind(_ payload: [String: Any]) {
-        _ = payload
+        currentServer = payload["serverId"] as? String
+        ServerDirectory.setActiveServer(currentServer)
     }
 
     /// Accepts a file the shell already copied while switching servers.
     func receiveStaged(_ staged: StagedPayload) {
-        guard let server = ServerDirectory.load().activeServerId else { return }
+        guard let server = currentServer else { return }
         do {
             _ = try InboxStore.commit(staged, serverId: server, sessionId: nil)
             emitItems("open")
@@ -59,6 +57,10 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
 
     func handle(_ type: String, id: String, payload: [String: Any]) {
         switch type {
+        case "files.session":
+            guard let server = currentServer, let session = payload["sessionId"] as? String else { return }
+            sessionLabel = session
+            ServerDirectory.remember(sessionID: session, name: session, serverID: server)
         case "files.list":
             _ = try? pin(payload)
             emitItems(id)
@@ -343,7 +345,6 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     }
 
     private func importItem(_ id: String, _ payload: [String: Any], token: UInt) async {
-        var itemID = ""
         do {
             let bound = try pin(payload)
             if let tokenText = payload["token"] as? String {
@@ -352,7 +353,6 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
             guard let rawID = payload["itemId"] as? String, CodegNames.isItemID(rawID) else {
                 throw FileFlowError(message: "缺少文件编号")
             }
-            itemID = rawID
             guard !importing.contains(rawID) else {
                 throw FileFlowError(message: "该文件正在导入")
             }
@@ -462,7 +462,7 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
                 try self.presentLocal(file, title: file.lastPathComponent)
             } catch {
                 guard token == self.generation else { return }
-                self.fail(id, error)
+                self.fail(id, error, requestType: "files.preview")
             }
         }
     }
@@ -807,7 +807,10 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     }
 
     private func emitItems(_ id: String) {
-        let items = InboxStore.list().map { item -> [String: Any] in
+        guard let currentServer else { return }
+        let items = InboxStore.list().filter { item in
+            item.serverId.map { CodegNames.sameID($0, currentServer) } ?? true
+        }.map { item -> [String: Any] in
             var row: [String: Any] = [
                 "id": item.id,
                 "name": item.name,
@@ -820,14 +823,14 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         emit("files.items", id, ["items": items])
     }
 
-    private func fail(_ id: String, _ error: Error) {
+    private func fail(_ id: String, _ error: Error, requestType: String = "files") {
         let text: String
         if let flow = error as? FileFlowError {
             text = flow.message
         } else {
             text = "无法完成文件操作"
         }
-        emit("error", id, ["message": text])
+        emit("error", id, ["message": text, "requestType": requestType])
     }
 
     private func host() throws -> UIViewController {

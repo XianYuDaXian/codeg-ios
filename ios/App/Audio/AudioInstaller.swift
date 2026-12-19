@@ -9,11 +9,9 @@ enum AudioInstaller {
         guard !installed else { return }
         installed = true
         AudioBridge.engine = { type, id, payload in
-            Task { @MainActor in
-                guard let host = AudioBridge.current, !host.isRetired else { return }
-                let engine = EngineBox.shared.engine(for: host)
-                engine.handle(type, id: id, payload: payload)
-            }
+            guard let host = AudioBridge.current, !host.isRetired,
+                  payload["serverId"] as? String == host.context.serverId else { return }
+            EngineBox.shared.engine(for: host).handle(type, id: id, payload: payload)
         }
     }
 

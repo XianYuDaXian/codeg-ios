@@ -50,6 +50,7 @@ final class AudioGraph {
     }
 
     func activate() throws {
+        guard !activated else { return }
         try session.setCategory(.playAndRecord, mode: echoControl ? .voiceChat : .default, options: options)
         try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
@@ -78,6 +79,7 @@ final class AudioGraph {
     }
 
     /// Stops the microphone tap and returns a short tail frame. Playback is left running.
+    @discardableResult
     func stopCapture() -> Data? {
         guard capturing else { return pump.flush() }
         engine.inputNode.removeTap(onBus: 0)
