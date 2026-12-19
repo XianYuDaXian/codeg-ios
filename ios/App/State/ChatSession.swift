@@ -321,7 +321,7 @@ final class ChatSession: ObservableObject {
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
         if blocks.isEmpty { return }
         let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let optimisticImages: [PendingUserImage] = attachments.compactMap { att in
+        let optimisticImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
@@ -411,7 +411,7 @@ final class ChatSession: ObservableObject {
             return
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
-        let feedbackImages: [PendingUserImage] = attachments.compactMap { att in
+        let feedbackImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
