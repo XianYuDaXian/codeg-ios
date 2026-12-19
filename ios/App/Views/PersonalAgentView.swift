@@ -1932,116 +1932,15 @@ struct NewPersonalBotSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    VStack(spacing: 10) {
-                        PersonalAgentAvatarView(
-                            avatar: PABotAvatar(kind: "face", color: "sky"),
-                            name: name.isEmpty ? "新助手" : name,
-                            isPrimary: false,
-                            size: 64
-                        )
-                        Text("创建专属个人助手")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(palette.text)
-                        Text("每个助手拥有独立的工作区、记忆、例程与对话时间线，随时发话、后台静默处理。")
-                            .font(CodegTheme.caption)
-                            .foregroundStyle(palette.textSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.top, 8)
-
-                    VStack(alignment: .leading, spacing: 14) {
-                        fieldSection("助手名称") {
-                            TextField("例如：代码审查助手、日报助手", text: $name)
-                                .font(.system(size: 15))
-                                .foregroundStyle(palette.text)
-                                .padding(.horizontal, 12)
-                                .frame(height: 44)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-                        }
-
-                        fieldSection("职责 / 人设描述（可选）") {
-                            TextEditor(text: $persona)
-                                .font(.system(size: 14))
-                                .foregroundStyle(palette.text)
-                                .scrollContentBackground(.hidden)
-                                .frame(minHeight: 88)
-                                .padding(10)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-                        }
-
-                        fieldSection("执行引擎") {
-                            VStack(spacing: 8) {
-                                engineOption(
-                                    title: "与主助手相同（推荐）",
-                                    subtitle: "自动继承主个人助手的模型与底层引擎配置",
-                                    selected: useSameAsBrain
-                                ) {
-                                    useSameAsBrain = true
-                                }
-
-                                engineOption(
-                                    title: "自定义智能体",
-                                    subtitle: "为该助手指定独立的底层智能体",
-                                    selected: !useSameAsBrain
-                                ) {
-                                    useSameAsBrain = false
-                                    if let first = enabledAgents.first {
-                                        customAgentType = first.agentType
-                                    }
-                                }
-
-                                if !useSameAsBrain && !enabledAgents.isEmpty {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 8) {
-                                            ForEach(enabledAgents) { agent in
-                                                let picked = customAgentType == agent.agentType
-                                                Button {
-                                                    customAgentType = agent.agentType
-                                                } label: {
-                                                    Text(agent.displayName)
-                                                        .font(CodegTheme.caption.weight(picked ? .semibold : .medium))
-                                                        .foregroundStyle(picked ? palette.accentForeground : palette.text)
-                                                        .padding(.horizontal, 12)
-                                                        .frame(height: 32)
-                                                        .background(picked ? palette.accent : palette.elevated, in: Capsule())
-                                                        .overlay(Capsule().stroke(picked ? Color.clear : palette.border, lineWidth: 0.5))
-                                                }
-                                                .buttonStyle(CodegButtonStyle())
-                                            }
-                                        }
-                                    }
-                                    .padding(.top, 2)
-                                }
-                            }
-                        }
-                    }
-
+                    heroHeader
+                    formFields
                     if let error {
                         Text(error)
                             .font(CodegTheme.caption)
                             .foregroundStyle(palette.destructive)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-
-                    Button {
-                        Task { await createNow() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if creating {
-                                ProgressView().controlSize(.small).tint(palette.accentForeground)
-                            }
-                            Text(creating ? "正在创建…" : "创建并进入对话")
-                                .font(.system(size: 15.5, weight: .semibold))
-                        }
-                        .foregroundStyle(palette.accentForeground)
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(palette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(CodegButtonStyle())
-                    .disabled(creating || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+                    createButton
                 }
                 .padding(16)
             }
@@ -2056,6 +1955,125 @@ struct NewPersonalBotSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+
+    private var heroHeader: some View {
+        VStack(spacing: 10) {
+            PersonalAgentAvatarView(
+                avatar: PABotAvatar(kind: "face", color: "sky"),
+                name: name.isEmpty ? "新助手" : name,
+                isPrimary: false,
+                size: 64
+            )
+            Text("创建专属个人助手")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(palette.text)
+            Text("每个助手拥有独立的工作区、记忆、例程与对话时间线，随时发话、后台静默处理。")
+                .font(CodegTheme.caption)
+                .foregroundStyle(palette.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.top, 8)
+    }
+
+    private var formFields: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            fieldSection("助手名称") {
+                TextField("例如：代码审查助手、日报助手", text: $name)
+                    .font(.system(size: 15))
+                    .foregroundStyle(palette.text)
+                    .padding(.horizontal, 12)
+                    .frame(height: 44)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+            }
+
+            fieldSection("职责 / 人设描述（可选）") {
+                TextEditor(text: $persona)
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.text)
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 88)
+                    .padding(10)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+            }
+
+            fieldSection("执行引擎") {
+                engineSelector
+            }
+        }
+    }
+
+    private var engineSelector: some View {
+        VStack(spacing: 8) {
+            engineOption(
+                title: "与主助手相同（推荐）",
+                subtitle: "自动继承主个人助手的模型与底层引擎配置",
+                selected: useSameAsBrain
+            ) {
+                useSameAsBrain = true
+            }
+
+            engineOption(
+                title: "自定义智能体",
+                subtitle: "为该助手指定独立的底层智能体",
+                selected: !useSameAsBrain
+            ) {
+                useSameAsBrain = false
+                if let first = enabledAgents.first {
+                    customAgentType = first.agentType
+                }
+            }
+
+            if !useSameAsBrain && !enabledAgents.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(enabledAgents) { agent in
+                            agentChip(agent)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func agentChip(_ agent: AcpAgentInfo) -> some View {
+        let picked = customAgentType == agent.agentType
+        return Button {
+            customAgentType = agent.agentType
+        } label: {
+            Text(agent.displayName)
+                .font(CodegTheme.caption.weight(picked ? .semibold : .medium))
+                .foregroundStyle(picked ? palette.accentForeground : palette.text)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(picked ? palette.accent : palette.elevated, in: Capsule())
+                .overlay(Capsule().stroke(picked ? Color.clear : palette.border, lineWidth: 0.5))
+        }
+        .buttonStyle(CodegButtonStyle())
+    }
+
+    private var createButton: some View {
+        let isEmptyName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Button {
+            Task { await createNow() }
+        } label: {
+            HStack(spacing: 8) {
+                if creating {
+                    ProgressView().controlSize(.small).tint(palette.accentForeground)
+                }
+                Text(creating ? "正在创建…" : "创建并进入对话")
+                    .font(.system(size: 15.5, weight: .semibold))
+            }
+            .foregroundStyle(palette.accentForeground)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(palette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(CodegButtonStyle())
+        .disabled(creating || isEmptyName)
+        .opacity(isEmptyName ? 0.5 : 1)
     }
 
     private func fieldSection<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {

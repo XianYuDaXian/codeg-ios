@@ -110,14 +110,14 @@ final class CodegClient {
         try await call("list_all_folder_details")
     }
 
-    func listAllConversations(search: String? = nil) async throws -> [DbConversationSummary] {
+    func listAllConversations(search: String? = nil, searchMessages: Bool = false) async throws -> [DbConversationSummary] {
         var args: [String: Any] = [
             "folderIds": NSNull(),
             "agentType": NSNull(),
             "sortBy": NSNull(),
             "status": NSNull(),
             "includeChildren": NSNull(),
-            "searchMessages": NSNull(),
+            "searchMessages": searchMessages ? true : NSNull(),
         ]
         if let search, !search.isEmpty {
             args["search"] = search

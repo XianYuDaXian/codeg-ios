@@ -41,6 +41,9 @@ struct SidebarDrawerView: View {
     @State private var renameDraft = ""
     @State private var detailAssistant: AssistantInfo?
     @State private var showServerMenu = false
+    @State private var remoteSearchResults: [DbConversationSummary]? = nil
+    @State private var isSearchingContent = false
+    @State private var contentSearchTask: Task<Void, Never>?
 
     // Cached derived lists (recomputed only when underlying data/filter changes — zero work during 120fps drag)
     @State private var cachedFolderNames: [Int: String] = [:]
@@ -87,7 +90,11 @@ struct SidebarDrawerView: View {
                 .ignoresSafeArea()
         }
         .onAppear { rebuildCache() }
-        .onChange(of: query) { _, _ in rebuildCache() }
+        .onChange(of: query) { _, next in
+            rebuildCache()
+            scheduleContentSearch(next)
+        }
+        .onChange(of: remoteSearchResults) { _, _ in rebuildCache() }
         .onChange(of: recentFilter) { _, _ in rebuildCache() }
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
         .onChange(of: model.conversations) { _, _ in rebuildCache() }
@@ -175,11 +182,17 @@ struct SidebarDrawerView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(palette.textTertiary)
-                TextField("搜索会话或项目", text: $query)
+                TextField("搜索会话标题或内容", text: $query)
                     .font(.system(size: 14))
                     .foregroundStyle(palette.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                if isSearchingContent {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(palette.accent)
+                        .scaleEffect(0.8)
+                }
                 if !query.isEmpty {
                     Button {
                         query = ""
@@ -766,7 +779,13 @@ struct SidebarDrawerView: View {
                         .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(palette.text)
                         .lineLimit(1)
-                    if showFolderHint && !folderLabel.isEmpty {
+                    if let snippet = conversation.searchSnippet?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !snippet.isEmpty, !query.isEmpty {
+                        Text(snippet)
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.accent.opacity(0.9))
+                            .lineLimit(2)
+                    } else if showFolderHint && !folderLabel.isEmpty {
                         Text(folderLabel)
                             .font(CodegTheme.micro)
                             .foregroundStyle(palette.textTertiary)
@@ -1159,7 +1178,25 @@ struct SidebarDrawerView: View {
             return t.contains(needle) || a.contains(needle) || fn.contains(needle)
         }
 
-        let filteredAll = model.conversations.filter(matchesQuery)
+        let filteredAll: [DbConversationSummary]
+        if !needle.isEmpty, let remote = remoteSearchResults {
+            // Merge server full-text content hits (with `searchSnippet`) with instant local title/folder matches
+            var seenIds = Set<Int>()
+            var merged: [DbConversationSummary] = []
+            for item in remote {
+                if seenIds.insert(item.id).inserted {
+                    merged.append(item)
+                }
+            }
+            for item in model.conversations where matchesQuery(item) {
+                if seenIds.insert(item.id).inserted {
+                    merged.append(item)
+                }
+            }
+            filteredAll = merged
+        } else {
+            filteredAll = model.conversations.filter(matchesQuery)
+        }
         cachedPinned = filteredAll.filter { $0.pinnedAt != nil }
         cachedChats = filteredAll.filter { chatIds.contains($0.folderId) }
 
@@ -1241,6 +1278,38 @@ struct SidebarDrawerView: View {
             groups.append(RecentGroup(id: "earlier", title: "更早", icon: "archivebox", items: earlier))
         }
         cachedRecentGroups = groups
+    }
+
+    private func scheduleContentSearch(_ rawQuery: String) {
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            isSearchingContent = false
+            remoteSearchResults = nil
+            return
+        }
+        guard let client = model.apiClient else {
+            isSearchingContent = false
+            return
+        }
+        isSearchingContent = true
+        contentSearchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            do {
+                let hits = try await client.listAllConversations(search: trimmed, searchMessages: true)
+                guard !Task.isCancelled else { return }
+                if query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                    remoteSearchResults = hits
+                    isSearchingContent = false
+                }
+            } catch {
+                if !Task.isCancelled {
+                    isSearchingContent = false
+                }
+            }
+        }
     }
 
     private func displayTitle(_ conversation: DbConversationSummary) -> String {

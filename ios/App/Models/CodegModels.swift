@@ -58,10 +58,11 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let updatedAt: String?
     let pinnedAt: String?
     let parentId: Int?
+    let searchSnippet: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, folderId, title, agentType, status, kind, model, gitBranch
-        case externalId, messageCount, createdAt, updatedAt, pinnedAt, parentId
+        case externalId, messageCount, createdAt, updatedAt, pinnedAt, parentId, searchSnippet
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +81,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
         updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
         pinnedAt = try container.decodeIfPresent(String.self, forKey: .pinnedAt)
         parentId = try container.decodeIfPresent(Int.self, forKey: .parentId)
+        searchSnippet = try container.decodeIfPresent(String.self, forKey: .searchSnippet)
     }
 }
 
