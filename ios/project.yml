@@ -41,10 +41,6 @@ targets:
           - "**/.gitkeep"
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
-    info:
-      path: App/Info.plist
-    entitlements:
-      path: Supporting/AppGroup.entitlements
     dependencies:
       - target: CodegShare
         embed: true
@@ -73,10 +69,6 @@ targets:
           - "**/.gitkeep"
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
-    info:
-      path: Share/Info.plist
-    entitlements:
-      path: Supporting/AppGroup.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.share
@@ -99,10 +91,6 @@ targets:
           - "**/.gitkeep"
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
-    info:
-      path: Widget/Info.plist
-    entitlements:
-      path: Supporting/AppGroup.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.widget

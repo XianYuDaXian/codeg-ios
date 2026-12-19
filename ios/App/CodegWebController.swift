@@ -67,7 +67,7 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
     init() {
         super.init(nibName: nil, bundle: nil)
         nativeEmit = { [weak self] type, id, payload in
-            self?.deliver(type, id: id, payload: payload)
+            self?.deliver(type, id, payload)
         }
         proxy.owner = self
     }

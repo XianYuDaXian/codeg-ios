@@ -7,9 +7,34 @@ import UniformTypeIdentifiers
 
 /// `NativeEmit` is declared by the app shell. Events: `files.items`, `files.imported`, `error`.
 @MainActor
+enum FileBridge {
+    static weak var current: FileCoordinator?
+}
+
+@MainActor
 final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate, UIAdaptivePresentationControllerDelegate {
     private let emit: NativeEmit
     weak var presenter: UIViewController?
+    /// Shell stores the latest upload token against this server. Tokens are not persisted by the inbox.
+    var onCredential: ((String, String) -> Void)?
+    /// Fired only when Open In should move a staged file to another configured server.
+    var onImportTarget: ((UUID, URL) -> Void)?
+    var sessionLabel: String?
+
+    func bind(_ payload: [String: Any]) {
+        _ = payload
+    }
+
+    /// Accepts a file the shell already copied while switching servers.
+    func receiveStaged(_ url: URL) {
+        open(url)
+    }
+
+    static func deleteInbox(_ id: UUID) {
+        for item in InboxStore.list() where CodegNames.sameID(item.serverId ?? "", id.uuidString) {
+            try? InboxStore.remove(item.id)
+        }
+    }
 
     private var generation: UInt = 0
     private var pins: [String: CodegOrigin] = [:]
@@ -41,8 +66,6 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
             acknowledge(id, payload)
         case "files.preview":
             startPreview(id, payload)
-        case "share.text":
-            shareText(id, payload)
         default:
             break
         }
@@ -69,13 +92,25 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
             emitItems("open")
             return
         }
-        let serverID = ServerDirectory.load().activeServerId
         let token = generation
         Task { @MainActor in
             guard token == self.generation else { return }
             do {
                 let staged = try await CodegStaging.stageFile(url, suggestedName: url.lastPathComponent, uti: nil)
                 guard token == self.generation else { return }
+                let serverID = ServerDirectory.load().activeServerId
+                if let serverID, ServerDirectory.load().servers.count > 1 {
+                    let target = await self.confirmOpenTarget(fileName: staged.name, serverID: serverID)
+                    guard token == self.generation else { return }
+                    if let target, !CodegNames.sameID(target, serverID) {
+                        let held = try self.holdForSwitch(staged)
+                        if let uuid = UUID(uuidString: target) {
+                            self.onImportTarget?(uuid, held)
+                        }
+                        return
+                    }
+                    if target == nil { return }
+                }
                 _ = try InboxStore.commit(staged, serverId: serverID, sessionId: nil)
                 self.emitItems("open")
             } catch {
@@ -83,6 +118,50 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
                 self.fail("open", error)
             }
         }
+    }
+
+    private func confirmOpenTarget(fileName: String, serverID: String) async -> String? {
+        let servers = ServerDirectory.load().servers
+        guard servers.count > 1, let host = try? host() else { return serverID }
+        let name = servers.first { CodegNames.sameID($0.id, serverID) }?.name ?? serverID
+        let session = sessionLabel.map { "会话 \($0)。" } ?? "还没有记下会话。"
+        return await withCheckedContinuation { continuation in
+            let once = Once()
+            let alert = UIAlertController(title: "导入到「\(name)」？", message: "\(session)\n\(fileName)", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "导入", style: .default) { _ in
+                once.run { continuation.resume(returning: serverID) }
+            })
+            alert.addAction(UIAlertAction(title: "其他服务器", style: .default) { [weak self] _ in
+                self?.presentOtherServer(from: host, servers: servers) { selected in
+                    once.run { continuation.resume(returning: selected) }
+                }
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                once.run { continuation.resume(returning: nil) }
+            })
+            host.present(alert, animated: true)
+        }
+    }
+
+    private func presentOtherServer(from host: UIViewController, servers: [CachedServer], done: @escaping (String?) -> Void) {
+        let sheet = UIAlertController(title: "选择服务器", message: nil, preferredStyle: .actionSheet)
+        for server in servers {
+            sheet.addAction(UIAlertAction(title: server.name, style: .default) { _ in
+                done(server.id)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in done(nil) })
+        configurePopover(sheet, on: host)
+        host.present(sheet, animated: true)
+    }
+
+    private func holdForSwitch(_ staged: StagedPayload) throws -> URL {
+        guard let source = staged.fileURL else {
+            throw FileFlowError(message: "文件内容丢失")
+        }
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-hold-\(UUID().uuidString)")
+        try FileManager.default.moveItem(at: source, to: dest)
+        return dest
     }
 
     func activate() {
@@ -270,6 +349,9 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         var itemID = ""
         do {
             let bound = try pin(payload)
+            if let tokenText = payload["token"] as? String {
+                onCredential?(bound.serverID, tokenText)
+            }
             guard let rawID = payload["itemId"] as? String, CodegNames.isItemID(rawID) else {
                 throw FileFlowError(message: "缺少文件编号")
             }
@@ -362,6 +444,9 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         Task { @MainActor in
             do {
                 let bound = try self.pin(payload)
+                if let tokenText = payload["token"] as? String {
+                    self.onCredential?(bound.serverID, tokenText)
+                }
                 guard let path = payload["path"] as? String, !path.isEmpty, path.count <= 4096,
                       !path.contains("\n"), !path.contains("\r"), !path.contains("\0")
                 else {
@@ -426,27 +511,6 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         } catch {
             try? FileManager.default.removeItem(at: partial)
             throw error
-        }
-    }
-
-    private func shareText(_ id: String, _ payload: [String: Any]) {
-        do {
-            guard let text = payload["text"] as? String else {
-                throw FileFlowError(message: "没有可分享的文本")
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                throw FileFlowError(message: "没有可分享的文本")
-            }
-            guard trimmed.utf8.count <= 100_000 else {
-                throw FileFlowError(message: "文本过长")
-            }
-            let host = try host()
-            let controller = UIActivityViewController(activityItems: [trimmed], applicationActivities: nil)
-            configurePopover(controller, on: host)
-            host.present(controller, animated: true)
-        } catch {
-            fail(id, error)
         }
     }
 
@@ -788,6 +852,19 @@ private enum PreviewKind {
             "public.spreadsheet",
         ]
         return names.contains(type.identifier) || names.contains { type.conforms(to: UTType($0) ?? .data) }
+    }
+}
+
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let should = !done
+        done = true
+        lock.unlock()
+        if should { body() }
     }
 }
 

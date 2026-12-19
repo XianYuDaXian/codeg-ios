@@ -41,6 +41,7 @@ ensure_xcodegen() {
   mkdir -p "$IOS/build/tools"
   if [[ ! -x "$dest/xcodegen/bin/xcodegen" ]]; then
     curl -fsSL -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+    echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $zip" | shasum -a 256 -c -
     rm -rf "$dest"
     mkdir -p "$dest"
     unzip -q "$zip" -d "$dest"
@@ -60,42 +61,10 @@ ensure_xcodegen() {
 }
 
 pick_simulator() {
-  python3 - "$PROJECT" "$SCHEME" <<'PY'
-import re
-import subprocess
-import sys
-
-project, scheme = sys.argv[1], sys.argv[2]
-out = subprocess.check_output(
-    ["xcodebuild", "-project", project, "-scheme", scheme, "-showdestinations"],
-    text=True,
-    stderr=subprocess.STDOUT,
-)
-
-def version(value):
-    return tuple(int(part) if part.isdigit() else 0 for part in value.split("."))
-
-found = []
-for line in out.splitlines():
-    if "platform:iOS Simulator" not in line or "name:iPhone" not in line:
-        continue
-    if "placeholder" in line.lower():
-        continue
-    name = re.search(r"name:([^,}]+)", line)
-    system = re.search(r"OS:([^,}]+)", line)
-    ident = re.search(r"id:([^,}]+)", line)
-    if name and system and ident:
-        found.append((
-            version(system.group(1).strip()),
-            name.group(1).strip(),
-            ident.group(1).strip(),
-        ))
-if not found:
-    sys.stderr.write(out)
-    raise SystemExit("no iPhone simulator is installed")
-found.sort()
-print(f"platform=iOS Simulator,id={found[-1][2]}")
-PY
+  xcrun simctl list runtimes >&2
+  local id
+  id="$(xcrun simctl create CodegTest com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5)"
+  echo "platform=iOS Simulator,id=$id"
 }
 
 require_raw() {

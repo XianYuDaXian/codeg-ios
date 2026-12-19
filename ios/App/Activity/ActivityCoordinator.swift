@@ -190,6 +190,7 @@ final class ActivityCoordinator {
                 sessionId: update.sessionId,
                 serverId: update.serverId
             )
+            // Local start only. No pushType, so ActivityKit mints no token.
             if let activity = try? Activity.request(
                 attributes: attributes,
                 content: content,

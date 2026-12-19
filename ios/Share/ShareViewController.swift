@@ -307,6 +307,9 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     }
 }
 
+private final class ProviderOncePlaceholder {
+}
+
 private struct ShareRow {
     var title: String
     var detail: String

@@ -206,7 +206,7 @@ enum ProviderLoad {
         _ work: (@escaping (Result<T, Error>) -> Void) -> Void
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            let once = Once()
+            let once = ProviderOnce()
             let timeout = Task {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                 once.run {
@@ -223,15 +223,3 @@ enum ProviderLoad {
     }
 }
 
-private final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    func run(_ body: () -> Void) {
-        lock.lock()
-        let should = !done
-        done = true
-        lock.unlock()
-        if should { body() }
-    }
-}
