@@ -1352,21 +1352,43 @@ private struct PATimelineRowView: View {
     @State private var copied = false
     @State private var noticeExpanded = false
 
+    /// Port of Web `turn-texts.ts`: combines ALL intermediate `data.texts` runs in order with the final `row.body`
+    /// so every progress update the assistant spoke during the turn stays visible (not just the final paragraph).
     private var effectiveBody: String {
-        if let liveOverrideText, !liveOverrideText.isEmpty {
+        var byOrdinal: [Int: String] = [:]
+        if let arr = row.data?["texts"]?.arrayValue {
+            for item in arr {
+                if let txt = item["text"]?.stringValue, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let n = item["n"]?.intValue ?? byOrdinal.count
+                    byOrdinal[n] = txt
+                }
+            }
+        }
+        let state = row.data?["state"]?.stringValue
+        if state == "running", let liveOverrideText, !liveOverrideText.isEmpty {
             return liveOverrideText
         }
-        if !row.body.isEmpty {
-            return row.body
+        let trimmedBody = row.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBody.isEmpty {
+            if let lastN = row.data?["last_text_n"]?.intValue {
+                byOrdinal[lastN] = row.body
+            } else if byOrdinal.isEmpty {
+                return row.body
+            } else {
+                let sortedValues = byOrdinal.keys.sorted().compactMap { byOrdinal[$0] }
+                if sortedValues.last?.trimmingCharacters(in: .whitespacesAndNewlines) != trimmedBody {
+                    let nextKey = (byOrdinal.keys.max() ?? 0) + 1
+                    byOrdinal[nextKey] = row.body
+                }
+            }
         }
-        // Fallback: in-flight / step-split replies store paragraphs in `data.texts`
-        if let texts = row.data?["texts"]?.arrayValue, !texts.isEmpty {
-            let joined = texts.compactMap { $0["text"]?.stringValue }
+        if !byOrdinal.isEmpty {
+            return byOrdinal.keys.sorted()
+                .compactMap { byOrdinal[$0] }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .joined(separator: "\n\n")
-            if !joined.isEmpty { return joined }
         }
-        return ""
+        return liveOverrideText ?? row.body
     }
 
     var body: some View {

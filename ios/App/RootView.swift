@@ -168,13 +168,49 @@ struct RootView: View {
             didLoad = true
             model.load()
             if !openPending() {
-                activeRoute = ChatRoute(
-                    conversationId: nil,
-                    agentType: model.draftAgentType,
-                    folderId: model.draftFolderId
-                )
+                if let saved = model.loadLastViewedDestination() {
+                    switch saved {
+                    case .personalAgent(let botId):
+                        activePersonalBotId = botId
+                        isViewingPersonalAgent = true
+                    case .chat(let cid):
+                        isViewingPersonalAgent = false
+                        activeRoute = ChatRoute(
+                            conversationId: cid,
+                            agentType: model.draftAgentType,
+                            folderId: model.draftFolderId
+                        )
+                    }
+                } else {
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: model.draftAgentType,
+                        folderId: model.draftFolderId
+                    )
+                }
             }
             await model.refresh()
+            // Reconcile restored chat route metadata (agentType/folderId) once conversations finish loading
+            if !isViewingPersonalAgent, let cid = activeRoute.conversationId {
+                if let matched = model.conversations.first(where: { $0.id == cid }) {
+                    if matched.agentType != activeRoute.agentType || matched.folderId != activeRoute.folderId {
+                        activeRoute = ChatRoute(
+                            conversationId: matched.id,
+                            agentType: matched.agentType,
+                            folderId: matched.folderId
+                        )
+                    }
+                } else if model.pendingOpenConversationId == nil,
+                          model.pendingOpenExternalSessionId == nil,
+                          let recent = model.conversations.first {
+                    // Saved conversation no longer exists on server -> fall back to latest
+                    activeRoute = ChatRoute(
+                        conversationId: recent.id,
+                        agentType: recent.agentType,
+                        folderId: recent.folderId
+                    )
+                }
+            }
             // NEVER overwrite an already-opened notification / Dynamic Island target or Personal Agent view!
             if !openPending(),
                activeRoute.conversationId == nil,
@@ -202,12 +238,43 @@ struct RootView: View {
             if model.pendingOpenConversationId != nil {
                 _ = openPending()
             } else if model.pendingOpenExternalSessionId == nil {
-                isViewingPersonalAgent = false
-                startNewDraftChat()
+                if let saved = model.loadLastViewedDestination() {
+                    switch saved {
+                    case .personalAgent(let botId):
+                        activePersonalBotId = botId
+                        isViewingPersonalAgent = true
+                    case .chat(let cid):
+                        isViewingPersonalAgent = false
+                        activeRoute = ChatRoute(
+                            conversationId: cid,
+                            agentType: model.draftAgentType,
+                            folderId: model.draftFolderId
+                        )
+                    }
+                } else {
+                    isViewingPersonalAgent = false
+                    startNewDraftChat()
+                }
             }
         }
         .onChange(of: activeRoute) { _, next in
-            model.setVisibleConversationId(scenePhase == .active ? next.conversationId : nil)
+            model.setVisibleConversationId(scenePhase == .active && !isViewingPersonalAgent ? next.conversationId : nil)
+            if !isViewingPersonalAgent, let cid = next.conversationId {
+                model.saveLastViewedChat(conversationId: cid)
+            }
+        }
+        .onChange(of: isViewingPersonalAgent) { _, viewingPA in
+            model.setVisibleConversationId(scenePhase == .active && !viewingPA ? activeRoute.conversationId : nil)
+            if viewingPA {
+                model.saveLastViewedPersonalAgent(botId: activePersonalBotId)
+            } else if let cid = activeRoute.conversationId {
+                model.saveLastViewedChat(conversationId: cid)
+            }
+        }
+        .onChange(of: activePersonalBotId) { _, nextBotId in
+            if isViewingPersonalAgent {
+                model.saveLastViewedPersonalAgent(botId: nextBotId)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {

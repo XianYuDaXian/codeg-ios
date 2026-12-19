@@ -58,6 +58,19 @@ final class ActivityCoordinator {
         }
     }
 
+    func activeStartedAtMs(serverId: String, sessionId: String) -> Int64? {
+        let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
+        if let active = activities[key],
+           !CodegActivityState.isTerminal(active.content.state.activityState) {
+            let s = Int64(active.content.state.startedAt)
+            if s > 0 { return s }
+        }
+        if let k = known[key], !CodegActivityState.isTerminal(k.state), k.startedAt > 0 {
+            return k.startedAt
+        }
+        return nil
+    }
+
     func handle(_ type: String, id: String, payload: [String: Any]) {
         _ = id
         claimNotificationDelegateIfVacant()
@@ -210,10 +223,14 @@ final class ActivityCoordinator {
             return
         }
         let stateChanged = previous?.turnId != update.turnId || previous?.state != update.state
+        let timingDrift = source == .live
+            && !CodegActivityState.isTerminal(update.state)
+            && update.startedAt > 0
+            && (previous == nil || abs(update.startedAt - (previous?.startedAt ?? 0)) > 2_000)
         let now = Date()
 
-        // Throttle high-frequency streaming summary updates to ~1/sec when state didn't change.
-        if !stateChanged, !update.forceRefresh, let last = lastSummaryPushAt[key], now.timeIntervalSince(last) < 0.9 {
+        // Throttle high-frequency streaming summary updates to ~1/sec when state & start-time didn't change.
+        if !stateChanged, !timingDrift, !update.forceRefresh, let last = lastSummaryPushAt[key], now.timeIntervalSince(last) < 0.9 {
             return
         }
         lastSummaryPushAt[key] = now
@@ -221,9 +238,13 @@ final class ActivityCoordinator {
         let resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
         let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
 
-        // Preserve original turn start time across streaming updates, foreground/background switches, and server syncs.
+        // Keep Dynamic Island timer 100% locked to the authoritative live turn start time:
+        // - Live updates from ChatSession always sync their authoritative `startedAt` immediately.
+        // - Background reconcile polls preserve the existing live start time so they never reset the clock.
         let resolvedStartedAt: Int64
-        if let previous, !CodegActivityState.isTerminal(previous.state), previous.startedAt > 0 {
+        if source == .live, !CodegActivityState.isTerminal(update.state), update.startedAt > 0 {
+            resolvedStartedAt = update.startedAt
+        } else if let previous, !CodegActivityState.isTerminal(previous.state), previous.startedAt > 0 {
             if update.startedAt > 0 && update.startedAt < previous.startedAt {
                 resolvedStartedAt = update.startedAt
             } else {

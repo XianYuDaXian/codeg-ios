@@ -410,8 +410,25 @@ struct MarkdownText: View {
     }
 
     var body: some View {
-        Markdown(text)
-            .markdownTheme(.codeg(palette: palette))
+        let segments = MarkdownSpecSegment.split(text)
+        if segments.count == 1, case .markdown(_, let raw) = segments[0] {
+            Markdown(raw)
+                .markdownTheme(.codeg(palette: palette))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(segments) { seg in
+                    switch seg {
+                    case .markdown(_, let md):
+                        Markdown(md)
+                            .markdownTheme(.codeg(palette: palette))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    case .spec(_, let spec):
+                        JsonRenderSpecView(specText: spec)
+                    }
+                }
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }

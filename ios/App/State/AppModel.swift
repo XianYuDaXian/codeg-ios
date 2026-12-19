@@ -2,6 +2,11 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
+enum LastViewedDestination: Equatable {
+    case chat(conversationId: Int)
+    case personalAgent(botId: Int?)
+}
+
 enum ShellPhase: String {
     case idle, connecting, online, failed, recovering
 }
@@ -815,7 +820,8 @@ final class AppModel: ObservableObject {
                 conversation: conversation,
                 folder: folder,
                 initialKeysmithInject: nil,
-                initialKeysmithRewrite: nil
+                initialKeysmithRewrite: nil,
+                initialTurnStartedAtMs: existingTurnStartedAtMs(conversationId: conversation.id)
             )
         } else {
             let agent = agentType ?? draftAgentType
@@ -844,6 +850,9 @@ final class AppModel: ObservableObject {
         }
         session.onActivity = { [weak self] signal in
             self?.activityUpdate(signal)
+        }
+        session.onTurnStartedChanged = { [weak self] convId, ms in
+            self?.saveTurnStartedAtMs(ms, conversationId: convId)
         }
         activeChatSession = session
         return session
@@ -970,6 +979,65 @@ final class AppModel: ObservableObject {
 
     func setVisibleConversationId(_ id: Int?) {
         activity.setVisibleSessionId(id.map(String.init))
+    }
+
+    // MARK: - Active Turn Start & Last Viewed Window Persistence
+
+    func existingTurnStartedAtMs(conversationId: Int?) -> Int64? {
+        guard let conversationId, let serverId = activeServerId?.uuidString else { return nil }
+        if let liveMs = activity.activeStartedAtMs(serverId: serverId, sessionId: String(conversationId)), liveMs > 0 {
+            return liveMs
+        }
+        let key = "codeg.ios.turnStart.\(serverId).\(conversationId)"
+        let stored = UserDefaults.standard.object(forKey: key) as? Int64
+            ?? (UserDefaults.standard.object(forKey: key) as? NSNumber)?.int64Value
+        if let stored, stored > 0 {
+            let ageMs = Int64(Date().timeIntervalSince1970 * 1000) - stored
+            if ageMs >= 0 && ageMs < 6 * 3600 * 1000 {
+                return stored
+            }
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        return nil
+    }
+
+    func saveTurnStartedAtMs(_ ms: Int64?, conversationId: Int?) {
+        guard let conversationId, let serverId = activeServerId?.uuidString else { return }
+        let key = "codeg.ios.turnStart.\(serverId).\(conversationId)"
+        if let ms, ms > 0 {
+            UserDefaults.standard.set(NSNumber(value: ms), forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    func saveLastViewedChat(conversationId: Int) {
+        guard let sid = activeServerId?.uuidString else { return }
+        UserDefaults.standard.set("chat:\(conversationId)", forKey: "codeg.ios.lastDest.\(sid)")
+    }
+
+    func saveLastViewedPersonalAgent(botId: Int?) {
+        guard let sid = activeServerId?.uuidString else { return }
+        let suffix = botId.map(String.init) ?? "primary"
+        UserDefaults.standard.set("pa:\(suffix)", forKey: "codeg.ios.lastDest.\(sid)")
+    }
+
+    func loadLastViewedDestination() -> LastViewedDestination? {
+        guard let sid = activeServerId?.uuidString,
+              let raw = UserDefaults.standard.string(forKey: "codeg.ios.lastDest.\(sid)") else {
+            return nil
+        }
+        if raw.hasPrefix("pa:") {
+            let tail = String(raw.dropFirst(3))
+            if tail == "primary" {
+                return .personalAgent(botId: nil)
+            }
+            return .personalAgent(botId: Int(tail))
+        }
+        if raw.hasPrefix("chat:"), let cid = Int(raw.dropFirst(5)), cid > 0 {
+            return .chat(conversationId: cid)
+        }
+        return nil
     }
 
     func consumePendingComposerAction() -> String? {

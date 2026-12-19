@@ -79,6 +79,7 @@ final class ChatSession: ObservableObject {
 
     var onConversationChanged: (() -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
+    var onTurnStartedChanged: ((Int?, Int64?) -> Void)?
 
     private let client: CodegClient
     private let serverId: UUID
@@ -154,7 +155,8 @@ final class ChatSession: ObservableObject {
         initialModes: SessionModeStateInfo? = nil,
         initialConfigOptions: [SessionConfigOptionInfo] = [],
         initialKeysmithInject: Bool? = nil,
-        initialKeysmithRewrite: Bool? = nil
+        initialKeysmithRewrite: Bool? = nil,
+        initialTurnStartedAtMs: Int64? = nil
     ) {
         self.client = client
         self.serverId = serverId
@@ -170,6 +172,7 @@ final class ChatSession: ObservableObject {
         self.folderId = conversation?.folderId ?? folder?.id
         self.title = conversation?.title
         self.preferredModeId = preferredModeId
+        self.turnStartedAtMs = initialTurnStartedAtMs
         var merged = preferredConfigValues
         if agentType == "grok" || agentType == "codex" {
             if let inj = initialKeysmithInject {
@@ -349,7 +352,9 @@ final class ChatSession: ObservableObject {
         pendingUserImages = optimisticImages
         optimisticUserText = optimistic
         isPrompting = true
-        turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let startMs = Int64(Date().timeIntervalSince1970 * 1000)
+        turnStartedAtMs = startMs
+        onTurnStartedChanged?(conversationId, startMs)
         errorMessage = nil
 
         do {
@@ -872,17 +877,15 @@ final class ChatSession: ObservableObject {
         syncLiveSubagentsFromBlocks()
         if isPrompting {
             if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
-                if let existing = turnStartedAtMs {
-                    turnStartedAtMs = min(existing, snapStart)
-                } else {
-                    turnStartedAtMs = snapStart
-                }
+                turnStartedAtMs = snapStart
             } else if turnStartedAtMs == nil {
-                // Recover approximate turn start from the latest user turn timestamp if re-attaching mid-turn
-                if let lastUser = turns.last(where: { $0.role == "user" }),
-                   let ts = ChineseTime.parseDate(lastUser.timestamp) {
+                // Only use the latest turn's timestamp if the VERY LAST persisted turn is a user prompt
+                // with no assistant reply after it yet — never grab a previous completed round's user message!
+                if let lastTurn = turns.last,
+                   lastTurn.role == "user",
+                   let ts = ChineseTime.parseDate(lastTurn.timestamp) {
                     let age = Date().timeIntervalSince(ts)
-                    if age >= 0 && age < 6 * 3600 {
+                    if age >= 0 && age < 2 * 3600 {
                         turnStartedAtMs = Int64(ts.timeIntervalSince1970 * 1000)
                     }
                 }
@@ -890,9 +893,17 @@ final class ChatSession: ObservableObject {
                     turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                 }
             }
-            emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
+            onTurnStartedChanged?(conversationId, turnStartedAtMs)
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: currentPhaseLabel(),
+                summaryText: currentSummaryExcerpt(),
+                forceRefresh: true
+            )
         } else {
             turnStartedAtMs = nil
+            onTurnStartedChanged?(conversationId, nil)
         }
     }
 
@@ -1064,6 +1075,7 @@ final class ChatSession: ObservableObject {
                 forceRefresh: true
             )
             turnStartedAtMs = nil
+            onTurnStartedChanged?(conversationId, nil)
             Task { [weak self] in
                 await self?.loadHistory()
                 self?.onConversationChanged?()
