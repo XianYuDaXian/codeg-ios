@@ -93,7 +93,7 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
     var activeServer: CodegServer? { activeServerId.flatMap { store.server($0) } }
 
     func select(_ id: UUID) {
-        Task { _ = await self.switchTo(id, interactive: true) }
+        Task { _ = await self.switchTo(id, interactive: true, force: false) }
     }
 
     func retry() {

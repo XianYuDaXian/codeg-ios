@@ -307,7 +307,7 @@ private struct WebShellRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: CodegWebController, context: Context) {}
 }
 
-enum ShellSheet: Identifiable {
+enum ShellSheet: Identifiable, Equatable {
     case switcher
     case editor(UUID?)
     case sort

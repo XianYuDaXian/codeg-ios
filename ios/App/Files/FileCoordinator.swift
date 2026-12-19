@@ -454,6 +454,9 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
                     try self.presentLocal(local, title: local.lastPathComponent)
                     return
                 }
+                if self.looksRemotePath(path), payload["rootPath"] == nil {
+                    throw FileFlowError(message: "远程预览需要当前工作区的 rootPath")
+                }
                 let file = try await self.downloadPreview(path: path, payload: payload, origin: bound.origin, tokenText: payload["token"] as? String)
                 guard token == self.generation else { return }
                 try self.presentLocal(file, title: file.lastPathComponent)
@@ -478,7 +481,8 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
             requestURL = endpoint
             method = "POST"
             body = try JSONSerialization.data(withJSONObject: ["rootPath": root, "path": path])
-        } else if let issued = try await issueTicket(path: path, origin: origin, tokenText: tokenText) {
+        } else if let root = payload["rootPath"] as? String, isWorkspaceRoot(root),
+                  let issued = try await issueTicket(path: path, origin: origin, tokenText: tokenText, root: root) {
             requestURL = issued
         } else {
             throw FileFlowError(message: "只能预览受控下载地址或本地收件箱文件")
@@ -670,10 +674,9 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         return row
     }
 
-    private func issueTicket(path: String, origin: CodegOrigin, tokenText: String) async throws -> URL? {
-        guard let root = workspaceRoot(for: path) else { return nil }
-        let relative = String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard isWorkspaceRelative(relative), let endpoint = origin.endpoint("/api/workspace_download_ticket") else {
+    private func issueTicket(path: String, origin: CodegOrigin, tokenText: String, root: String) async throws -> URL? {
+        let relative = relativeWorkspacePath(path, root: root)
+        guard !relative.isEmpty, isWorkspaceRelative(relative), let endpoint = origin.endpoint("/api/workspace_download_ticket") else {
             return nil
         }
         var request = URLRequest(url: endpoint)
@@ -698,13 +701,18 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         return url
     }
 
-    private func workspaceRoot(for path: String) -> String? {
-        guard path.hasPrefix("/") || path.hasPrefix("file:") else { return nil }
-        let file = path.hasPrefix("file:") ? URL(string: path)?.path ?? "" : path
-        guard file.hasPrefix("/"), !file.contains(".."), !file.contains("\0") else { return nil }
-        let parent = (file as NSString).deletingLastPathComponent
-        guard parent != file, parent.count > 1 else { return nil }
-        return parent
+    private func looksRemotePath(_ path: String) -> Bool {
+        path.hasPrefix("/") || path.hasPrefix("file:")
+    }
+
+    private func relativeWorkspacePath(_ path: String, root: String) -> String {
+        let file = path.hasPrefix("file:") ? (URL(string: path)?.path ?? path) : path
+        let normalizedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
+        if file == normalizedRoot { return "" }
+        if file.hasPrefix(normalizedRoot + "/") {
+            return String(file.dropFirst(normalizedRoot.count + 1))
+        }
+        return file
     }
 
     private func ticketURL(path: String, origin: CodegOrigin) -> URL? {

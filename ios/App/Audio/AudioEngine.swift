@@ -62,7 +62,7 @@ final class AudioEngine {
                 guard let self else { return }
                 self.graph.shutdown()
                 self.failSpeech("音频服务已重置")
-                self.stopTTS(id: self.ttsPlayID, message: "音频服务已重置")
+                self.stopTTS(report: "failed")
             }
         }
     }
@@ -74,7 +74,7 @@ final class AudioEngine {
         }
         if let boundServer, boundServer != serverId {
             invalidateSpeech()
-            stopTTS(id: nil, message: nil)
+            stopTTS(report: nil)
             echoHits = 0
         }
         boundServer = serverId
@@ -92,7 +92,7 @@ final class AudioEngine {
         case Bridge.ttsResume:
             resumeTTS(id: id)
         case Bridge.ttsStop:
-            stopTTS(id: id, message: nil)
+            stopTTS(report: nil)
         default:
             break
         }
@@ -103,7 +103,7 @@ final class AudioEngine {
         boundServer = nil
         echoHits = 0
         invalidateSpeech()
-        stopTTS(id: nil, message: nil)
+        stopTTS(report: nil)
         graph.shutdown()
         ttsClient.invalidate()
         ttsClient = TTSClient()
@@ -116,7 +116,7 @@ final class AudioEngine {
             return
         }
         if AudioProtocol.payloadBool(payload, "interrupt") {
-            stopTTS(id: ttsPlayID, message: nil)
+            stopTTS(report: nil)
         }
         invalidateSpeech()
         speechGen += 1

@@ -278,7 +278,7 @@ enum MultipartBody {
 
     static func safeMime(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty,
-              raw.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 && $0 != 0x3B && $0 != 0x22 })
+              raw.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 && $0.value != 0x3B && $0.value != 0x22 })
         else { return "application/octet-stream" }
         return raw
     }
