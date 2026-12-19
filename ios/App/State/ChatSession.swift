@@ -323,7 +323,7 @@ final class ChatSession: ObservableObject {
         let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let optimisticImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
-            return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
+            return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
         let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
         pendingUserText = optimistic
@@ -413,7 +413,7 @@ final class ChatSession: ObservableObject {
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
         let feedbackImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
-            return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
+            return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
         let displayText = trimmed.isEmpty ? (feedbackImages.isEmpty ? "[附件]" : "") : trimmed
         let apiText = trimmed.isEmpty ? "[附件]" : trimmed
