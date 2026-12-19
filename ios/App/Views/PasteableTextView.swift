@@ -17,6 +17,8 @@ struct PasteableTextView: UIViewRepresentable {
     var textColor: UIColor
     var placeholderColor: UIColor
     var tintColor: UIColor
+    var dimmedSuffixCount: Int = 0
+    var highlightCharIndex: Int? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -45,14 +47,69 @@ struct PasteableTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: CodegComposerTextView, context: Context) {
         context.coordinator.parent = self
-        uiView.textColor = textColor
         uiView.tintColor = tintColor
         uiView.placeholderText = placeholder
         uiView.placeholderColor = placeholderColor
-        if uiView.text != text {
-            uiView.text = text
+        let needsStyledRender = dimmedSuffixCount > 0 || highlightCharIndex != nil
+        if needsStyledRender {
+            let nsText = text as NSString
+            let totalChars = text.count
+            let clampedDim = min(max(0, dimmedSuffixCount), totalChars)
+            let committedCharEnd = max(0, totalChars - clampedDim)
+            let baseFont = uiView.font ?? UIFont.systemFont(ofSize: 15.5)
+            let attr = NSMutableAttributedString(
+                string: text,
+                attributes: [
+                    .font: baseFont,
+                    .foregroundColor: textColor,
+                ]
+            )
+            if clampedDim > 0, committedCharEnd < totalChars {
+                let startIdx = text.index(text.startIndex, offsetBy: committedCharEnd)
+                let dimRange = NSRange(startIdx..<text.endIndex, in: text)
+                if dimRange.location != NSNotFound && dimRange.length > 0 {
+                    attr.addAttribute(.foregroundColor, value: textColor.withAlphaComponent(0.42), range: dimRange)
+                }
+            }
+            if let hi = highlightCharIndex, hi >= 0, hi < totalChars {
+                let startIdx = text.index(text.startIndex, offsetBy: max(0, hi - 1))
+                let endIdx = text.index(text.startIndex, offsetBy: min(totalChars, hi + 1))
+                let hiRange = NSRange(startIdx..<endIdx, in: text)
+                if hiRange.location != NSNotFound && hiRange.length > 0 {
+                    attr.addAttribute(.foregroundColor, value: tintColor, range: hiRange)
+                }
+            }
+            let prevSelected = uiView.selectedRange
+            uiView.attributedText = attr
+            if prevSelected.location <= nsText.length {
+                uiView.selectedRange = NSRange(location: min(prevSelected.location, nsText.length), length: 0)
+            }
+            uiView.typingAttributes = [
+                .font: baseFont,
+                .foregroundColor: textColor,
+            ]
+            uiView.wasStyledAttributed = true
             uiView.updatePlaceholderVisibility()
             context.coordinator.recalcHeight(uiView)
+        } else {
+            if uiView.wasStyledAttributed || uiView.text != text {
+                let prevSelected = uiView.selectedRange
+                uiView.wasStyledAttributed = false
+                uiView.textColor = textColor
+                uiView.text = text
+                let len = (text as NSString).length
+                if prevSelected.location <= len {
+                    uiView.selectedRange = NSRange(location: prevSelected.location, length: 0)
+                }
+                uiView.typingAttributes = [
+                    .font: uiView.font ?? UIFont.systemFont(ofSize: 15.5),
+                    .foregroundColor: textColor,
+                ]
+                uiView.updatePlaceholderVisibility()
+                context.coordinator.recalcHeight(uiView)
+            } else {
+                uiView.textColor = textColor
+            }
         }
         if isFocused, !uiView.isFirstResponder {
             DispatchQueue.main.async { uiView.becomeFirstResponder() }
@@ -104,6 +161,7 @@ struct PasteableTextView: UIViewRepresentable {
 
 final class CodegComposerTextView: UITextView {
     var onPastePayloads: (([PastedPayload]) -> Void)?
+    var wasStyledAttributed = false
 
     private let placeholderLabel: UILabel = {
         let label = UILabel()

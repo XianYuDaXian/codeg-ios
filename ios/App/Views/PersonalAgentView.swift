@@ -1521,6 +1521,10 @@ private struct PersonalAgentComposerBar: View {
     @State private var previewAttachment: PromptAttachment?
     @State private var speechBase = ""
     @State private var applySpeech = false
+    @State private var speechLiveDraftTail = ""
+    @State private var morphDimmedSuffixCount = 0
+    @State private var morphHighlightIndex: Int? = nil
+    @State private var morphTask: Task<Void, Never>?
     @State private var pulse = false
 
     private var trimmed: String {
@@ -1627,6 +1631,8 @@ private struct PersonalAgentComposerBar: View {
                     textColor: UIColor(palette.text),
                     placeholderColor: UIColor(palette.textTertiary),
                     tintColor: UIColor(palette.accent),
+                    dimmedSuffixCount: activeDimmedSuffixCount,
+                    highlightCharIndex: morphHighlightIndex,
                     onPastePayloads: { payloads in
                         uploadPasted(payloads)
                     }
@@ -1659,8 +1665,10 @@ private struct PersonalAgentComposerBar: View {
                     } else if let polished = voiceUI.polishedSpeechCandidate, !polished.isEmpty {
                         Button {
                             applySpeech = false
-                            text = speechBase.isEmpty ? polished : (speechBase + " " + polished)
+                            let currentTail = text.hasPrefix(speechBase) ? String(text.dropFirst(speechBase.count)) : text
+                            let basePrefix = text.hasPrefix(speechBase) ? speechBase : ""
                             model.clearPolishedSpeechCandidate()
+                            runCharacterMorph(from: currentTail, to: polished, prefix: basePrefix)
                         } label: {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 14.5, weight: .semibold))
@@ -1704,18 +1712,18 @@ private struct PersonalAgentComposerBar: View {
         }
         .onChange(of: voiceUI.speechTranscript) { _, transcript in
             guard applySpeech else { return }
-            if speechBase.isEmpty {
-                text = transcript
-            } else if transcript.isEmpty {
-                text = speechBase
-            } else {
-                text = speechBase + " " + transcript
+            if voiceUI.isSpeechDraftUnrevised {
+                speechLiveDraftTail = transcript
+                text = speechBase + transcript
             }
         }
-        .onChange(of: voiceUI.isRecording) { _, recording in
-            if !recording && !voiceUI.isStoppingSpeech && !voiceUI.isPolishingSpeech {
-                applySpeech = false
-            }
+        .onChange(of: voiceUI.speechFinalRevisionToken) { _, _ in
+            guard applySpeech else { return }
+            let target = voiceUI.speechTranscript
+            let oldDraft = speechLiveDraftTail
+            applySpeech = false
+            speechLiveDraftTail = ""
+            runCharacterMorph(from: oldDraft, to: target, prefix: speechBase)
         }
         .onChange(of: model.pendingInsertText) { _, insertion in
             guard let insertion, !insertion.isEmpty else { return }
@@ -1783,11 +1791,57 @@ private struct PersonalAgentComposerBar: View {
         Task { await session.send(text: body, attachments: files, replyTo: targetReply) }
     }
 
+    private var activeDimmedSuffixCount: Int {
+        if morphDimmedSuffixCount > 0 { return morphDimmedSuffixCount }
+        if applySpeech && voiceUI.isSpeechDraftUnrevised {
+            return max(0, text.count - speechBase.count)
+        }
+        return 0
+    }
+
+    private func runCharacterMorph(from oldTail: String, to newTail: String, prefix: String) {
+        morphTask?.cancel()
+        morphTask = nil
+        if reduceMotion || newTail.isEmpty {
+            text = prefix + newTail
+            morphDimmedSuffixCount = 0
+            morphHighlightIndex = nil
+            return
+        }
+        let targetChars = Array(newTail)
+        let oldChars = Array(oldTail)
+        let total = targetChars.count
+        let stepSize = max(1, total / 24)
+        morphTask = Task { @MainActor in
+            var revealed = 0
+            while revealed < total {
+                if Task.isCancelled { return }
+                revealed = min(total, revealed + stepSize)
+                let committedPart = String(targetChars[0..<revealed])
+                let remainingDraft = revealed < oldChars.count ? String(oldChars[revealed..<oldChars.count]) : ""
+                text = prefix + committedPart + remainingDraft
+                morphDimmedSuffixCount = remainingDraft.count
+                morphHighlightIndex = prefix.count + revealed - 1
+                try? await Task.sleep(nanoseconds: 22_000_000)
+            }
+            if !Task.isCancelled {
+                text = prefix + newTail
+                morphDimmedSuffixCount = 0
+                morphHighlightIndex = nil
+            }
+        }
+    }
+
     private func toggleSpeech() {
+        morphTask?.cancel()
+        morphTask = nil
+        morphDimmedSuffixCount = 0
+        morphHighlightIndex = nil
         if voiceUI.isRecording {
             model.stopSpeech()
         } else {
-            speechBase = trimmed
+            speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
+            speechLiveDraftTail = ""
             applySpeech = true
             model.startSpeech(sessionId: nil)
         }
@@ -2044,7 +2098,7 @@ struct NewPersonalBotSheet: View {
         return Button {
             customAgentType = agent.agentType
         } label: {
-            Text(agent.displayName)
+            Text(model.agentDisplayName(agent.agentType))
                 .font(CodegTheme.caption.weight(picked ? .semibold : .medium))
                 .foregroundStyle(picked ? palette.accentForeground : palette.text)
                 .padding(.horizontal, 12)

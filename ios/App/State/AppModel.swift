@@ -22,7 +22,9 @@ final class VoiceUIState: ObservableObject {
     @Published var isRecording = false
     @Published var isStoppingSpeech = false
     @Published var isPolishingSpeech = false
+    @Published var isSpeechDraftUnrevised = false
     @Published var speechTranscript = ""
+    @Published var speechFinalRevisionToken = UUID()
     @Published var polishedSpeechCandidate: String? = nil
     @Published var isSpeaking = false
     @Published var speakingTurnId: String?
@@ -225,9 +227,11 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             let islandTarget = self.islandVoiceTarget
             self.islandVoiceTarget = nil
-            self.voiceUI.speechTranscript = text
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
+            self.voiceUI.isSpeechDraftUnrevised = false
+            self.voiceUI.speechTranscript = text
+            self.voiceUI.speechFinalRevisionToken = UUID()
             self.keepAlive.setAudioSuspended(false)
             if let target = islandTarget {
                 self.activity.updateVoiceOverlay(
@@ -1027,6 +1031,7 @@ final class AppModel: ObservableObject {
         voiceUI.speechError = nil
         voiceUI.isStoppingSpeech = false
         voiceUI.isRecording = true
+        voiceUI.isSpeechDraftUnrevised = true
         voiceUI.speechTranscript = ""
         voiceUI.polishedSpeechCandidate = nil
         keepAlive.setAudioSuspended(true)
@@ -1044,6 +1049,8 @@ final class AppModel: ObservableObject {
         voice.cancel()
         voiceUI.isRecording = false
         voiceUI.isStoppingSpeech = false
+        voiceUI.isSpeechDraftUnrevised = false
+        voiceUI.polishedSpeechCandidate = nil
         keepAlive.setAudioSuspended(voiceUI.isSpeaking)
     }
 
