@@ -199,8 +199,17 @@ struct TurnView: View {
     }
 
     private var assistantBody: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(turnPieces(turn.blocks)) { piece in
+        let pieces = turnPieces(turn.blocks)
+        let split = Self.splitTurnPieces(pieces)
+        return VStack(alignment: .leading, spacing: 10) {
+            if !split.steps.isEmpty {
+                TurnStepsCollapseGroup(
+                    steps: split.steps,
+                    isLive: false,
+                    latestActionText: Self.latestActionSummary(from: split.steps, isLive: false)
+                )
+            }
+            ForEach(split.finalOutputs) { piece in
                 pieceView(piece)
             }
             if !plain.isEmpty {
@@ -286,6 +295,213 @@ struct TurnView: View {
         let text = plain.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
+
+    static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
+        // Find the last non-step anchor (trailing text/image/error after the last thinking/tool/plan)
+        var lastStepIdx = -1
+        for (idx, piece) in pieces.enumerated() {
+            switch piece.body {
+            case .thinking, .toolGroup, .plan, .note:
+                lastStepIdx = idx
+            default:
+                break
+            }
+        }
+        guard lastStepIdx >= 0 else {
+            return ([], pieces)
+        }
+        let steps = Array(pieces[0...lastStepIdx])
+        let finals = lastStepIdx + 1 < pieces.count ? Array(pieces[(lastStepIdx + 1)...]) : []
+        return (steps, finals)
+    }
+
+    static func latestActionSummary(from steps: [TurnPiece], isLive: Bool) -> String {
+        for piece in steps.reversed() {
+            switch piece.body {
+            case .toolGroup(let tools):
+                if let last = tools.last {
+                    let preview = last.summaryLine
+                    if !preview.isEmpty {
+                        return "\(last.name) · \(preview)"
+                    }
+                    return last.name
+                }
+            case .thinking(let text):
+                let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
+                if !cleaned.isEmpty {
+                    return isLive ? "思考 · \(cleaned)" : cleaned
+                }
+                return isLive ? "正在思考…" : "思考过程"
+            case .plan(let entries):
+                if let first = entries.last(where: { $0.status == "in_progress" }) ?? entries.last {
+                    return "计划 · \(first.content)"
+                }
+                return "规划步骤"
+            case .text(let text):
+                let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
+                if !cleaned.isEmpty { return cleaned }
+            default:
+                continue
+            }
+        }
+        return ""
+    }
+}
+
+/// Collapsible turn-steps summary matching Codeg Web/Desktop:
+/// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 >") with trailing-fade latest action preview.
+struct TurnStepsCollapseGroup: View {
+    @Environment(\.codegPalette) private var palette
+    let steps: [TurnPiece]
+    let isLive: Bool
+    let latestActionText: String
+    @State private var expanded = false
+
+    private var stepCount: Int {
+        steps.reduce(0) { acc, piece in
+            switch piece.body {
+            case .toolGroup(let tools): return acc + tools.count
+            default: return acc + 1
+            }
+        }
+    }
+
+    private var hasCancelledOnly: Bool {
+        guard !isLive else { return false }
+        var sawTool = false
+        for piece in steps {
+            if case .toolGroup(let tools) = piece.body {
+                sawTool = true
+                if !tools.allSatisfy(\.isCancelled) { return false }
+            }
+        }
+        return sawTool
+    }
+
+    private var hasError: Bool {
+        for piece in steps {
+            if case .toolGroup(let tools) = piece.body, tools.contains(where: { $0.isError || $0.status == "failed" }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var pillLabel: String {
+        if isLive { return "进行中 \(stepCount) 步" }
+        if hasCancelledOnly { return "已停止 \(stepCount) 步" }
+        return "已完成 \(stepCount) 步"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        if isLive {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                                .frame(width: 12, height: 12)
+                        } else if hasError {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.destructive)
+                        } else if hasCancelledOnly {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textTertiary)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.success)
+                        }
+
+                        Text(pillLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(isLive ? palette.text : palette.textSecondary)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .background(palette.elevated, in: Capsule())
+                    .overlay(Capsule().stroke(isLive ? palette.accent.opacity(0.35) : palette.border, lineWidth: 0.6))
+
+                    if !expanded && !latestActionText.isEmpty {
+                        Color.clear
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 18)
+                            .overlay(alignment: .leading) {
+                                Text(latestActionText)
+                                    .font(CodegTheme.caption)
+                                    .foregroundStyle(palette.textTertiary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .clipped()
+                            .mask(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .black, location: 0.0),
+                                        .init(color: .black, location: 0.72),
+                                        .init(color: .clear, location: 1.0),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(steps) { piece in
+                        stepPieceView(piece)
+                    }
+                }
+                .padding(.leading, 4)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stepPieceView(_ piece: TurnPiece) -> some View {
+        switch piece.body {
+        case .text(let text):
+            MarkdownText(text)
+        case .thinking(let text):
+            ThinkingBlock(text: text, isStreaming: isLive)
+        case .toolGroup(let tools):
+            ToolGroupCard(tools: tools)
+        case .image(let data, let mime, let uri):
+            BlockImage(data: data, mimeType: mime, uri: uri)
+        case .error(let message):
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(CodegTheme.secondary)
+                .foregroundStyle(palette.destructive)
+        case .plan(let entries):
+            PlanBlock(entries: entries)
+        case .note(let type):
+            Text(type)
+                .font(CodegTheme.caption)
+                .foregroundStyle(palette.textSecondary)
+        }
+    }
 }
 
 struct LiveTurnView: View {
@@ -294,8 +510,17 @@ struct LiveTurnView: View {
     let isPrompting: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(groupedLiveItems) { item in
+        let pieces = groupedLiveItems
+        let split = TurnView.splitTurnPieces(pieces)
+        return VStack(alignment: .leading, spacing: 10) {
+            if !split.steps.isEmpty {
+                TurnStepsCollapseGroup(
+                    steps: split.steps,
+                    isLive: isPrompting,
+                    latestActionText: TurnView.latestActionSummary(from: split.steps, isLive: isPrompting)
+                )
+            }
+            ForEach(split.finalOutputs) { item in
                 switch item.body {
                 case .text(let text):
                     MarkdownText(text)
@@ -309,7 +534,7 @@ struct LiveTurnView: View {
                     EmptyView()
                 }
             }
-            if isPrompting {
+            if isPrompting && split.steps.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(palette.accent)
                     Text("正在生成…")

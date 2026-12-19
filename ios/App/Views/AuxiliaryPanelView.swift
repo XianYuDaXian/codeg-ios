@@ -192,7 +192,7 @@ struct AuxiliaryPanelView: View {
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(selected ? palette.accentForeground : palette.accent)
                                     .padding(.horizontal, 5)
-                                    .frame(minWidth: 16, height: 16)
+                                    .frame(minWidth: 16, minHeight: 16)
                                     .background(selected ? palette.accent : palette.accentSoft, in: Capsule())
                             }
                         }

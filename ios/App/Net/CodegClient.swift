@@ -411,7 +411,7 @@ final class CodegClient {
     func getGitBranch(path: String) async throws -> String? {
         let data = try await perform("get_git_branch", args: ["path": path])
         if isJSONNull(data) { return nil }
-        return try decoder.decode(String.self, from: data)
+        return try JSONDecoder().decode(String.self, from: data)
     }
 
     func gitStatus(path: String) async throws -> [GitStatusEntry] {

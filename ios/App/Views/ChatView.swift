@@ -583,7 +583,7 @@ private struct AuxPanelNavButton: View {
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 4)
-                        .frame(minWidth: 15, height: 15)
+                        .frame(minWidth: 15, minHeight: 15)
                         .background(hasRunningSubagent ? palette.accent : palette.textSecondary, in: Capsule())
                         .offset(x: 2, y: 2)
                 }
