@@ -15,18 +15,40 @@ struct ChatView: View {
     @State private var booting = false
     @State private var showModelConfig = false
     @State private var showFolderPicker = false
+    @State private var showSubagentDrawer = false
+    @State private var selectedSubagentId: String?
+    @State private var showAsyncTaskSheet = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            topNavBar
-            contentBody
+        ZStack {
+            VStack(spacing: 0) {
+                topNavBar
+                contentBody
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.background.ignoresSafeArea())
+
+            if showSubagentDrawer, let session, !session.subagents.isEmpty {
+                SubagentDrawerPanel(
+                    session: session,
+                    selectedSubagentId: $selectedSubagentId,
+                    onClose: {
+                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                            showSubagentDrawer = false
+                        }
+                    }
+                )
+                .transition(.move(edge: .trailing))
+                .zIndex(10)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.background.ignoresSafeArea())
+        .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.88), value: showSubagentDrawer)
         .task(id: route) {
             session?.stop()
             session = nil
             missing = false
+            showSubagentDrawer = false
+            selectedSubagentId = nil
             await ensureSession()
         }
         .onChange(of: model.conversations.count) { _, _ in
@@ -58,6 +80,11 @@ struct ChatView: View {
                 if route.conversationId == nil {
                     onSwitchDraftConfig(route.agentType, pickedFolderId)
                 }
+            }
+        }
+        .sheet(isPresented: $showAsyncTaskSheet) {
+            if let session {
+                AsyncTaskOutputSheet(session: session)
             }
         }
     }
@@ -106,11 +133,23 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
+            if let session {
+                SubagentNavMenuButton(
+                    session: session,
+                    onSelect: { subId in
+                        selectedSubagentId = subId
+                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                            showSubagentDrawer = true
+                        }
+                    }
+                )
+            }
+
             Button(action: onNewChat) {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(palette.text)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 38, height: 38)
                     .contentShape(Rectangle())
             }
             .buttonStyle(CodegButtonStyle())
@@ -130,7 +169,8 @@ struct ChatView: View {
             ChatContent(
                 session: session,
                 onOpenFolderPicker: { showFolderPicker = true },
-                onOpenModelConfig: { showModelConfig = true }
+                onOpenModelConfig: { showModelConfig = true },
+                onOpenAsyncTasks: { showAsyncTaskSheet = true }
             )
         } else if unavailable {
             ContentUnavailableView(
@@ -229,6 +269,7 @@ struct ChatContent: View {
 
     var onOpenFolderPicker: () -> Void
     var onOpenModelConfig: () -> Void
+    var onOpenAsyncTasks: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -377,7 +418,7 @@ struct ChatContent: View {
                         .foregroundStyle(palette.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("重试") {
-                        Task { await session.start() }
+                        Task { await session.reconnect() }
                     }
                     .font(CodegTheme.secondary.weight(.semibold))
                     .foregroundStyle(palette.accent)
@@ -416,7 +457,8 @@ struct ChatContent: View {
             ComposerBar(
                 session: session,
                 onOpenFolderPicker: onOpenFolderPicker,
-                onOpenModelConfig: onOpenModelConfig
+                onOpenModelConfig: onOpenModelConfig,
+                onOpenAsyncTasks: onOpenAsyncTasks
             )
         }
         .padding(.horizontal, 12)

@@ -366,7 +366,11 @@ final class AudioEngine {
                 url = try await download.value
             } catch {
                 guard ttsCurrent(generation, startedEpoch) else { return }
-                stopTTS(report: "failed")
+                let failedID = ttsPlayID ?? ""
+                stopTTS(report: nil)
+                if !failedID.isEmpty {
+                    host?.failTTS(requestId: failedID, message: error.localizedDescription)
+                }
                 return
             }
             guard ttsCurrent(generation, startedEpoch) else {
@@ -382,7 +386,11 @@ final class AudioEngine {
             do {
                 try graph.play(url: url, token: playToken)
             } catch {
-                stopTTS(report: "failed")
+                let failedID = ttsPlayID ?? ""
+                stopTTS(report: nil)
+                if !failedID.isEmpty {
+                    host?.failTTS(requestId: failedID, message: error.localizedDescription)
+                }
                 return
             }
             if let upcoming {

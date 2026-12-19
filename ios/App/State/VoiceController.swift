@@ -16,11 +16,12 @@ final class VoiceController {
 
     init() {}
 
-    func start(server: CodegServer, token: String, sessionId: String?) {
+    func start(server: CodegServer, token: String, speechURL: String, sessionId: String?) {
         _ = token
-        guard !server.speechURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmed = speechURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             isRecording = false
-            onError?("未配置语音服务器地址")
+            onError?("服务端未配置语音输入地址")
             return
         }
         let coordinator = coordinator(for: server)
@@ -28,7 +29,7 @@ final class VoiceController {
         coordinator.handle(
             "speech.start",
             id: UUID().uuidString,
-            payload: speechPayload(server, sessionId: sessionId)
+            payload: speechPayload(server, speechURL: trimmed, sessionId: sessionId)
         )
     }
 
@@ -48,10 +49,6 @@ final class VoiceController {
     func speak(text: String, server: CodegServer, token: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard !server.speechURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            onError?("未配置语音服务器地址")
-            return
-        }
         let coordinator = coordinator(for: server)
         coordinator.handle(
             "tts.play",
@@ -59,7 +56,6 @@ final class VoiceController {
             payload: [
                 "serverId": server.id.uuidString,
                 "baseURL": server.baseURL,
-                "speechURL": server.speechURL,
                 "token": token,
                 "text": trimmed,
             ]
@@ -93,11 +89,11 @@ final class VoiceController {
         return created
     }
 
-    private func speechPayload(_ server: CodegServer, sessionId: String?) -> [String: Any] {
+    private func speechPayload(_ server: CodegServer, speechURL: String, sessionId: String?) -> [String: Any] {
         [
             "serverId": server.id.uuidString,
             "baseURL": server.baseURL,
-            "speechURL": server.speechURL,
+            "speechURL": speechURL,
             "sessionId": sessionId ?? "",
         ]
     }

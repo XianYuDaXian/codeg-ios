@@ -15,7 +15,7 @@ struct ToolPieceData: Identifiable, Equatable {
         }
         if let data = raw.data(using: .utf8),
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            for key in ["CommandLine", "command", "cmd", "Path", "path", "file_path", "TargetFile", "query", "pattern", "toolSummary"] {
+            for key in ["description", "role", "toolSummary", "CommandLine", "command", "cmd", "Path", "path", "file_path", "TargetFile", "query", "pattern", "prompt", "task"] {
                 if let val = dict[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return Self.compact(val)
                 }
@@ -24,8 +24,14 @@ struct ToolPieceData: Identifiable, Equatable {
         return Self.compact(raw)
     }
 
+    var isCancelled: Bool {
+        let lower = status.lowercased()
+        return lower == "cancelled" || lower == "stopped"
+    }
+
     var isFinished: Bool {
-        status == "completed" || status == "failed" || isError
+        let lower = status.lowercased()
+        return lower == "completed" || lower == "failed" || lower == "cancelled" || lower == "stopped" || isError
     }
 
     private static func compact(_ raw: String) -> String {
@@ -52,7 +58,7 @@ struct TurnPiece: Identifiable {
     let body: Body
 }
 
-func turnPieces(_ blocks: [ContentBlock]) -> [TurnPiece] {
+func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPiece] {
     var results: [String: (String?, Bool)] = [:]
     for block in blocks {
         if case .toolResult(let id, let output, let isError) = block, let id, !id.isEmpty {
@@ -76,10 +82,15 @@ func turnPieces(_ blocks: [ContentBlock]) -> [TurnPiece] {
             if let id, !id.isEmpty { used.insert(id) }
             let isErr = matched?.1 ?? (status == "failed")
             let inferredStatus: String
-            if let s = status, !s.isEmpty {
-                inferredStatus = s
-            } else if matched != nil {
-                inferredStatus = isErr ? "failed" : "completed"
+            if let matched {
+                inferredStatus = matched.1 ? "failed" : "completed"
+            } else if let s = status?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                let lower = s.lowercased()
+                if isHistorical && (lower == "in_progress" || lower == "pending" || lower == "running") {
+                    inferredStatus = "cancelled"
+                } else {
+                    inferredStatus = s
+                }
             } else {
                 // Historical persisted tool_use in a completed turn defaults to completed rather than stuck clock.
                 inferredStatus = "completed"
@@ -210,25 +221,27 @@ struct TurnView: View {
                     }
                     .buttonStyle(CodegButtonStyle())
 
-                    Button {
-                        if model.isSpeaking {
-                            model.stopSpeaking()
-                        } else {
-                            model.speak(plain)
+                    if model.isTtsAvailable || model.isSpeaking {
+                        Button {
+                            if model.isSpeaking {
+                                model.stopSpeaking()
+                            } else {
+                                model.speak(plain)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: model.isSpeaking ? "stop.circle" : "speaker.wave.2")
+                                Text(model.isSpeaking ? "停止朗读" : "朗读")
+                            }
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(model.isSpeaking ? palette.accent : palette.textTertiary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 32)
+                            .background(model.isSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(Rectangle())
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: model.isSpeaking ? "stop.circle" : "speaker.wave.2")
-                            Text(model.isSpeaking ? "停止朗读" : "朗读")
-                        }
-                        .font(CodegTheme.caption)
-                        .foregroundStyle(model.isSpeaking ? palette.accent : palette.textTertiary)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 32)
-                        .background(model.isSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
+                        .buttonStyle(CodegButtonStyle())
                     }
-                    .buttonStyle(CodegButtonStyle())
                 }
             }
         }
@@ -449,6 +462,10 @@ struct ToolGroupCard: View {
         tools.contains { $0.isError || $0.status == "failed" }
     }
 
+    private var allCancelled: Bool {
+        !tools.isEmpty && tools.allSatisfy(\.isCancelled)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -512,6 +529,11 @@ struct ToolGroupCard: View {
                 .foregroundStyle(palette.destructive)
                 .frame(width: 18, height: 18)
                 .background(palette.destructive.opacity(0.14), in: Circle())
+        } else if allCancelled {
+            Image(systemName: "stop.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.textTertiary)
+                .frame(width: 18, height: 18)
         } else {
             Image(systemName: "checkmark")
                 .font(.system(size: 10, weight: .bold))
@@ -532,6 +554,9 @@ struct ToolGroupCard: View {
         if hasRunning {
             let running = tools.last(where: { !$0.isFinished })?.name ?? "工具"
             return "正在执行 · \(running) (\(tools.count))"
+        }
+        if allCancelled {
+            return "已停止 \(tools.count) 项操作"
         }
         return "已完成 \(tools.count) 项操作"
     }
@@ -573,6 +598,10 @@ struct ToolGroupCard: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.destructive)
+                    } else if tool.isCancelled {
+                        Image(systemName: "stop.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.textTertiary)
                     } else if !tool.isFinished {
                         ProgressView().controlSize(.mini).tint(palette.accent)
                     } else {

@@ -316,9 +316,9 @@ final class ActivityCoordinator {
         let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
         content.title = "Codeg\(titlePart)"
         if let pending = update.pendingActionTitle, !pending.isEmpty {
-            content.body = "等待你的确认：\(pending)"
+            content.body = "等待你的确认：\(CodegPlainText.cleanSummary(pending, maxChars: 100))"
         } else if !update.summaryText.isEmpty {
-            content.body = "\(CodegActivityState.title(for: update.state))：\(update.summaryText)"
+            content.body = "\(CodegActivityState.title(for: update.state))：\(CodegPlainText.cleanSummary(update.summaryText, maxChars: 120))"
         } else {
             content.body = CodegActivityState.title(for: update.state)
         }
@@ -473,7 +473,7 @@ private struct ActivityUpdate {
         self.sessionTitle = (payload["sessionTitle"] as? String) ?? ""
         self.agentName = (payload["agentName"] as? String) ?? ""
         self.phaseLabel = (payload["phaseLabel"] as? String) ?? ""
-        self.summaryText = String(((payload["summaryText"] as? String) ?? "").prefix(180))
+        self.summaryText = CodegPlainText.cleanSummary((payload["summaryText"] as? String) ?? "", maxChars: 150)
         self.pendingActionTitle = payload["pendingActionTitle"] as? String
         self.pendingRequestId = payload["pendingRequestId"] as? String
         self.pendingAllowOptionId = payload["pendingAllowOptionId"] as? String

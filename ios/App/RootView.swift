@@ -204,15 +204,15 @@ struct RootView: View {
     }
 
     private var drawerGesture: some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
             .onChanged { value in
                 guard !model.servers.isEmpty, model.hasToken else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.15 else { return }
+                guard abs(dx) > abs(dy) * 1.35 else { return }
                 if !drawerOpen {
-                    // Only start opening when dragging from the left edge region (<= 44pt)
-                    guard value.startLocation.x <= 44, dx > 0 else { return }
+                    // Allow swiping right from anywhere in the left ~75% / center area of the screen.
+                    guard value.startLocation.x <= 320, dx > 0 else { return }
                     dragTranslation = min(drawerWidth, dx)
                 } else {
                     guard dx < 0 else { return }
@@ -223,16 +223,16 @@ struct RootView: View {
                 guard dragTranslation != 0 else { return }
                 let predicted = value.predictedEndTranslation.width
                 if !drawerOpen {
-                    setDrawer(dragTranslation > drawerWidth * 0.3 || predicted > 140)
+                    setDrawer(dragTranslation > drawerWidth * 0.24 || predicted > 110)
                 } else {
-                    setDrawer(!(dragTranslation < -drawerWidth * 0.25 || predicted < -120))
+                    setDrawer(!(dragTranslation < -drawerWidth * 0.22 || predicted < -110))
                 }
                 dragTranslation = 0
             }
     }
 
     private func setDrawer(_ open: Bool) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
             drawerOpen = open
             dragTranslation = 0
         }

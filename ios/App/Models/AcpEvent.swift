@@ -13,6 +13,7 @@ enum AcpEvent: Equatable {
         rawOutput: String?,
         append: Bool
     )
+    case asyncTask(AsyncTaskDeltaPayload)
     case permissionRequest(PendingPermission)
     case permissionResolved(requestId: String)
     case questionRequest(PendingQuestion)
@@ -111,6 +112,11 @@ enum AcpEvent: Equatable {
             return .statusChanged(status: CodegJSONRead.string(raw["status"]) ?? "")
         case "plan_update":
             return .planUpdate(CodegJSONRead.array(raw["entries"]).compactMap(CodegJSONRead.planEntry))
+        case "async_task":
+            if let delta = CodegJSONRead.asyncTaskDelta(raw["delta"]) {
+                return .asyncTask(delta)
+            }
+            return .unknown(type)
         case "session_config_options":
             return .sessionConfigOptions(CodegJSONRead.decodeConfigOptions(raw["config_options"]))
         case "mode_changed":
@@ -155,7 +161,8 @@ enum CodegSnapshotParser {
             pendingUserMessage: CodegJSONRead.pendingUser(raw["pending_user_message"]),
             eventSeq: eventSeq,
             modes: CodegJSONRead.decodeModes(raw["modes"]),
-            configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"])
+            configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"]),
+            asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord)
         )
     }
 }
@@ -388,6 +395,51 @@ enum CodegJSONRead {
             return nil
         }
         return decoded
+    }
+
+    static func asyncTaskRecord(_ value: Any) -> AsyncTaskRecord? {
+        let raw = object(value)
+        guard let taskId = string(raw["task_id"]), !taskId.isEmpty else { return nil }
+        return AsyncTaskRecord(
+            taskId: taskId,
+            name: string(raw["name"]) ?? taskId,
+            taskType: string(raw["task_type"]) ?? "task",
+            description: string(raw["description"]) ?? "",
+            state: string(raw["state"]) ?? "running",
+            summary: string(raw["summary"]),
+            lastToolName: string(raw["last_tool_name"]),
+            outputFilePath: string(raw["output_file_path"]),
+            toolCallId: string(raw["tool_call_id"]),
+            phase: string(raw["phase"]),
+            currentAgent: string(raw["current_agent"]),
+            exitCode: int(raw["exit_code"]),
+            outputTail: string(raw["output_tail"]),
+            canStop: bool(raw["can_stop"]) ?? false,
+            childSessionId: string(raw["child_session_id"])
+        )
+    }
+
+    static func asyncTaskDelta(_ value: Any?) -> AsyncTaskDeltaPayload? {
+        let raw = object(value)
+        guard let taskId = string(raw["task_id"]), !taskId.isEmpty else { return nil }
+        return AsyncTaskDeltaPayload(
+            taskId: taskId,
+            spawned: bool(raw["spawned"]) ?? false,
+            name: string(raw["name"]),
+            taskType: string(raw["task_type"]),
+            description: string(raw["description"]),
+            canStop: bool(raw["can_stop"]),
+            state: string(raw["state"]),
+            summary: string(raw["summary"]),
+            lastToolName: string(raw["last_tool_name"]),
+            outputFilePath: string(raw["output_file_path"]),
+            toolCallId: string(raw["tool_call_id"]),
+            phase: string(raw["phase"]),
+            currentAgent: string(raw["current_agent"]),
+            exitCode: int(raw["exit_code"]),
+            outputTail: string(raw["output_tail"]),
+            childSessionId: string(raw["child_session_id"])
+        )
     }
 
     private static func isBool(_ number: NSNumber) -> Bool {

@@ -318,6 +318,23 @@ final class CodegClient {
         try await callVoid("acp_cancel", args: ["connectionId": connectionId])
     }
 
+    func stopAsyncTask(connectionId: String, taskId: String) async throws {
+        try await callVoid("acp_stop_async_task", args: [
+            "connectionId": connectionId,
+            "taskId": taskId,
+        ])
+    }
+
+    func listChildConversations(parentConversationId: Int) async throws -> [DbConversationSummary] {
+        try await call("list_child_conversations", args: [
+            "parentConversationId": parentConversationId,
+        ])
+    }
+
+    func readFilePreview(path: String) async throws -> FilePreviewContent {
+        try await call("read_file_preview", args: ["path": path])
+    }
+
     func disconnect(connectionId: String) async throws {
         try await callVoid("acp_disconnect", args: ["connectionId": connectionId])
     }

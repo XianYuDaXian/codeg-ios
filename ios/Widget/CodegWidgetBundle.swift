@@ -144,29 +144,12 @@ struct CodegLiveActivityWidget: Widget {
                     Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid)) {
                         Label("停止", systemImage: "stop.fill")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 30)
+                            .frame(maxWidth: .infinity, minHeight: 34)
                     }
                     .buttonStyle(.bordered)
                     .tint(.red)
                 }
-                if let composeURL = link(for: context, action: "compose") {
-                    Link(destination: composeURL) {
-                        Label("输入指令", systemImage: "keyboard")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 30)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
-                if let voiceURL = link(for: context, action: "voice") {
-                    Link(destination: voiceURL) {
-                        Image(systemName: "mic.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 30)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
+                splitInputVoiceCapsule(context: context)
             } else {
                 if let cid = state.connectionId, !cid.isEmpty {
                     Button(intent: CodegQuickContinueIntent(
@@ -177,31 +160,43 @@ struct CodegLiveActivityWidget: Widget {
                     )) {
                         Label("继续", systemImage: "arrow.forward")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 30)
+                            .frame(maxWidth: .infinity, minHeight: 34)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(red: 0.88, green: 0.48, blue: 0.32))
                 }
-                if let composeURL = link(for: context, action: "compose") {
-                    Link(destination: composeURL) {
-                        Label("输入指令", systemImage: "keyboard")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 30)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
+                splitInputVoiceCapsule(context: context)
+            }
+        }
+    }
+
+    /// Unified icon-only rounded capsule split left/right for keyboard input & voice dictation.
+    private func splitInputVoiceCapsule(context: ActivityViewContext<CodegActivityAttributes>) -> some View {
+        HStack(spacing: 0) {
+            if let composeURL = link(for: context, action: "compose") {
+                Link(destination: composeURL) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .contentShape(Rectangle())
                 }
-                if let voiceURL = link(for: context, action: "voice") {
-                    Link(destination: voiceURL) {
-                        Image(systemName: "mic.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 30)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
+            }
+            Rectangle()
+                .fill(.white.opacity(0.2))
+                .frame(width: 0.5, height: 18)
+            if let voiceURL = link(for: context, action: "voice") {
+                Link(destination: voiceURL) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .contentShape(Rectangle())
                 }
             }
         }
+        .frame(width: 112, height: 34)
+        .background(.white.opacity(0.15), in: Capsule())
     }
 
     private func link(

@@ -11,8 +11,10 @@ struct ComposerBar: View {
 
     var onOpenFolderPicker: () -> Void
     var onOpenModelConfig: () -> Void
+    var onOpenAsyncTasks: () -> Void
 
-    @FocusState private var isInputFocused: Bool
+    @State private var isInputFocused = false
+    @State private var inputHeight: CGFloat = 34
     @State private var text = ""
     @State private var attachments: [PromptAttachment] = []
     @State private var showAttachSheet = false
@@ -27,21 +29,25 @@ struct ComposerBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !session.asyncTasks.isEmpty {
+                AsyncTaskBannerStrip(tasks: session.asyncTasks, onTap: onOpenAsyncTasks)
+            }
+
             parameterStrip
 
             if model.isRecording {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
-                        .frame(width: 8, height: 8)
+                        .frame(width: 7, height: 7)
                         .opacity(reduceMotion || !pulse ? 1 : 0.35)
-                    Text("正在听写… 点击麦克风停止")
+                    Text("正在听写… 再次点击波形停止")
                         .font(CodegTheme.caption)
                         .foregroundStyle(palette.destructive)
                 }
                 .padding(.horizontal, 4)
                 .onAppear { pulse = true }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: pulse)
             }
 
             if let error = model.speechError, !error.isEmpty {
@@ -74,15 +80,20 @@ struct ComposerBar: View {
                     }
                 }
 
-                TextField(fieldPrompt, text: $text, axis: .vertical)
-                    .focused($isInputFocused)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.plain)
-                    .submitLabel(.return)
-                    .font(CodegTheme.body)
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                PasteableTextView(
+                    text: $text,
+                    isFocused: $isInputFocused,
+                    measuredHeight: $inputHeight,
+                    placeholder: fieldPrompt,
+                    textColor: UIColor(palette.text),
+                    placeholderColor: UIColor(palette.textTertiary),
+                    tintColor: UIColor(palette.accent),
+                    onPastePayloads: { payloads in
+                        uploadPastedPayloads(payloads)
+                    }
+                )
+                .frame(height: inputHeight)
+                .padding(.horizontal, 2)
 
                 HStack(spacing: 8) {
                     Button {
@@ -96,26 +107,6 @@ struct ComposerBar: View {
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("添加文件到对话框")
-
-                    if UIPasteboard.general.hasImages {
-                        Button {
-                            pasteClipboardImage()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.on.clipboard")
-                                    .font(.system(size: 11))
-                                Text("粘贴截图")
-                                    .font(CodegTheme.micro)
-                            }
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .overlay(
-                                Capsule().stroke(palette.borderStrong, style: StrokeStyle(lineWidth: 0.7, dash: [3, 2]))
-                            )
-                        }
-                        .buttonStyle(CodegButtonStyle())
-                    }
 
                     Spacer()
 
@@ -346,15 +337,9 @@ struct ComposerBar: View {
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel("停止生成")
         } else {
-            Button(action: toggleMic) {
-                Image(systemName: model.isRecording ? "stop.fill" : "mic.fill")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(model.isRecording ? palette.destructive : palette.text)
-                    .frame(width: 36, height: 36)
-                    .background(model.isRecording ? palette.destructive.opacity(0.18) : palette.elevated, in: Circle())
+            if model.isSpeechInputAvailable || model.isRecording {
+                VoiceWaveformButton(isRecording: model.isRecording, action: toggleMic)
             }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel(model.isRecording ? "停止语音输入" : "语音输入")
 
             Button(action: send) {
                 Image(systemName: "arrow.up")
@@ -429,8 +414,26 @@ struct ComposerBar: View {
         if action == "compose" {
             isInputFocused = true
         } else if action == "voice" {
-            if !model.isRecording {
+            if model.isSpeechInputAvailable && !model.isRecording {
                 toggleMic()
+            }
+        }
+    }
+
+    private func uploadPastedPayloads(_ payloads: [PastedPayload]) {
+        guard !payloads.isEmpty else { return }
+        Task {
+            for payload in payloads {
+                if Task.isCancelled { return }
+                uploadCount += 1
+                defer { uploadCount -= 1 }
+                if let att = await model.uploadAttachment(
+                    data: payload.data,
+                    fileName: payload.fileName,
+                    mimeType: payload.mimeType
+                ) {
+                    attachments.append(att)
+                }
             }
         }
     }

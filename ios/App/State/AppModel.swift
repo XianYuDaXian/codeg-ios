@@ -42,6 +42,7 @@ final class AppModel: ObservableObject {
     @Published var banner: ShellBanner?
     @Published private(set) var serverVersion: String?
     @Published private(set) var serverLatencyMs: Int?
+    @Published private(set) var serverIosSettings: ServerIosSettings?
     @Published private(set) var folders: [FolderDetail] = []
     @Published private(set) var conversations: [DbConversationSummary] = []
     @Published private(set) var agents: [AcpAgentInfo] = []
@@ -117,6 +118,19 @@ final class AppModel: ObservableObject {
 
     var draftAgentOptions: AgentOptionsSnapshot? {
         agentOptionsByType[draftAgentType]
+    }
+
+    var effectiveSpeechURL: String {
+        guard let cfg = serverIosSettings, cfg.speechConfigured else { return "" }
+        return cfg.speechUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isSpeechInputAvailable: Bool {
+        !effectiveSpeechURL.isEmpty
+    }
+
+    var isTtsAvailable: Bool {
+        serverIosSettings?.ttsConfigured == true
     }
 
     func agentDisplayName(_ type: String) -> String {
@@ -261,9 +275,11 @@ final class AppModel: ObservableObject {
         folders = []
         conversations = []
         agents = []
+        serverIosSettings = nil
         agentOptionsByType = [:]
         serverVersion = nil
         serverLatencyMs = nil
+        serverIosSettings = nil
         listError = nil
         phase = .connecting
         refreshTask?.cancel()
@@ -286,14 +302,18 @@ final class AppModel: ObservableObject {
             async let conversationList = client.listAllConversations()
             async let agentList = client.listAgents()
             async let health = try? client.healthInfo()
-            let (nextFolders, nextConversations, nextAgents, healthInfo) = try await (
-                folderList, conversationList, agentList, health
+            async let iosCfg = try? client.getIosServerSettings()
+            let (nextFolders, nextConversations, nextAgents, healthInfo, loadedIosCfg) = try await (
+                folderList, conversationList, agentList, health, iosCfg
             )
             if Task.isCancelled { return }
             folders = nextFolders
             conversations = nextConversations
             agents = nextAgents
             serverVersion = healthInfo?.version
+            if let loadedIosCfg {
+                serverIosSettings = loadedIosCfg
+            }
             let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
             serverLatencyMs = ms
             if let id = activeServerId {
@@ -468,6 +488,7 @@ final class AppModel: ObservableObject {
         folders = []
         conversations = []
         agents = []
+        serverIosSettings = nil
         if let fallback {
             select(fallback)
         } else {
@@ -695,15 +716,16 @@ final class AppModel: ObservableObject {
             speechError = "还没有可用的服务器令牌"
             return
         }
-        guard !server.speechURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            speechError = "未配置语音服务器地址"
+        let speechURL = effectiveSpeechURL
+        guard !speechURL.isEmpty else {
+            speechError = "服务端未启用或未配置语音输入"
             return
         }
         speechError = nil
         isRecording = true
         speechTranscript = ""
         keepAlive.setAudioSuspended(true)
-        voice.start(server: server, token: token, sessionId: sessionId)
+        voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
     }
 
     func stopSpeech() {
@@ -725,6 +747,11 @@ final class AppModel: ObservableObject {
             speechError = "还没有可用的服务器令牌"
             return
         }
+        guard isTtsAvailable else {
+            speechError = "服务端未启用或未配置文字转语音"
+            return
+        }
+        speechError = nil
         isSpeaking = true
         keepAlive.setAudioSuspended(true)
         voice.speak(text: text, server: server, token: token)

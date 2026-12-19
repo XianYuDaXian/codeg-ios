@@ -174,13 +174,9 @@ struct ServerEditorSheet: View {
                 SecureField("访问令牌", text: $token)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                TextField("语音服务器地址（可选）", text: $speechURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
                 Toggle("置顶", isOn: $pinned)
             } footer: {
-                Text("地址需要 http 或 https。访问令牌留空则保留已保存的令牌。语音地址可留空，或填写 ws / wss。")
+                Text("地址需要 http 或 https。访问令牌留空则保留已保存的令牌。")
             }
             if let serverId {
                 Section {

@@ -152,3 +152,68 @@ enum CodegActivityLink {
         }
     }
 }
+
+/// Strips Markdown formatting and unwraps common JSON tool payloads for clean Dynamic Island & notification previews.
+enum CodegPlainText {
+    static func cleanSummary(_ raw: String, maxChars: Int = 140) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        // Unwrap JSON tool input payloads such as {"query":"...","limit":5}
+        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["description", "toolSummary", "query", "CommandLine", "command", "cmd", "Path", "path", "file_path", "prompt"] {
+                if let val = dict[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return truncate(stripMarkdown(val), maxChars: maxChars)
+                }
+            }
+        }
+        return truncate(stripMarkdown(trimmed), maxChars: maxChars)
+    }
+
+    static func stripMarkdown(_ raw: String) -> String {
+        var text = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        // Remove fenced code block delimiters ```lang
+        text = replacing(text, pattern: #"```[a-zA-Z0-9_-]*"#, with: " ")
+        // Markdown images ![alt](url) -> alt
+        text = replacing(text, pattern: #"!\[([^\]]*)\]\([^\)]+\)"#, with: "$1")
+        // Markdown links [label](url) -> label
+        text = replacing(text, pattern: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1")
+        // Line-start headings, blockquotes, bullet/numbered list markers
+        text = replacing(text, pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "")
+        text = replacing(text, pattern: #"(?m)^\s*>\s?"#, with: "")
+        text = replacing(text, pattern: #"(?m)^\s*[-*+]\s+"#, with: "")
+        text = replacing(text, pattern: #"(?m)^\s*\d+\.\s+"#, with: "")
+        // Horizontal rules
+        text = replacing(text, pattern: #"(?m)^\s*([-*_]){3,}\s*$"#, with: "")
+        // Inline emphasis, strikethrough, inline code backticks, table pipes
+        text = text.replacingOccurrences(of: "**", with: "")
+        text = text.replacingOccurrences(of: "__", with: "")
+        text = text.replacingOccurrences(of: "~~", with: "")
+        text = text.replacingOccurrences(of: "`", with: "")
+        text = replacing(text, pattern: #"(?<!\w)\*([^\*\n]+)\*(?!\w)"#, with: "$1")
+        text = replacing(text, pattern: #"(?<!\w)_([^_\n]+)_(?!\w)"#, with: "$1")
+        text = text.replacingOccurrences(of: "|", with: " ")
+
+        // Collapse whitespace & newlines into crisp single-line/clean prose
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed
+    }
+
+    private static func replacing(_ text: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
+    private static func truncate(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        return String(text.prefix(maxChars - 1)) + "…"
+    }
+}

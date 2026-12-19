@@ -490,6 +490,88 @@ struct LiveSnapshotState: Equatable {
     let eventSeq: Int
     let modes: SessionModeStateInfo?
     let configOptions: [SessionConfigOptionInfo]
+    let asyncTasks: [AsyncTaskRecord]
+}
+
+// MARK: - Background Async Tasks & Subagents
+
+struct AsyncTaskRecord: Identifiable, Equatable {
+    let taskId: String
+    var name: String
+    var taskType: String
+    var description: String
+    var state: String // running, completed, failed, stopped
+    var summary: String?
+    var lastToolName: String?
+    var outputFilePath: String?
+    var toolCallId: String?
+    var phase: String?
+    var currentAgent: String?
+    var exitCode: Int?
+    var outputTail: String?
+    var canStop: Bool
+    var childSessionId: String?
+
+    var id: String { taskId }
+
+    var isRunning: Bool {
+        state == "running" || state == "in_progress" || state == "pending"
+    }
+
+    var typeBadge: String {
+        switch taskType.lowercased() {
+        case "shell": return "终端"
+        case "workflow": return "工作流"
+        case "monitor": return "监控"
+        default: return "后台任务"
+        }
+    }
+}
+
+struct AsyncTaskDeltaPayload: Equatable {
+    let taskId: String
+    let spawned: Bool
+    let name: String?
+    let taskType: String?
+    let description: String?
+    let canStop: Bool?
+    let state: String?
+    let summary: String?
+    let lastToolName: String?
+    let outputFilePath: String?
+    let toolCallId: String?
+    let phase: String?
+    let currentAgent: String?
+    let exitCode: Int?
+    let outputTail: String?
+    let childSessionId: String?
+}
+
+struct SubagentItem: Identifiable, Equatable {
+    enum Source: Equatable {
+        case inlineTool(toolCallId: String)
+        case childConversation(conversationId: Int)
+    }
+
+    let id: String
+    let source: Source
+    var title: String
+    var agentName: String
+    var prompt: String?
+    var status: String // running, completed, failed
+    var thinkingText: String
+    var outputText: String
+    var toolCalls: [ToolCallInfo]
+    var childConversationId: Int?
+
+    var isRunning: Bool {
+        status == "running" || status == "in_progress" || status == "pending"
+    }
+}
+
+struct FilePreviewContent: Decodable, Equatable {
+    let path: String
+    let content: String
 }
 
 // MARK: - Agent Options (Models, Thinking Effort, Modes, Commands)
@@ -794,10 +876,75 @@ struct ServerIosSettings: Codable, Equatable {
     var notifyOnWaiting: Bool
     var notifyOnCompleted: Bool
     var notifyOnFailed: Bool
+    var speechEnabled: Bool
+    var speechUrl: String
+    var speechConfigured: Bool
+    var ttsEnabled: Bool
     var ttsUrl: String
     var ttsHasApiKey: Bool
     var ttsConfigured: Bool
     var barkConfigured: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case barkEnabled, barkUrl, serverId
+        case notifyOnRunning, notifyOnWaiting, notifyOnCompleted, notifyOnFailed
+        case speechEnabled, speechUrl, speechConfigured
+        case ttsEnabled, ttsUrl, ttsHasApiKey, ttsConfigured
+        case barkConfigured
+    }
+
+    init(
+        barkEnabled: Bool,
+        barkUrl: String,
+        serverId: String,
+        notifyOnRunning: Bool,
+        notifyOnWaiting: Bool,
+        notifyOnCompleted: Bool,
+        notifyOnFailed: Bool,
+        speechEnabled: Bool = true,
+        speechUrl: String = "",
+        speechConfigured: Bool = false,
+        ttsEnabled: Bool = true,
+        ttsUrl: String = "",
+        ttsHasApiKey: Bool = false,
+        ttsConfigured: Bool = false,
+        barkConfigured: Bool = false
+    ) {
+        self.barkEnabled = barkEnabled
+        self.barkUrl = barkUrl
+        self.serverId = serverId
+        self.notifyOnRunning = notifyOnRunning
+        self.notifyOnWaiting = notifyOnWaiting
+        self.notifyOnCompleted = notifyOnCompleted
+        self.notifyOnFailed = notifyOnFailed
+        self.speechEnabled = speechEnabled
+        self.speechUrl = speechUrl
+        self.speechConfigured = speechConfigured
+        self.ttsEnabled = ttsEnabled
+        self.ttsUrl = ttsUrl
+        self.ttsHasApiKey = ttsHasApiKey
+        self.ttsConfigured = ttsConfigured
+        self.barkConfigured = barkConfigured
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        barkEnabled = try c.decodeIfPresent(Bool.self, forKey: .barkEnabled) ?? true
+        barkUrl = try c.decodeIfPresent(String.self, forKey: .barkUrl) ?? ""
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        notifyOnRunning = try c.decodeIfPresent(Bool.self, forKey: .notifyOnRunning) ?? false
+        notifyOnWaiting = try c.decodeIfPresent(Bool.self, forKey: .notifyOnWaiting) ?? true
+        notifyOnCompleted = try c.decodeIfPresent(Bool.self, forKey: .notifyOnCompleted) ?? true
+        notifyOnFailed = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFailed) ?? true
+        speechEnabled = try c.decodeIfPresent(Bool.self, forKey: .speechEnabled) ?? true
+        speechUrl = try c.decodeIfPresent(String.self, forKey: .speechUrl) ?? ""
+        speechConfigured = try c.decodeIfPresent(Bool.self, forKey: .speechConfigured) ?? false
+        ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
+        ttsUrl = try c.decodeIfPresent(String.self, forKey: .ttsUrl) ?? ""
+        ttsHasApiKey = try c.decodeIfPresent(Bool.self, forKey: .ttsHasApiKey) ?? false
+        ttsConfigured = try c.decodeIfPresent(Bool.self, forKey: .ttsConfigured) ?? false
+        barkConfigured = try c.decodeIfPresent(Bool.self, forKey: .barkConfigured) ?? false
+    }
 
     static let empty = ServerIosSettings(
         barkEnabled: true,
@@ -806,10 +953,6 @@ struct ServerIosSettings: Codable, Equatable {
         notifyOnRunning: false,
         notifyOnWaiting: true,
         notifyOnCompleted: true,
-        notifyOnFailed: true,
-        ttsUrl: "",
-        ttsHasApiKey: false,
-        ttsConfigured: false,
-        barkConfigured: false
+        notifyOnFailed: true
     )
 }

@@ -85,6 +85,13 @@ final class AudioCoordinator {
         emit(Bridge.ttsState, requestId, ["state": state == "ended" || state == "failed" ? "stopped" : state])
     }
 
+    func failTTS(requestId: String, message: String) {
+        guard let tts, tts.id == requestId, tts.generation == generation, !isRetired else { return }
+        self.tts = nil
+        emit(Bridge.ttsState, requestId, ["state": "stopped"])
+        fail(id: requestId, code: "tts_failed", message: message, requestType: Bridge.ttsPlay)
+    }
+
     private func startSpeech(id: String, payload: [String: Any]) {
         guard AudioBridge.engine != nil else {
             isCapturing = false

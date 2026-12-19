@@ -7,7 +7,7 @@ final class AudioGraph {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let pump = PCMPump()
-    private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothA2DP]
+    private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
 
     private var attached = false
     private var activated = false
@@ -64,7 +64,16 @@ final class AudioGraph {
     }
 
     func startCapture() throws {
-        if !activated { try activate() }
+        try session.setCategory(.playAndRecord, mode: echoControl ? .voiceChat : .default, options: options)
+        try session.setPreferredIOBufferDuration(0.02)
+        try session.setActive(true)
+        activated = true
+        if !attached {
+            engine.attach(player)
+            attached = true
+        }
+        applyRoute()
+        installObservers()
         _ = try prepareInput()
         do {
             if !engine.isRunning {
@@ -107,8 +116,25 @@ final class AudioGraph {
         }
     }
 
+    func activateForPlaybackOnly() throws {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+        try session.setActive(true)
+        activated = true
+        if !attached {
+            engine.attach(player)
+            attached = true
+        }
+        installObservers()
+    }
+
     func play(url: URL, token: Int) throws {
-        if !activated { try activate() }
+        if !capturing {
+            try activateForPlaybackOnly()
+        } else if !activated {
+            try activate()
+        } else {
+            try? session.setActive(true)
+        }
         let file = try AVAudioFile(forReading: url)
         playToken = token
         player.stop()

@@ -64,9 +64,9 @@ struct SettingsView: View {
                     }
 
                     NavigationLink {
-                        ServerPushAndTtsSettingsPage()
+                        ServerPushSettingsPage()
                     } label: {
-                        settingsRow(icon: "bell.badge", title: "通知推送 (Bark) 与语音代理", detail: "服务端持久化")
+                        settingsRow(icon: "bell.badge", title: "通知推送 (Bark)", detail: "服务端持久化")
                     }
 
                     NavigationLink {
@@ -415,12 +415,11 @@ private struct ServerMcpSettingsPage: View {
     }
 }
 
-private struct ServerPushAndTtsSettingsPage: View {
+private struct ServerPushSettingsPage: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
 
     @State private var settings = ServerIosSettings.empty
-    @State private var ttsApiKeyInput = ""
     @State private var loading = true
     @State private var saving = false
     @State private var testing = false
@@ -465,22 +464,6 @@ private struct ServerPushAndTtsSettingsPage: View {
             .listRowBackground(palette.groupedCard)
 
             Section {
-                TextField("TTS 上游接口地址 (http/https)", text: $settings.ttsUrl)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                SecureField(
-                    settings.ttsHasApiKey ? "已保存 API Key（留空保持不变）" : "填写 TTS API Key",
-                    text: $ttsApiKeyInput
-                )
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            } header: {
-                Text("服务端 TTS 朗读代理")
-            }
-            .listRowBackground(palette.groupedCard)
-
-            Section {
                 Button {
                     Task { await save() }
                 } label: {
@@ -519,7 +502,7 @@ private struct ServerPushAndTtsSettingsPage: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.groupedBackground.ignoresSafeArea())
-        .navigationTitle("通知与语音代理")
+        .navigationTitle("通知推送 (Bark)")
         .task { await load() }
     }
 
@@ -535,7 +518,7 @@ private struct ServerPushAndTtsSettingsPage: View {
             feedbackMessage = nil
         } catch {
             feedbackIsError = true
-            feedbackMessage = "读取服务端 iOS 设置失败（请确认服务端已更新）：\(error.localizedDescription)"
+            feedbackMessage = "读取服务端推送设置失败（请确认服务端已更新）：\(error.localizedDescription)"
         }
         loading = false
     }
@@ -544,7 +527,7 @@ private struct ServerPushAndTtsSettingsPage: View {
         guard let client = model.apiClient else { return }
         saving = true
         defer { saving = false }
-        var payload: [String: Any] = [
+        let payload: [String: Any] = [
             "barkEnabled": settings.barkEnabled,
             "barkUrl": settings.barkUrl,
             "serverId": settings.serverId,
@@ -552,15 +535,9 @@ private struct ServerPushAndTtsSettingsPage: View {
             "notifyOnWaiting": settings.notifyOnWaiting,
             "notifyOnCompleted": settings.notifyOnCompleted,
             "notifyOnFailed": settings.notifyOnFailed,
-            "ttsUrl": settings.ttsUrl,
         ]
-        let trimmedKey = ttsApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
-            payload["ttsApiKey"] = trimmedKey
-        }
         do {
             settings = try await client.saveIosServerSettings(payload)
-            ttsApiKeyInput = ""
             feedbackIsError = false
             feedbackMessage = "已保存并立即生效"
         } catch {

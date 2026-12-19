@@ -42,12 +42,14 @@ final class ChatSession: ObservableObject {
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
-    // Live session options & Keysmith state
+    // Live session options, Keysmith, background tasks & subagents
     @Published private(set) var modes: SessionModeStateInfo?
     @Published private(set) var configOptions: [SessionConfigOptionInfo] = []
     @Published private(set) var keysmithStatus: KeysmithSessionStatus?
     @Published private(set) var keysmithBusy: Bool = false
     @Published private(set) var noticeMessage: String?
+    @Published private(set) var asyncTasks: [AsyncTaskRecord] = []
+    @Published private(set) var subagents: [SubagentItem] = []
 
     var onConversationChanged: (() -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
@@ -143,12 +145,39 @@ final class ChatSession: ObservableObject {
 
     func start() async {
         stopped = false
+        if case .closed = phase {
+            await reconnect()
+            return
+        }
+        if case .failed = phase {
+            await reconnect()
+            return
+        }
         if conversationId != nil {
             await loadHistory()
         }
         if connectionIdValue != nil {
             resumeSocket()
             return
+        }
+        await connect()
+    }
+
+    func reconnect() async {
+        stopped = false
+        if let cid = connectionIdValue {
+            try? await client.disconnect(connectionId: cid)
+        }
+        socket?.detach(subscriptionId: subscriptionId)
+        socket?.disconnect()
+        socket = nil
+        connectionIdValue = nil
+        hasOpened = false
+        lastAppliedSeq = 0
+        errorMessage = nil
+        isPrompting = false
+        if conversationId != nil {
+            await loadHistory()
         }
         await connect()
     }
@@ -160,6 +189,10 @@ final class ChatSession: ObservableObject {
             guard !stopped, conversationId == id else { return }
             turns = detail.turns
             if title == nil { title = detail.summary.title }
+            rebuildHistoricalSubagents()
+            Task { [weak self] in
+                await self?.refreshChildConversations()
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -167,8 +200,80 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    func refreshChildConversations() async {
+        guard !stopped, let id = conversationId else { return }
+        guard let children = try? await client.listChildConversations(parentConversationId: id) else { return }
+        guard !stopped, conversationId == id else { return }
+        for child in children {
+            let itemId = "conv-\(child.id)"
+            let label = (child.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "\(child.agentType.capitalized) 子会话 #\(child.id)"
+            let status: String
+            switch child.status.lowercased() {
+            case "running", "in_progress", "prompting":
+                status = isPrompting ? "running" : "completed"
+            case "failed", "error":
+                status = "failed"
+            case "cancelled", "stopped":
+                status = "cancelled"
+            default:
+                status = "completed"
+            }
+            if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+                subagents[idx].title = label
+                subagents[idx].status = status
+            } else {
+                subagents.append(SubagentItem(
+                    id: itemId,
+                    source: .childConversation(conversationId: child.id),
+                    title: label,
+                    agentName: child.agentType.capitalized,
+                    prompt: nil,
+                    status: status,
+                    thinkingText: "",
+                    outputText: "",
+                    toolCalls: [],
+                    childConversationId: child.id
+                ))
+            }
+        }
+    }
+
+    func loadChildConversationTurns(conversationId childId: Int) async -> [MessageTurn] {
+        guard let detail = try? await client.getFolderConversation(conversationId: childId, tailTurns: 60) else {
+            return []
+        }
+        return detail.turns
+    }
+
+    func stopAsyncTask(_ taskId: String) async {
+        guard let cid = connectionIdValue else { return }
+        do {
+            try await client.stopAsyncTask(connectionId: cid, taskId: taskId)
+            if let idx = asyncTasks.firstIndex(where: { $0.taskId == taskId }) {
+                asyncTasks[idx].status = "stopped"
+            }
+        } catch {
+            noticeMessage = "停止后台任务失败：\(readable(error))"
+        }
+    }
+
+    func clearSettledAsyncTasks() {
+        asyncTasks.removeAll { !$0.isRunning }
+    }
+
+    func loadTaskOutputFile(path: String) async -> String? {
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try? await client.readFilePreview(path: path).content
+    }
+
     func send(text: String, attachments: [PromptAttachment]) async {
         do {
+            if case .closed = phase {
+                await reconnect()
+            } else if case .failed = phase {
+                await reconnect()
+            }
             if connectionIdValue == nil || conversationId == nil {
                 if conversationId == nil {
                     if let targetFolderId = folderId {
@@ -516,6 +621,8 @@ final class ChatSession: ObservableObject {
         if folderId == nil { folderId = snapshot.folderId }
         if let snapModes = snapshot.modes { modes = snapModes }
         if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
+        asyncTasks = snapshot.asyncTasks
+        syncLiveSubagentsFromBlocks()
         if isPrompting {
             emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
         }
@@ -534,9 +641,16 @@ final class ChatSession: ObservableObject {
     private func handleDetached(_ reason: String?) {
         switch reason {
         case "connection_gone":
+            socket?.detach(subscriptionId: subscriptionId)
+            socket?.disconnect()
+            socket = nil
+            connectionIdValue = nil
+            hasOpened = false
+            lastAppliedSeq = 0
             phase = .closed
             errorMessage = "连接已断开"
             isPrompting = false
+            finalizeRunningInlineSubagents(status: "cancelled")
         case "lagged", "server_shutdown":
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
@@ -555,7 +669,10 @@ final class ChatSession: ObservableObject {
         }
         switch AcpEvent.parse(envelope) {
         case .contentDelta(let text, let parent):
-            guard parent == nil else { return }
+            if let parent, !parent.isEmpty {
+                appendSubagentText(toolCallId: parent, text: text, thinking: false)
+                return
+            }
             appendText(text, thinking: false)
             isPrompting = true
             emitActivity(
@@ -565,7 +682,10 @@ final class ChatSession: ObservableObject {
                 summaryText: currentSummaryExcerpt()
             )
         case .thinking(let text, let parent):
-            guard parent == nil else { return }
+            if let parent, !parent.isEmpty {
+                appendSubagentText(toolCallId: parent, text: text, thinking: true)
+                return
+            }
             appendText(text, thinking: true)
             isPrompting = true
             emitActivity(
@@ -576,6 +696,9 @@ final class ChatSession: ObservableObject {
             )
         case .toolCall(let info):
             upsertTool(info)
+            if Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+                upsertInlineSubagent(from: info)
+            }
             isPrompting = true
             let toolLabel = info.title.isEmpty ? "执行工具" : info.title
             emitActivity(
@@ -588,6 +711,15 @@ final class ChatSession: ObservableObject {
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append):
             updateTool(
                 id: toolCallId,
+                title: title,
+                status: status,
+                content: content,
+                rawInput: rawInput,
+                rawOutput: rawOutput,
+                append: append
+            )
+            updateInlineSubagent(
+                toolCallId: toolCallId,
                 title: title,
                 status: status,
                 content: content,
@@ -653,6 +785,8 @@ final class ChatSession: ObservableObject {
             pendingPlanApproval = nil
             pendingUserText = nil
             optimisticUserText = nil
+            let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
+            finalizeRunningInlineSubagents(status: finalSubagentStatus)
             let state: String
             let label: String
             if stopReason == "cancelled" {
@@ -723,6 +857,8 @@ final class ChatSession: ObservableObject {
             }
         case .configOptionRejected(let optionName, let requested, let actual):
             noticeMessage = "\(optionName) 无法设为 \(requested)，已保持 \(actual)"
+        case .asyncTask(let delta):
+            applyAsyncTaskDelta(delta)
         case .unknown:
             break
         }
@@ -773,13 +909,271 @@ final class ChatSession: ObservableObject {
     }
 
     private func compactExcerpt(_ raw: String) -> String {
-        let single = raw
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-        guard single.count > 140 else { return single }
-        return "…" + String(single.suffix(136))
+        CodegPlainText.cleanSummary(raw, maxChars: 132)
+    }
+
+    // MARK: - Async Tasks & Subagents
+
+    private func applyAsyncTaskDelta(_ delta: AsyncTaskDeltaPayload) {
+        if let idx = asyncTasks.firstIndex(where: { $0.taskId == delta.taskId }) {
+            if let toolCallId = delta.toolCallId { asyncTasks[idx].toolCallId = toolCallId }
+            if let description = delta.description, !description.isEmpty { asyncTasks[idx].description = description }
+            if let taskType = delta.taskType, !taskType.isEmpty { asyncTasks[idx].taskType = taskType }
+            if let status = delta.status, !status.isEmpty { asyncTasks[idx].status = status }
+            if let summary = delta.summary, !summary.isEmpty { asyncTasks[idx].summary = summary }
+            if let path = delta.outputFilePath, !path.isEmpty { asyncTasks[idx].outputFilePath = path }
+            if let tail = delta.outputTail, !tail.isEmpty { asyncTasks[idx].outputTail = tail }
+            if let started = delta.startedAtMs { asyncTasks[idx].startedAtMs = started }
+            if let updated = delta.updatedAtMs { asyncTasks[idx].updatedAtMs = updated }
+            if let elapsed = delta.elapsedMs { asyncTasks[idx].elapsedMs = elapsed }
+            if let uses = delta.toolUses { asyncTasks[idx].toolUses = uses }
+            if let tokens = delta.tokens { asyncTasks[idx].tokens = tokens }
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        asyncTasks.append(AsyncTaskRecord(
+            taskId: delta.taskId,
+            toolCallId: delta.toolCallId,
+            description: delta.description ?? delta.summary ?? "后台任务",
+            taskType: delta.taskType,
+            status: delta.status ?? "running",
+            summary: delta.summary,
+            outputFilePath: delta.outputFilePath,
+            outputTail: delta.outputTail,
+            startedAtMs: delta.startedAtMs ?? nowMs,
+            updatedAtMs: delta.updatedAtMs ?? nowMs,
+            elapsedMs: delta.elapsedMs,
+            toolUses: delta.toolUses,
+            tokens: delta.tokens
+        ))
+    }
+
+    private func syncLiveSubagentsFromBlocks() {
+        for block in liveBlocks {
+            if case .toolCall(let info) = block.kind,
+               Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+                upsertInlineSubagent(from: info)
+            }
+        }
+    }
+
+    private func rebuildHistoricalSubagents() {
+        var liveRunningIds = Set<String>()
+        if isPrompting {
+            for block in liveBlocks {
+                if case .toolCall(let info) = block.kind {
+                    liveRunningIds.insert(info.id)
+                }
+            }
+        }
+        for turn in turns {
+            var results: [String: (String?, Bool)] = [:]
+            for block in turn.blocks {
+                if case .toolResult(let id, let output, let isError) = block, let id, !id.isEmpty {
+                    results[id] = (output, isError)
+                }
+            }
+            for (index, block) in turn.blocks.enumerated() {
+                guard case .toolUse(let rawId, let name, let input, let status) = block else { continue }
+                guard Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
+                let toolId = rawId ?? "hist-\(turn.id)-\(index)"
+                let itemId = "tool-\(toolId)"
+                let matched = rawId.flatMap { results[$0] }
+                let parsed = Self.extractSubagentMeta(name: name, input: input)
+                let resolvedStatus: String
+                if liveRunningIds.contains(toolId) {
+                    resolvedStatus = "running"
+                } else if let matched {
+                    resolvedStatus = matched.1 ? "failed" : "completed"
+                } else if let s = status?.lowercased(), s == "failed" || s == "error" {
+                    resolvedStatus = "failed"
+                } else if let s = status?.lowercased(), s == "completed" {
+                    resolvedStatus = "completed"
+                } else {
+                    // Historical turn without a result was interrupted/cancelled — never spin forever.
+                    resolvedStatus = "cancelled"
+                }
+                let output = matched?.0 ?? ""
+                if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+                    subagents[idx].title = parsed.title
+                    subagents[idx].agentName = parsed.agentName
+                    if subagents[idx].prompt == nil { subagents[idx].prompt = parsed.prompt }
+                    subagents[idx].status = resolvedStatus
+                    if !output.isEmpty && subagents[idx].outputText.isEmpty {
+                        subagents[idx].outputText = output
+                    }
+                } else {
+                    subagents.append(SubagentItem(
+                        id: itemId,
+                        source: .inlineTool(toolCallId: toolId),
+                        title: parsed.title,
+                        agentName: parsed.agentName,
+                        prompt: parsed.prompt,
+                        status: resolvedStatus,
+                        thinkingText: "",
+                        outputText: output,
+                        toolCalls: [],
+                        childConversationId: nil
+                    ))
+                }
+            }
+        }
+    }
+
+    private func upsertInlineSubagent(from info: ToolCallInfo) {
+        let itemId = "tool-\(info.id)"
+        let meta = Self.extractSubagentMeta(name: info.title, input: info.rawInput)
+        let status = info.status.isEmpty ? "running" : info.status
+        let out = info.rawOutput ?? info.content ?? ""
+        if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+            subagents[idx].title = meta.title
+            subagents[idx].agentName = meta.agentName
+            if let prompt = meta.prompt, !prompt.isEmpty { subagents[idx].prompt = prompt }
+            subagents[idx].status = status
+            if !out.isEmpty { subagents[idx].outputText = out }
+            return
+        }
+        subagents.append(SubagentItem(
+            id: itemId,
+            source: .inlineTool(toolCallId: info.id),
+            title: meta.title,
+            agentName: meta.agentName,
+            prompt: meta.prompt,
+            status: status,
+            thinkingText: "",
+            outputText: out,
+            toolCalls: [],
+            childConversationId: nil
+        ))
+    }
+
+    private func updateInlineSubagent(
+        toolCallId: String,
+        title: String?,
+        status: String?,
+        content: String?,
+        rawInput: String?,
+        rawOutput: String?,
+        append: Bool
+    ) {
+        let itemId = "tool-\(toolCallId)"
+        guard let idx = subagents.firstIndex(where: { $0.id == itemId }) else {
+            if Self.isSubagentTool(name: title ?? "", kind: nil, input: rawInput) {
+                let info = ToolCallInfo(
+                    id: toolCallId,
+                    title: title ?? "Subagent",
+                    kind: "subagent",
+                    status: status ?? "running",
+                    content: content,
+                    rawInput: rawInput,
+                    rawOutput: rawOutput,
+                    isError: status == "failed"
+                )
+                upsertInlineSubagent(from: info)
+            }
+            return
+        }
+        if let rawInput, !rawInput.isEmpty {
+            let meta = Self.extractSubagentMeta(name: title ?? subagents[idx].agentName, input: rawInput)
+            subagents[idx].title = meta.title
+            subagents[idx].agentName = meta.agentName
+            if let p = meta.prompt, !p.isEmpty { subagents[idx].prompt = p }
+        }
+        if let status, !status.isEmpty {
+            subagents[idx].status = status
+        }
+        if let rawOutput, !rawOutput.isEmpty {
+            if append {
+                subagents[idx].outputText += rawOutput
+            } else {
+                subagents[idx].outputText = rawOutput
+            }
+        } else if let content, !content.isEmpty {
+            if subagents[idx].outputText.isEmpty || !append {
+                subagents[idx].outputText = content
+            }
+        }
+    }
+
+    private func appendSubagentText(toolCallId: String, text: String, thinking: Bool) {
+        let itemId = "tool-\(toolCallId)"
+        if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+            if thinking {
+                subagents[idx].thinkingText += text
+            } else {
+                subagents[idx].outputText += text
+            }
+            return
+        }
+        subagents.append(SubagentItem(
+            id: itemId,
+            source: .inlineTool(toolCallId: toolCallId),
+            title: "子代理",
+            agentName: "Agent",
+            prompt: nil,
+            status: "running",
+            thinkingText: thinking ? text : "",
+            outputText: thinking ? "" : text,
+            toolCalls: [],
+            childConversationId: nil
+        ))
+    }
+
+    private func finalizeRunningInlineSubagents(status: String) {
+        for idx in subagents.indices {
+            if case .inlineTool = subagents[idx].source, subagents[idx].isRunning {
+                subagents[idx].status = status
+            }
+        }
+    }
+
+    private static func isSubagentTool(name: String, kind: String?, input: String?) -> Bool {
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerKind = (kind ?? "").lowercased()
+        if lowerKind == "subagent" || lowerKind == "agent" || lowerKind == "delegate" {
+            return true
+        }
+        if lowerName == "agent"
+            || lowerName == "task"
+            || lowerName.contains("subagent")
+            || lowerName.contains("delegate_to_agent")
+            || lowerName == "spawn_agent" {
+            return true
+        }
+        if let raw = input,
+           raw.contains("\"subagent_type\"") || raw.contains("\"variant\":\"Task\"") || raw.contains("\"agent_type\"") {
+            return true
+        }
+        return false
+    }
+
+    private static func extractSubagentMeta(name: String, input: String?) -> (title: String, agentName: String, prompt: String?) {
+        let fallbackName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Agent" : name
+        guard let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (fallbackName, fallbackName, input)
+        }
+        let desc = (dict["description"] as? String)
+            ?? (dict["role"] as? String)
+            ?? (dict["toolSummary"] as? String)
+            ?? (dict["title"] as? String)
+        let prompt = (dict["prompt"] as? String)
+            ?? (dict["task"] as? String)
+            ?? (dict["instructions"] as? String)
+        let agent = (dict["subagent_type"] as? String)
+            ?? (dict["agent_type"] as? String)
+            ?? (dict["typeName"] as? String)
+            ?? fallbackName
+        let cleanTitle: String
+        if let desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cleanTitle = CodegPlainText.cleanSummary(desc, maxChars: 60)
+        } else if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cleanTitle = CodegPlainText.cleanSummary(prompt, maxChars: 60)
+        } else {
+            cleanTitle = agent
+        }
+        return (cleanTitle, agent, prompt)
     }
 
     private func isRejectOption(_ kind: String) -> Bool {
