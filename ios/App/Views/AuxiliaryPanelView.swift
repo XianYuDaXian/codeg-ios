@@ -362,7 +362,10 @@ struct AuxiliaryPanelView: View {
     // MARK: - 1b. 计划任务卡片 & 消息导航 (Plan & Message Nav)
 
     private func planChecklistCard(entries: [PlanEntry]) -> some View {
-        let completedCount = entries.filter { $0.status.lowercased() == "completed" || $0.status.lowercased() == "done" }.count
+        let completedCount = entries.filter {
+            let st = ($0.status ?? "").lowercased()
+            return st == "completed" || st == "done"
+        }.count
         let ratio = entries.isEmpty ? 0 : Double(completedCount) / Double(entries.count)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -385,8 +388,8 @@ struct AuxiliaryPanelView: View {
                 }
                 .frame(height: 4)
 
-                ForEach(entries) { entry in
-                    let st = entry.status.lowercased()
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                    let st = (entry.status ?? "").lowercased()
                     HStack(alignment: .top, spacing: 8) {
                         if st == "completed" || st == "done" {
                             Image(systemName: "checkmark.circle.fill")
