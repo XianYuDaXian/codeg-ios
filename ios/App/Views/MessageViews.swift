@@ -1,11 +1,47 @@
 import SwiftUI
 import UIKit
 
+struct ToolPieceData: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let status: String
+    let input: String?
+    let output: String?
+    let isError: Bool
+
+    var summaryLine: String {
+        guard let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return ""
+        }
+        if let data = raw.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["CommandLine", "command", "cmd", "Path", "path", "file_path", "TargetFile", "query", "pattern", "toolSummary"] {
+                if let val = dict[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return Self.compact(val)
+                }
+            }
+        }
+        return Self.compact(raw)
+    }
+
+    var isFinished: Bool {
+        status == "completed" || status == "failed" || isError
+    }
+
+    private static func compact(_ raw: String) -> String {
+        let single = raw.replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        if single.count <= 68 { return single }
+        return String(single.prefix(65)) + "…"
+    }
+}
+
 struct TurnPiece: Identifiable {
     enum Body {
         case text(String)
         case thinking(String)
-        case tool(name: String, status: String, input: String?, output: String?, isError: Bool)
+        case toolGroup([ToolPieceData])
         case image(data: String?, mimeType: String?, uri: String?)
         case error(String)
         case plan([PlanEntry])
@@ -24,51 +60,78 @@ func turnPieces(_ blocks: [ContentBlock]) -> [TurnPiece] {
         }
     }
     var used = Set<String>()
-    var pieces: [TurnPiece] = []
+    var rawPieces: [TurnPiece] = []
+    var pendingTools: [ToolPieceData] = []
+
+    func flushTools(_ anchorIndex: Int) {
+        guard !pendingTools.isEmpty else { return }
+        rawPieces.append(TurnPiece(id: "tools-\(anchorIndex)-\(pendingTools[0].id)", body: .toolGroup(pendingTools)))
+        pendingTools.removeAll()
+    }
+
     for (index, block) in blocks.enumerated() {
         switch block {
-        case .text(let text):
-            if !text.isEmpty {
-                pieces.append(TurnPiece(id: "text-\(index)", body: .text(text)))
-            }
-        case .thinking(let text):
-            if !text.isEmpty {
-                pieces.append(TurnPiece(id: "think-\(index)", body: .thinking(text)))
-            }
         case .toolUse(let id, let name, let input, let status):
             let matched = id.flatMap { results[$0] }
             if let id, !id.isEmpty { used.insert(id) }
-            pieces.append(TurnPiece(
+            let isErr = matched?.1 ?? (status == "failed")
+            let inferredStatus: String
+            if let s = status, !s.isEmpty {
+                inferredStatus = s
+            } else if matched != nil {
+                inferredStatus = isErr ? "failed" : "completed"
+            } else {
+                // Historical persisted tool_use in a completed turn defaults to completed rather than stuck clock.
+                inferredStatus = "completed"
+            }
+            pendingTools.append(ToolPieceData(
                 id: "tool-\(index)",
-                body: .tool(
-                    name: name.isEmpty ? "工具" : name,
-                    status: status ?? "",
-                    input: input,
-                    output: matched?.0,
-                    isError: matched?.1 ?? (status == "failed")
-                )
+                name: name.isEmpty ? "工具" : name,
+                status: inferredStatus,
+                input: input,
+                output: matched?.0,
+                isError: isErr
             ))
         case .toolResult(let id, let output, let isError):
             let paired = id.map { used.contains($0) } ?? false
             if !paired {
-                pieces.append(TurnPiece(
+                pendingTools.append(ToolPieceData(
                     id: "result-\(index)",
-                    body: .tool(name: "工具结果", status: isError ? "failed" : "completed", input: nil, output: output, isError: isError)
+                    name: "工具结果",
+                    status: isError ? "failed" : "completed",
+                    input: nil,
+                    output: output,
+                    isError: isError
                 ))
             }
+        case .text(let text):
+            flushTools(index)
+            if !text.isEmpty {
+                rawPieces.append(TurnPiece(id: "text-\(index)", body: .text(text)))
+            }
+        case .thinking(let text):
+            flushTools(index)
+            if !text.isEmpty {
+                rawPieces.append(TurnPiece(id: "think-\(index)", body: .thinking(text)))
+            }
         case .image(let data, let mime, let uri):
-            pieces.append(TurnPiece(id: "image-\(index)", body: .image(data: data, mimeType: mime, uri: uri)))
+            flushTools(index)
+            rawPieces.append(TurnPiece(id: "image-\(index)", body: .image(data: data, mimeType: mime, uri: uri)))
         case .turnError(let message):
-            pieces.append(TurnPiece(id: "err-\(index)", body: .error(message)))
+            flushTools(index)
+            rawPieces.append(TurnPiece(id: "err-\(index)", body: .error(message)))
         case .plan(let entries):
-            pieces.append(TurnPiece(id: "plan-\(index)", body: .plan(entries)))
+            flushTools(index)
+            rawPieces.append(TurnPiece(id: "plan-\(index)", body: .plan(entries)))
         case .other(let type):
+            flushTools(index)
             if !type.isEmpty {
-                pieces.append(TurnPiece(id: "other-\(index)", body: .note(type)))
+                rawPieces.append(TurnPiece(id: "other-\(index)", body: .note(type)))
             }
         }
     }
-    return pieces
+    flushTools(blocks.count)
+    return rawPieces
 }
 
 func assistantPlainText(_ blocks: [ContentBlock]) -> String {
@@ -80,6 +143,7 @@ func assistantPlainText(_ blocks: [ContentBlock]) -> String {
 
 struct TurnView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
     let turn: MessageTurn
     @State private var copied = false
 
@@ -124,22 +188,28 @@ struct TurnView: View {
     }
 
     private var assistantBody: some View {
-        VStack(alignment: .leading, spacing: CodegTheme.s8) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(turnPieces(turn.blocks)) { piece in
                 pieceView(piece)
             }
             if !plain.isEmpty {
-                HStack(spacing: CodegTheme.s4) {
+                HStack(spacing: 4) {
                     Button {
                         UIPasteboard.general.string = plain
                         copied = true
                     } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 4) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            Text(copied ? "已复制" : "复制")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(copied ? palette.success : palette.textTertiary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
-                    .accessibilityLabel(copied ? "已复制" : "复制")
+
                     Button {
                         if model.isSpeaking {
                             model.stopSpeaking()
@@ -147,14 +217,19 @@ struct TurnView: View {
                             model.speak(plain)
                         }
                     } label: {
-                        Image(systemName: model.isSpeaking ? "stop.circle" : "speaker.wave.2")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 4) {
+                            Image(systemName: model.isSpeaking ? "stop.circle" : "speaker.wave.2")
+                            Text(model.isSpeaking ? "停止朗读" : "朗读")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(model.isSpeaking ? palette.accent : palette.textTertiary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 32)
+                        .background(model.isSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
-                    .accessibilityLabel(model.isSpeaking ? "停止朗读" : "朗读")
                 }
-                .foregroundStyle(CodegTheme.textSecondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -163,7 +238,7 @@ struct TurnView: View {
     private var systemBody: some View {
         Text(plain.isEmpty ? "系统消息" : plain)
             .font(CodegTheme.caption)
-            .foregroundStyle(CodegTheme.textSecondary)
+            .foregroundStyle(palette.textTertiary)
             .frame(maxWidth: .infinity)
     }
 
@@ -174,21 +249,21 @@ struct TurnView: View {
             MarkdownText(text)
         case .thinking(let text):
             ThinkingBlock(text: text)
-        case .tool(let name, let status, let input, let output, let isError):
-            ToolCallCard(title: name, status: status, input: input, output: output, isError: isError)
+        case .toolGroup(let tools):
+            ToolGroupCard(tools: tools)
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
         case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(CodegTheme.secondary)
-                .foregroundStyle(CodegTheme.destructive)
+                .foregroundStyle(palette.destructive)
                 .fixedSize(horizontal: false, vertical: true)
         case .plan(let entries):
             PlanBlock(entries: entries)
         case .note(let type):
             Text(type)
                 .font(CodegTheme.caption)
-                .foregroundStyle(CodegTheme.textSecondary)
+                .foregroundStyle(palette.textSecondary)
         }
     }
 
@@ -201,40 +276,78 @@ struct TurnView: View {
 }
 
 struct LiveTurnView: View {
+    @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: CodegTheme.s8) {
-            ForEach(blocks) { block in
-                switch block.kind {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(groupedLiveItems) { item in
+                switch item.body {
                 case .text(let text):
                     MarkdownText(text)
                 case .thinking(let text):
-                    ThinkingBlock(text: text)
-                case .toolCall(let info):
-                    ToolCallCard(
-                        title: info.title.isEmpty ? "工具" : info.title,
-                        status: info.status,
-                        input: info.rawInput,
-                        output: info.rawOutput ?? info.content,
-                        isError: info.isError
-                    )
+                    ThinkingBlock(text: text, isStreaming: isPrompting)
+                case .toolGroup(let tools):
+                    ToolGroupCard(tools: tools)
                 case .plan(let entries):
                     PlanBlock(entries: entries)
+                default:
+                    EmptyView()
                 }
             }
             if isPrompting {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("正在生成")
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(palette.accent)
+                    Text("正在生成…")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private var groupedLiveItems: [TurnPiece] {
+        var result: [TurnPiece] = []
+        var pending: [ToolPieceData] = []
+
+        func flush(_ idx: Int) {
+            guard !pending.isEmpty else { return }
+            result.append(TurnPiece(id: "live-tools-\(idx)-\(pending[0].id)", body: .toolGroup(pending)))
+            pending.removeAll()
+        }
+
+        for (index, block) in blocks.enumerated() {
+            switch block.kind {
+            case .toolCall(let info):
+                pending.append(ToolPieceData(
+                    id: info.id,
+                    name: info.title.isEmpty ? "工具" : info.title,
+                    status: info.status.isEmpty ? "in_progress" : info.status,
+                    input: info.rawInput,
+                    output: info.rawOutput ?? info.content,
+                    isError: info.isError
+                ))
+            case .text(let text):
+                flush(index)
+                result.append(TurnPiece(id: block.id, body: .text(text)))
+            case .thinking(let text):
+                flush(index)
+                result.append(TurnPiece(id: block.id, body: .thinking(text)))
+            case .plan(let entries):
+                flush(index)
+                result.append(TurnPiece(id: block.id, body: .plan(entries)))
+            }
+        }
+        flush(blocks.count)
+        return result
+    }
 }
 
 struct UserBubble: View {
+    @Environment(\.codegPalette) private var palette
     let text: String
 
     var body: some View {
@@ -242,61 +355,315 @@ struct UserBubble: View {
             Spacer(minLength: 48)
             Text(text)
                 .font(CodegTheme.body)
-                .foregroundStyle(Color.white)
+                .foregroundStyle(palette.userBubbleText)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 15)
                 .padding(.vertical, 10)
-                .background(CodegTheme.userBubble, in: RoundedRectangle(cornerRadius: CodegTheme.radiusBubble, style: .continuous))
+                .background(
+                    palette.userBubble,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 20,
+                        bottomLeadingRadius: 20,
+                        bottomTrailingRadius: 6,
+                        topTrailingRadius: 20,
+                        style: .continuous
+                    )
+                )
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 20,
+                        bottomLeadingRadius: 20,
+                        bottomTrailingRadius: 6,
+                        topTrailingRadius: 20,
+                        style: .continuous
+                    )
+                    .stroke(palette.border, lineWidth: 0.5)
+                )
         }
     }
 }
 
 struct ThinkingBlock: View {
+    @Environment(\.codegPalette) private var palette
     let text: String
+    var isStreaming: Bool = false
+    @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup {
-            Text(text)
-                .font(CodegTheme.secondary)
-                .foregroundStyle(CodegTheme.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-                .padding(.top, 4)
-        } label: {
-            Label("思考过程", systemImage: "lightbulb")
-                .font(CodegTheme.secondary)
-                .foregroundStyle(CodegTheme.textSecondary)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13))
+                        .foregroundStyle(isStreaming ? palette.accent : palette.textSecondary)
+                    Text(isStreaming ? "正在思考…" : "思考过程")
+                        .font(CodegTheme.secondary.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            if expanded {
+                Divider().overlay(palette.border)
+                Text(text)
+                    .font(CodegTheme.secondary)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
         }
-        .tint(CodegTheme.textSecondary)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.5)
+        )
+    }
+}
+
+/// Signature Detail: Compact collapsible tool execution timeline card.
+struct ToolGroupCard: View {
+    @Environment(\.codegPalette) private var palette
+    let tools: [ToolPieceData]
+    @State private var expanded = false
+    @State private var expandedToolIds: Set<String> = []
+
+    private var hasRunning: Bool {
+        tools.contains { !$0.isFinished }
+    }
+
+    private var hasError: Bool {
+        tools.contains { $0.isError || $0.status == "failed" }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    statusBadge
+                    Text(headline)
+                        .font(CodegTheme.secondary.weight(.medium))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    if !breakdownText.isEmpty {
+                        Text(breakdownText)
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            if expanded {
+                Divider().overlay(palette.border)
+                VStack(spacing: 0) {
+                    ForEach(Array(tools.enumerated()), id: \.element.id) { idx, tool in
+                        toolRow(tool)
+                        if idx < tools.count - 1 {
+                            Divider().overlay(palette.border)
+                        }
+                    }
+                }
+            }
+        }
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if hasRunning {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(palette.accent)
+                .frame(width: 18, height: 18)
+        } else if hasError {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.destructive)
+                .frame(width: 18, height: 18)
+                .background(palette.destructive.opacity(0.14), in: Circle())
+        } else {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(palette.success)
+                .frame(width: 18, height: 18)
+                .background(palette.success.opacity(0.14), in: Circle())
+        }
+    }
+
+    private var headline: String {
+        if tools.count == 1, let only = tools.first {
+            let preview = only.summaryLine
+            if !preview.isEmpty {
+                return "\(only.name) · \(preview)"
+            }
+            return only.name
+        }
+        if hasRunning {
+            let running = tools.last(where: { !$0.isFinished })?.name ?? "工具"
+            return "正在执行 · \(running) (\(tools.count))"
+        }
+        return "已完成 \(tools.count) 项操作"
+    }
+
+    private var breakdownText: String {
+        guard tools.count > 1 else { return "" }
+        var counts: [String: Int] = [:]
+        for tool in tools {
+            let lower = tool.name.lowercased()
+            if lower.contains("command") || lower.contains("bash") || lower.contains("exec") || lower.contains("shell") {
+                counts["终端", default: 0] += 1
+            } else if lower.contains("read") || lower.contains("view") || lower.contains("list") || lower.contains("find") || lower.contains("grep") {
+                counts["读取", default: 0] += 1
+            } else if lower.contains("edit") || lower.contains("write") || lower.contains("replace") {
+                counts["修改", default: 0] += 1
+            } else {
+                counts["其他", default: 0] += 1
+            }
+        }
+        let ordered = ["终端", "读取", "修改", "其他"].compactMap { key -> String? in
+            guard let n = counts[key], n > 0 else { return nil }
+            return "\(n) 次\(key)"
+        }
+        return ordered.isEmpty ? "" : "· " + ordered.joined(separator: " · ")
+    }
+
+    private func toolRow(_ tool: ToolPieceData) -> some View {
+        let isOpen = expandedToolIds.contains(tool.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if isOpen {
+                    expandedToolIds.remove(tool.id)
+                } else {
+                    expandedToolIds.insert(tool.id)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if tool.isError || tool.status == "failed" {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.destructive)
+                    } else if !tool.isFinished {
+                        ProgressView().controlSize(.mini).tint(palette.accent)
+                    } else {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.success)
+                    }
+
+                    Text(tool.name)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.inlineCodeBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                    if !tool.summaryLine.isEmpty {
+                        Text(tool.summaryLine)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.textTertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            if isOpen {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let input = tool.input, !input.isEmpty {
+                            Text("输入")
+                                .font(CodegTheme.micro.weight(.semibold))
+                                .foregroundStyle(palette.textTertiary)
+                            Text(input)
+                                .font(CodegTheme.code)
+                                .foregroundStyle(palette.textSecondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let output = tool.output, !output.isEmpty {
+                            Text("输出")
+                                .font(CodegTheme.micro.weight(.semibold))
+                                .foregroundStyle(palette.textTertiary)
+                            Text(output)
+                                .font(CodegTheme.code)
+                                .foregroundStyle(tool.isError ? palette.destructive : palette.text)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(10)
+                }
+                .frame(maxHeight: 240)
+                .background(palette.codeBackground)
+            }
+        }
     }
 }
 
 struct PlanBlock: View {
+    @Environment(\.codegPalette) private var palette
     let entries: [PlanEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: CodegTheme.s8) {
-            Label("计划", systemImage: "list.bullet")
+            Label("执行计划", systemImage: "list.bullet")
                 .font(CodegTheme.secondary.weight(.semibold))
-                .foregroundStyle(CodegTheme.text)
+                .foregroundStyle(palette.text)
             ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
                 HStack(alignment: .top, spacing: CodegTheme.s8) {
                     Image(systemName: symbol(entry.status))
-                        .foregroundStyle(CodegTheme.accent)
-                        .accessibilityHidden(true)
+                        .foregroundStyle(entry.status == "completed" ? palette.success : palette.accent)
                         .padding(.top, 2)
                     Text(entry.content)
                         .font(CodegTheme.secondary)
-                        .foregroundStyle(CodegTheme.text)
+                        .foregroundStyle(palette.text)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .padding(CodegTheme.s12)
-        .background(CodegTheme.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusCard, style: .continuous))
+        .padding(12)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: CodegTheme.radiusCard, style: .continuous)
-                .stroke(CodegTheme.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.5)
         )
     }
 
@@ -310,112 +677,50 @@ struct PlanBlock: View {
     }
 }
 
-struct ToolCallCard: View {
-    let title: String
-    let status: String
-    var input: String?
-    var output: String?
-    var isError: Bool
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: CodegTheme.s8) {
-            Button {
-                expanded.toggle()
-            } label: {
-                HStack(spacing: CodegTheme.s8) {
-                    statusIcon
-                    Text(title)
-                        .font(CodegTheme.secondary.weight(.semibold))
-                        .foregroundStyle(CodegTheme.text)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(CodegTheme.caption)
-                        .foregroundStyle(CodegTheme.textSecondary)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel(expanded ? "收起 \(title)" : "展开 \(title)")
-            if expanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: CodegTheme.s8) {
-                        if let input, !input.isEmpty {
-                            Text("输入")
-                                .font(CodegTheme.caption)
-                                .foregroundStyle(CodegTheme.textSecondary)
-                            Text(input)
-                                .font(CodegTheme.code)
-                                .foregroundStyle(CodegTheme.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if let output, !output.isEmpty {
-                            Text("输出")
-                                .font(CodegTheme.caption)
-                                .foregroundStyle(CodegTheme.textSecondary)
-                            Text(output)
-                                .font(CodegTheme.code)
-                                .foregroundStyle(isError ? CodegTheme.destructive : CodegTheme.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-                .frame(maxHeight: 280)
-            }
-        }
-        .padding(.horizontal, CodegTheme.s12)
-        .padding(.vertical, CodegTheme.s4)
-        .background(CodegTheme.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusCard, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: CodegTheme.radiusCard, style: .continuous)
-                .stroke(CodegTheme.border, lineWidth: 1)
-        )
-    }
-
-    @ViewBuilder
-    private var statusIcon: some View {
-        if isError || status == "failed" {
-            Image(systemName: "xmark.octagon.fill")
-                .foregroundStyle(CodegTheme.destructive)
-                .accessibilityHidden(true)
-        } else if status == "completed" {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(CodegTheme.accent)
-                .accessibilityHidden(true)
-        } else if status == "in_progress" {
-            ProgressView()
-                .controlSize(.small)
-                .accessibilityLabel("进行中")
-        } else {
-            Image(systemName: "clock")
-                .foregroundStyle(CodegTheme.textSecondary)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
 struct BlockImage: View {
+    @Environment(\.codegPalette) private var palette
     let data: String?
     let mimeType: String?
     let uri: String?
+    @State private var showFullscreen = false
 
     var body: some View {
         if let raw = data, let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 280, maxHeight: 240)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityLabel("图片")
+            Button {
+                showFullscreen = true
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 260, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.borderStrong, lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(CodegButtonStyle())
+            .fullScreenCover(isPresented: $showFullscreen) {
+                ZStack(alignment: .topTrailing) {
+                    Color.black.ignoresSafeArea()
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .ignoresSafeArea()
+                    Button {
+                        showFullscreen = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(20)
+                    }
+                }
+            }
         } else {
             Label(caption, systemImage: "photo")
                 .font(CodegTheme.secondary)
-                .foregroundStyle(CodegTheme.textSecondary)
+                .foregroundStyle(palette.textSecondary)
                 .lineLimit(2)
         }
     }

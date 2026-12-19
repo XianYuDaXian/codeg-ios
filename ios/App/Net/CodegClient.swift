@@ -138,7 +138,13 @@ final class CodegClient {
         try await call("acp_list_agents")
     }
 
-    func connect(agentType: String, workingDir: String?, sessionId: String?) async throws -> String {
+    func connect(
+        agentType: String,
+        workingDir: String?,
+        sessionId: String?,
+        preferredModeId: String? = nil,
+        preferredConfigValues: [String: String]? = nil
+    ) async throws -> String {
         var args: [String: Any] = [
             "agentType": agentType,
             "workingDir": NSNull(),
@@ -148,7 +154,141 @@ final class CodegClient {
         ]
         if let workingDir { args["workingDir"] = workingDir }
         if let sessionId { args["sessionId"] = sessionId }
+        if let preferredModeId, !preferredModeId.isEmpty { args["preferredModeId"] = preferredModeId }
+        if let preferredConfigValues, !preferredConfigValues.isEmpty {
+            args["preferredConfigValues"] = preferredConfigValues
+        }
         return try await call("acp_connect", args: args)
+    }
+
+    func describeAgentOptions(
+        agentType: String,
+        workingDir: String? = nil,
+        configValues: [String: String]? = nil
+    ) async throws -> AgentOptionsSnapshot {
+        var args: [String: Any] = ["agentType": agentType]
+        if let workingDir, !workingDir.isEmpty { args["workingDir"] = workingDir }
+        if let configValues, !configValues.isEmpty { args["configValues"] = configValues }
+        return try await call("acp_describe_agent_options", args: args)
+    }
+
+    func setMode(connectionId: String, modeId: String) async throws {
+        try await callVoid("acp_set_mode", args: [
+            "connectionId": connectionId,
+            "modeId": modeId,
+        ])
+    }
+
+    func setConfigOption(connectionId: String, configId: String, valueId: String) async throws {
+        try await callVoid("acp_set_config_option", args: [
+            "connectionId": connectionId,
+            "configId": configId,
+            "valueId": valueId,
+        ])
+    }
+
+    func keysmithSession(
+        connectionId: String,
+        prepareInject: Bool? = nil,
+        rewrite: Bool? = nil
+    ) async throws -> KeysmithSessionStatus {
+        var req: [String: Any] = ["connectionId": connectionId]
+        if let prepareInject { req["prepareInject"] = prepareInject }
+        if let rewrite { req["rewrite"] = rewrite }
+        return try await call("keysmith_session", args: ["request": req])
+    }
+
+    func createConversation(folderId: Int, agentType: String, title: String? = nil) async throws -> Int {
+        var args: [String: Any] = [
+            "folderId": folderId,
+            "agentType": agentType,
+        ]
+        if let title { args["title"] = title }
+        return try await call("create_conversation", args: args)
+    }
+
+    func updateConversationPinned(conversationId: Int, pinned: Bool) async throws {
+        try await callVoid("update_conversation_pinned", args: [
+            "conversationId": conversationId,
+            "pinned": pinned,
+        ])
+    }
+
+    func deleteConversation(conversationId: Int) async throws {
+        try await callVoid("delete_conversation", args: [
+            "conversationId": conversationId,
+        ])
+    }
+
+    func getHomeDirectory() async throws -> String {
+        try await call("get_home_directory")
+    }
+
+    func listDirectoryEntries(path: String) async throws -> [DirectoryEntry] {
+        try await call("list_directory_entries", args: ["path": path])
+    }
+
+    func createDirectory(parentPath: String, name: String) async throws -> String {
+        try await call("create_directory", args: [
+            "parentPath": parentPath,
+            "name": name,
+        ])
+    }
+
+    func openFolder(path: String) async throws -> FolderDetail {
+        try await call("open_folder", args: ["path": path])
+    }
+
+    func listWorkspaceFiles(path: String) async throws -> [WorkspaceFileEntry] {
+        try await call("list_workspace_files", args: ["path": path])
+    }
+
+    func healthInfo() async throws -> ServerHealthInfo {
+        try await call("health")
+    }
+
+    func getCodegMcpServiceStatus() async throws -> CodegMcpServiceStatus {
+        try await call("get_codeg_mcp_service_status")
+    }
+
+    func startCodegMcpService() async throws {
+        try await callVoid("start_codeg_mcp_service")
+    }
+
+    func setCodegMcpToolGroup(key: String, enabled: Bool) async throws {
+        try await callVoid("set_codeg_mcp_tool_group", args: [
+            "key": key,
+            "enabled": enabled,
+        ])
+    }
+
+    func listModelProviders() async throws -> [ModelProviderInfo] {
+        try await call("list_model_providers")
+    }
+
+    func getRecentLogs(limit: Int = 60) async throws -> [ServerLogRecord] {
+        try await call("get_recent_logs", args: ["limit": limit])
+    }
+
+    func restartApp() async throws {
+        try await callVoid("restart_app")
+    }
+
+    func getIosServerSettings() async throws -> ServerIosSettings {
+        let data = try await perform("ios/settings/get", args: [:])
+        return try CodegJSON.plainDecoder.decode(ServerIosSettings.self, from: data)
+    }
+
+    func saveIosServerSettings(_ args: [String: Any]) async throws -> ServerIosSettings {
+        let data = try await perform("ios/settings/save", args: args)
+        return try CodegJSON.plainDecoder.decode(ServerIosSettings.self, from: data)
+    }
+
+    func testBarkPush(barkUrl: String?, serverId: String?) async throws {
+        var args: [String: Any] = [:]
+        if let barkUrl, !barkUrl.isEmpty { args["barkUrl"] = barkUrl }
+        if let serverId, !serverId.isEmpty { args["serverId"] = serverId }
+        try await callVoid("ios/settings/test_bark", args: args)
     }
 
     func createChatConversation(agentType: String, title: String? = nil) async throws -> CreateChatConversationResult {

@@ -26,6 +26,10 @@ enum AcpEvent: Equatable {
     case error(message: String, code: String?)
     case statusChanged(status: String)
     case planUpdate([PlanEntry])
+    case sessionConfigOptions([SessionConfigOptionInfo])
+    case modeChanged(modeId: String)
+    case grokModeChanged(permissionMode: String, planMode: Bool)
+    case configOptionRejected(optionName: String, requested: String, actual: String)
     case unknown(String)
 
     static func parse(_ raw: [String: Any]) -> AcpEvent {
@@ -107,6 +111,21 @@ enum AcpEvent: Equatable {
             return .statusChanged(status: CodegJSONRead.string(raw["status"]) ?? "")
         case "plan_update":
             return .planUpdate(CodegJSONRead.array(raw["entries"]).compactMap(CodegJSONRead.planEntry))
+        case "session_config_options":
+            return .sessionConfigOptions(CodegJSONRead.decodeConfigOptions(raw["config_options"]))
+        case "mode_changed":
+            return .modeChanged(modeId: CodegJSONRead.string(raw["mode_id"]) ?? "")
+        case "grok_mode_changed":
+            return .grokModeChanged(
+                permissionMode: CodegJSONRead.string(raw["permission_mode"]) ?? "",
+                planMode: CodegJSONRead.bool(raw["plan_mode"]) ?? false
+            )
+        case "config_option_rejected":
+            return .configOptionRejected(
+                optionName: CodegJSONRead.string(raw["option_name"]) ?? "选项",
+                requested: CodegJSONRead.string(raw["requested"]) ?? "",
+                actual: CodegJSONRead.string(raw["actual"]) ?? ""
+            )
         default:
             return .unknown(type)
         }
@@ -134,7 +153,9 @@ enum CodegSnapshotParser {
             pendingQuestion: CodegJSONRead.pendingQuestion(raw["pending_question"]),
             pendingPlanApproval: CodegJSONRead.pendingPlan(raw["pending_plan_approval"]),
             pendingUserMessage: CodegJSONRead.pendingUser(raw["pending_user_message"]),
-            eventSeq: eventSeq
+            eventSeq: eventSeq,
+            modes: CodegJSONRead.decodeModes(raw["modes"]),
+            configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"])
         )
     }
 }
@@ -347,6 +368,26 @@ enum CodegJSONRead {
             return String(describing: value)
         }
         return text
+    }
+
+    static func decodeConfigOptions(_ value: Any?) -> [SessionConfigOptionInfo] {
+        let items = array(value)
+        guard !items.isEmpty, JSONSerialization.isValidJSONObject(items),
+              let data = try? JSONSerialization.data(withJSONObject: items, options: []),
+              let decoded = try? CodegJSON.decoder.decode([SessionConfigOptionInfo].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func decodeModes(_ value: Any?) -> SessionModeStateInfo? {
+        let dict = object(value)
+        guard !dict.isEmpty, JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+              let decoded = try? CodegJSON.decoder.decode(SessionModeStateInfo.self, from: data) else {
+            return nil
+        }
+        return decoded
     }
 
     private static func isBool(_ number: NSNumber) -> Bool {

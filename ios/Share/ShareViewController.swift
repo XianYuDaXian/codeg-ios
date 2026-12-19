@@ -1,12 +1,14 @@
 import UIKit
 
-/// Principal class of the Codeg share extension. Persists only after the App Group write is verified.
+/// Principal class of the Codeg share extension.
+/// Commits shared files into the shared container and immediately launches Codeg
+/// via `codeg://attach?...` so files attach straight into the active composer.
 @MainActor
 @objc(ShareViewController)
 final class ShareViewController: UIViewController, UITableViewDataSource {
     private let header = UIStackView()
     private let cancelButton = UIButton(type: .system)
-    private let saveButton = UIButton(type: .system)
+    private let sendButton = UIButton(type: .system)
     private let banner = UILabel()
     private let serverButton = UIButton(type: .system)
     private let sessionButton = UIButton(type: .system)
@@ -24,7 +26,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        preferredContentSize = CGSize(width: 0, height: 520)
+        preferredContentSize = CGSize(width: 0, height: 480)
         view.backgroundColor = .systemBackground
         configureChrome()
         layoutChrome()
@@ -33,6 +35,9 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
         if let active = state.activeServerId, servers.contains(where: { CodegNames.sameID($0.id, active) }) {
             selectedServer = active
             sessions = ServerDirectory.sessions(for: active)
+        } else if let first = servers.first {
+            selectedServer = first.id
+            sessions = ServerDirectory.sessions(for: first.id)
         }
         reloadMenus()
         spinner.startAnimating()
@@ -59,20 +64,23 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     private func configureChrome() {
         cancelButton.setTitle("取消", for: .normal)
         cancelButton.addAction(UIAction { [weak self] _ in self?.cancel() }, for: .touchUpInside)
-        saveButton.setTitle("保存", for: .normal)
-        saveButton.addAction(UIAction { [weak self] _ in self?.confirm() }, for: .touchUpInside)
-        saveButton.isEnabled = false
+        sendButton.setTitle("添加到对话框", for: .normal)
+        sendButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        sendButton.addAction(UIAction { [weak self] _ in self?.confirm() }, for: .touchUpInside)
+        sendButton.isEnabled = false
+
         let title = UILabel()
-        title.text = "Codeg"
+        title.text = "分享到 Codeg"
         title.font = .preferredFont(forTextStyle: .headline)
         title.textAlignment = .center
+
         header.axis = .horizontal
         header.alignment = .center
         header.addArrangedSubview(cancelButton)
         header.addArrangedSubview(title)
-        header.addArrangedSubview(saveButton)
+        header.addArrangedSubview(sendButton)
         cancelButton.setContentHuggingPriority(.required, for: .horizontal)
-        saveButton.setContentHuggingPriority(.required, for: .horizontal)
+        sendButton.setContentHuggingPriority(.required, for: .horizontal)
 
         banner.font = .preferredFont(forTextStyle: .footnote)
         banner.textColor = .secondaryLabel
@@ -150,13 +158,11 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
         let size = ByteCountFormatter.string(fromByteCount: staged.size, countStyle: .file)
         var detail = size
         if staged.oversize {
-            detail = "\(size) · 超过 20MB，只保留记录"
+            detail = "\(size) · 超过 20MB，无法上传"
         } else if staged.kind == .url {
             detail = "链接"
         } else if staged.kind == .text {
             detail = "文本 · \(size)"
-        } else if let hash = staged.sha256, InboxStore.containsHash(hash) {
-            detail = "\(size) · 与收件箱中的文件重复"
         }
         return ShareRow(title: staged.name, detail: detail, staged: staged, hardFailure: false)
     }
@@ -176,21 +182,17 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
         let serverTitle = selectedServer.flatMap { id in
             servers.first { CodegNames.sameID($0.id, id) }?.name
         }
-        serverButton.setTitle(serverTitle.map { "服务器：\($0)" } ?? "服务器：仅收件箱", for: .normal)
+        serverButton.setTitle(serverTitle.map { "服务器：\($0)" } ?? "服务器：当前活跃服务器", for: .normal)
         sessionButton.isEnabled = selectedServer != nil
         let sessionTitle = selectedSession.flatMap { id in
             sessions.first { CodegNames.sameID($0.id, id) }?.name
         }
-        if selectedServer == nil {
-            sessionButton.setTitle("会话：选择服务器后可用", for: .normal)
-        } else {
-            sessionButton.setTitle(sessionTitle.map { "会话：\($0)" } ?? "会话：稍后选择", for: .normal)
-        }
+        sessionButton.setTitle(sessionTitle.map { "目标会话：\($0)" } ?? "目标会话：当前对话框（直贴附件）", for: .normal)
         updateChrome()
     }
 
     private func serverMenu() -> UIMenu {
-        var actions = [UIAction(title: "仅收件箱（不绑定服务器）", state: selectedServer == nil ? .on : .off) { [weak self] _ in
+        var actions = [UIAction(title: "当前活跃服务器", state: selectedServer == nil ? .on : .off) { [weak self] _ in
             self?.selectedServer = nil
             self?.selectedSession = nil
             self?.reloadMenus()
@@ -203,11 +205,11 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
                 self?.reloadMenus()
             })
         }
-        return UIMenu(title: "保存到", children: actions)
+        return UIMenu(title: "选择服务器", children: actions)
     }
 
     private func sessionMenu() -> UIMenu {
-        var actions = [UIAction(title: "稍后选择", state: selectedSession == nil ? .on : .off) { [weak self] _ in
+        var actions = [UIAction(title: "当前对话框（直贴附件）", state: selectedSession == nil ? .on : .off) { [weak self] _ in
             self?.selectedSession = nil
             self?.reloadMenus()
         }]
@@ -218,28 +220,24 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
                 self?.reloadMenus()
             })
         }
-        return UIMenu(title: "会话", children: actions)
+        return UIMenu(title: "目标会话", children: actions)
     }
 
     private func updateChrome() {
         let containerOK = CodegShared.containerURL() != nil
         let hard = rows.contains(where: \.hardFailure)
         let saveable = rows.contains { $0.staged != nil }
-        saveButton.isEnabled = loaded && containerOK && !hard && saveable && !saving
+        sendButton.isEnabled = loaded && containerOK && !hard && saveable && !saving
         if !containerOK {
-            show("共享容器不可用，无法保存。请确认主 App 与扩展启用了同一个 App Group。", hard: true)
+            show("共享容器不可用。如使用自签安装，可直接使用系统「用 Codeg 打开」将文件直传到输入框。", hard: true)
         } else if !loaded {
             banner.isHidden = true
         } else if hard {
-            show("有内容未能读取。本次不会告诉来源 App 分享成功。", hard: true)
-        } else if rows.contains(where: { $0.staged?.oversize == true }) {
-            show("超过 20MB 的文件只保留名称和大小，当前不能上传。", hard: false)
+            show("部分内容未能读取，本次未发送。", hard: true)
         } else if rows.isEmpty {
-            show("没有收到可保存的内容。", hard: true)
-        } else if servers.isEmpty {
-            show("还没有服务器列表。文件会先进入本机收件箱，打开 Codeg 后再导入。", hard: false)
+            show("没有收到可添加的文件。", hard: true)
         } else {
-            banner.isHidden = true
+            show("点击「添加到对话框」将自动跳回 Codeg 并直接粘贴为附件。", hard: false)
         }
     }
 
@@ -256,7 +254,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
             return
         }
         saving = true
-        saveButton.isEnabled = false
+        sendButton.isEnabled = false
         var committed: [String] = []
         do {
             for row in rows {
@@ -267,12 +265,15 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
                     sessionId: selectedServer == nil ? nil : selectedSession
                 )
                 guard InboxStore.verify(item.id) else {
-                    throw FileFlowError(message: "保存后校验失败")
+                    throw FileFlowError(message: "保存校验失败")
                 }
                 committed.append(item.id)
             }
             guard !committed.isEmpty else {
-                throw FileFlowError(message: "没有可保存的文件")
+                throw FileFlowError(message: "没有可添加的文件")
+            }
+            if let attachURL = buildAttachURL(ids: committed) {
+                openHostApp(url: attachURL)
             }
             finishSuccess()
         } catch {
@@ -280,8 +281,35 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
                 try? InboxStore.remove(id)
             }
             saving = false
-            show((error as? FileFlowError)?.message ?? "保存失败，没有导入。", hard: true)
+            show((error as? FileFlowError)?.message ?? "添加失败", hard: true)
             updateChrome()
+        }
+    }
+
+    private func buildAttachURL(ids: [String]) -> URL? {
+        var components = URLComponents()
+        components.scheme = "codeg"
+        components.host = "attach"
+        var items = [URLQueryItem(name: "ids", value: ids.joined(separator: ","))]
+        if let serverId = selectedServer {
+            items.append(URLQueryItem(name: "serverId", value: serverId))
+        }
+        if let sessionId = selectedSession {
+            items.append(URLQueryItem(name: "sessionId", value: sessionId))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    private func openHostApp(url: URL) {
+        let selector = NSSelectorFromString("openURL:")
+        var responder: UIResponder? = self
+        while let current = responder {
+            if current.responds(to: selector) {
+                _ = current.perform(selector, with: url)
+                return
+            }
+            responder = current.next
         }
     }
 

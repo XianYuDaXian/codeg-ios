@@ -1,10 +1,23 @@
 import Combine
 import Foundation
 
-/// One agent conversation: history, live stream, and pending cards.
-///
-/// The socket stays attached for the lifetime of the screen. `start()` is
-/// safe to call again after a failure (the chat retry button).
+struct ActivitySignal {
+    var sessionId: String
+    var turnId: String
+    var state: String
+    var sessionTitle: String
+    var agentName: String
+    var phaseLabel: String
+    var summaryText: String
+    var pendingActionTitle: String?
+    var pendingRequestId: String?
+    var pendingAllowOptionId: String?
+    var pendingDenyOptionId: String?
+    var connectionId: String?
+    var forceRefresh: Bool = false
+}
+
+/// One agent conversation: history, live stream, config options, Keysmith toggles, and pending cards.
 @MainActor
 final class ChatSession: ObservableObject {
     enum Phase: Equatable {
@@ -12,8 +25,11 @@ final class ChatSession: ObservableObject {
     }
 
     let agentType: String
+    let agentDisplayName: String
     private(set) var conversationId: Int?
     private(set) var folderId: Int?
+    private(set) var folderName: String?
+    private(set) var folderPath: String?
     private(set) var title: String?
 
     @Published private(set) var phase: Phase = .idle
@@ -26,12 +42,20 @@ final class ChatSession: ObservableObject {
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
+    // Live session options & Keysmith state
+    @Published private(set) var modes: SessionModeStateInfo?
+    @Published private(set) var configOptions: [SessionConfigOptionInfo] = []
+    @Published private(set) var keysmithStatus: KeysmithSessionStatus?
+    @Published private(set) var keysmithBusy: Bool = false
+    @Published private(set) var noticeMessage: String?
+
     var onConversationChanged: (() -> Void)?
-    var onActivity: ((_ sessionId: String, _ turnId: String, _ state: String) -> Void)?
+    var onActivity: ((ActivitySignal) -> Void)?
 
     private let client: CodegClient
-    /// Retained so a later credential refresh can tell sessions apart.
     private let serverId: UUID
+    private var preferredModeId: String?
+    private var preferredConfigValues: [String: String]
     private var workingDir: String?
     private var resumeSessionId: String?
     private var agentSessionId: String?
@@ -41,7 +65,6 @@ final class ChatSession: ObservableObject {
     private var lastAppliedSeq = 0
     private var hasOpened = false
     private var connecting = false
-    /// Set by `stop()` so a late socket callback cannot revive a dismissed chat.
     private var stopped = false
     private var optimisticUserText: String?
 
@@ -50,24 +73,72 @@ final class ChatSession: ObservableObject {
         return false
     }
 
+    var isDraft: Bool {
+        turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil
+    }
+
+    var isKeysmithEligible: Bool {
+        agentType == "grok" || agentType == "codex"
+    }
+
     var connectionId: String? { connectionIdValue }
+
+    var currentModelLabel: String? {
+        configOptions.first(where: \.isModelOption)?.currentDisplayLabel
+    }
+
+    var currentThinkingLabel: String? {
+        configOptions.first(where: \.isThinkingOption)?.currentDisplayLabel
+    }
+
+    var currentModeLabel: String? {
+        guard let modes else { return nil }
+        return modes.availableModes.first(where: { $0.id == modes.currentModeId })?.name ?? modes.currentModeId
+    }
 
     init(
         client: CodegClient,
         serverId: UUID,
         agentType: String,
+        agentDisplayName: String,
         conversation: DbConversationSummary?,
-        folder: FolderDetail?
+        folder: FolderDetail?,
+        preferredModeId: String? = nil,
+        preferredConfigValues: [String: String] = [:],
+        initialModes: SessionModeStateInfo? = nil,
+        initialConfigOptions: [SessionConfigOptionInfo] = [],
+        initialKeysmithInject: Bool? = nil,
+        initialKeysmithRewrite: Bool? = nil
     ) {
         self.client = client
         self.serverId = serverId
         self.agentType = agentType
-        workingDir = Self.workingDirectory(folder?.path)
-        resumeSessionId = conversation?.externalId
-        agentSessionId = conversation?.externalId
-        conversationId = conversation?.id
-        folderId = conversation?.folderId
-        title = conversation?.title
+        self.agentDisplayName = agentDisplayName.isEmpty ? agentType : agentDisplayName
+        self.workingDir = Self.workingDirectory(folder?.path)
+        self.folderPath = Self.workingDirectory(folder?.path)
+        self.folderName = folder?.alias?.isEmpty == false ? folder?.alias : folder?.name
+        self.resumeSessionId = conversation?.externalId
+        self.agentSessionId = conversation?.externalId
+        self.conversationId = conversation?.id
+        self.folderId = conversation?.folderId ?? folder?.id
+        self.title = conversation?.title
+        self.preferredModeId = preferredModeId
+        var merged = preferredConfigValues
+        if agentType == "grok" || agentType == "codex" {
+            if let inj = initialKeysmithInject {
+                merged["codeg.keysmith.inject"] = inj ? "true" : "false"
+            }
+            if let rew = initialKeysmithRewrite {
+                merged["codeg.keysmith.rewrite"] = rew ? "true" : "false"
+            }
+            self.keysmithStatus = KeysmithSessionStatus(
+                inject: initialKeysmithInject ?? false,
+                rewrite: initialKeysmithRewrite ?? false
+            )
+        }
+        self.preferredConfigValues = merged
+        self.modes = initialModes
+        self.configOptions = initialConfigOptions
     }
 
     func start() async {
@@ -100,12 +171,27 @@ final class ChatSession: ObservableObject {
         do {
             if connectionIdValue == nil || conversationId == nil {
                 if conversationId == nil {
-                    let created = try await client.createChatConversation(agentType: agentType)
-                    conversationId = created.conversationId
-                    folderId = created.folderId
-                    workingDir = Self.workingDirectory(created.folder.path)
-                    if title == nil { title = created.folder.name }
-                    onConversationChanged?()
+                    if let targetFolderId = folderId {
+                        let newId = try await client.createConversation(
+                            folderId: targetFolderId,
+                            agentType: agentType
+                        )
+                        conversationId = newId
+                        if title == nil {
+                            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            title = trimmed.isEmpty ? folderName : String(trimmed.prefix(36))
+                        }
+                        onConversationChanged?()
+                    } else {
+                        let created = try await client.createChatConversation(agentType: agentType)
+                        conversationId = created.conversationId
+                        folderId = created.folderId
+                        folderName = created.folder.name
+                        folderPath = Self.workingDirectory(created.folder.path)
+                        workingDir = folderPath
+                        if title == nil { title = created.folder.name }
+                        onConversationChanged?()
+                    }
                 }
                 await connectIfNeeded()
             }
@@ -121,7 +207,13 @@ final class ChatSession: ObservableObject {
             optimisticUserText = optimistic
             isPrompting = true
             errorMessage = nil
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "正在思考",
+                summaryText: shown.isEmpty ? "正在分析附件…" : shown,
+                forceRefresh: true
+            )
             try await client.prompt(
                 connectionId: cid,
                 blocks: blocks,
@@ -142,6 +234,73 @@ final class ChatSession: ObservableObject {
     func cancel() async {
         guard let cid = connectionIdValue else { return }
         try? await client.cancel(connectionId: cid)
+    }
+
+    func setMode(_ modeId: String) async {
+        preferredModeId = modeId
+        if let existing = modes {
+            modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
+        }
+        guard let cid = connectionIdValue else { return }
+        do {
+            try await client.setMode(connectionId: cid, modeId: modeId)
+        } catch {
+            errorMessage = readable(error)
+        }
+    }
+
+    func setConfigOption(id configId: String, value valueId: String) async {
+        preferredConfigValues[configId] = valueId
+        guard let cid = connectionIdValue else { return }
+        do {
+            try await client.setConfigOption(connectionId: cid, configId: configId, valueId: valueId)
+        } catch {
+            errorMessage = readable(error)
+        }
+    }
+
+    func toggleKeysmithInject(_ enabled: Bool) async {
+        guard isKeysmithEligible, isDraft, !keysmithBusy else { return }
+        keysmithBusy = true
+        defer { keysmithBusy = false }
+        preferredConfigValues["codeg.keysmith.inject"] = enabled ? "true" : "false"
+        let currentRewrite = keysmithStatus?.rewrite ?? false
+        do {
+            if let cid = connectionIdValue {
+                if enabled {
+                    _ = try await client.keysmithSession(connectionId: cid, prepareInject: true)
+                }
+                // Reconnect so the new session picks up the updated KS prompt injection policy.
+                try? await client.disconnect(connectionId: cid)
+                connectionIdValue = nil
+                socket?.detach(subscriptionId: subscriptionId)
+                socket?.disconnect()
+                socket = nil
+                hasOpened = false
+                lastAppliedSeq = 0
+                await connect()
+            }
+            keysmithStatus = KeysmithSessionStatus(inject: enabled, rewrite: currentRewrite)
+        } catch {
+            noticeMessage = "切换 KS 提示词失败：\(readable(error))"
+        }
+    }
+
+    func toggleKeysmithRewrite(_ enabled: Bool) async {
+        guard isKeysmithEligible, !keysmithBusy else { return }
+        keysmithBusy = true
+        defer { keysmithBusy = false }
+        preferredConfigValues["codeg.keysmith.rewrite"] = enabled ? "true" : "false"
+        guard let cid = connectionIdValue else {
+            keysmithStatus = KeysmithSessionStatus(inject: keysmithStatus?.inject ?? false, rewrite: enabled)
+            return
+        }
+        do {
+            let updated = try await client.keysmithSession(connectionId: cid, rewrite: enabled)
+            keysmithStatus = updated
+        } catch {
+            noticeMessage = "切换 KS 输入替换失败：\(readable(error))"
+        }
     }
 
     func respondPermission(optionId: String) async {
@@ -240,10 +399,17 @@ final class ChatSession: ObservableObject {
             let cid = try await client.connect(
                 agentType: agentType,
                 workingDir: workingDir,
-                sessionId: resumeSessionId
+                sessionId: resumeSessionId,
+                preferredModeId: preferredModeId,
+                preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues
             )
             connectionIdValue = cid
             openSocket()
+            if isKeysmithEligible {
+                Task { [weak self] in
+                    await self?.refreshKeysmithStatus(connectionId: cid)
+                }
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -253,7 +419,17 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    /// Retry path: the agent connection already exists, so only re-attach the socket.
+    private func refreshKeysmithStatus(connectionId cid: String) async {
+        for attempt in 0..<3 {
+            if stopped || connectionIdValue != cid { return }
+            if let status = try? await client.keysmithSession(connectionId: cid) {
+                keysmithStatus = status
+                return
+            }
+            try? await Task.sleep(nanoseconds: UInt64(250_000_000 * (attempt + 1)))
+        }
+    }
+
     private func resumeSocket() {
         if socket == nil {
             phase = .connecting
@@ -338,8 +514,10 @@ final class ChatSession: ObservableObject {
         isPrompting = !snapshot.liveBlocks.isEmpty || snapshot.status == "prompting"
         if conversationId == nil { conversationId = snapshot.conversationId }
         if folderId == nil { folderId = snapshot.folderId }
+        if let snapModes = snapshot.modes { modes = snapModes }
+        if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
         if isPrompting {
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
         }
     }
 
@@ -380,15 +558,33 @@ final class ChatSession: ObservableObject {
             guard parent == nil else { return }
             appendText(text, thinking: false)
             isPrompting = true
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "正在回复",
+                summaryText: currentSummaryExcerpt()
+            )
         case .thinking(let text, let parent):
             guard parent == nil else { return }
             appendText(text, thinking: true)
             isPrompting = true
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "正在思考",
+                summaryText: currentThinkingExcerpt()
+            )
         case .toolCall(let info):
             upsertTool(info)
             isPrompting = true
+            let toolLabel = info.title.isEmpty ? "执行工具" : info.title
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "执行工具 · \(toolLabel)",
+                summaryText: toolSummary(info),
+                forceRefresh: true
+            )
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append):
             updateTool(
                 id: toolCallId,
@@ -401,23 +597,55 @@ final class ChatSession: ObservableObject {
             )
         case .permissionRequest(let pending):
             pendingPermission = pending
-            emitActivity(state: "waiting", turnId: pending.requestId)
+            let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
+            let denyOpt = pending.options.first(where: { isRejectOption($0.kind) })?.optionId
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.requestId,
+                phaseLabel: "等待权限确认",
+                summaryText: pending.toolCallTitle ?? "需要你的确认才能继续",
+                pendingActionTitle: pending.toolCallTitle,
+                pendingRequestId: pending.requestId,
+                pendingAllowOptionId: allowOpt,
+                pendingDenyOptionId: denyOpt,
+                forceRefresh: true
+            )
         case .permissionResolved(let requestId):
             if pendingPermission?.requestId == requestId { pendingPermission = nil }
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "已继续执行",
+                summaryText: currentSummaryExcerpt(),
+                forceRefresh: true
+            )
         case .questionRequest(let pending):
             pendingQuestion = pending
-            emitActivity(state: "waiting", turnId: pending.questionId)
+            let firstQ = pending.questions.first?.question ?? "智能体提出了一个问题"
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.questionId,
+                phaseLabel: "等待你的回答",
+                summaryText: firstQ,
+                forceRefresh: true
+            )
         case .questionResolved(let questionId):
             if pendingQuestion?.questionId == questionId { pendingQuestion = nil }
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在处理", summaryText: currentSummaryExcerpt(), forceRefresh: true)
         case .planApprovalRequest(let pending):
             pendingPlanApproval = pending
-            emitActivity(state: "waiting", turnId: pending.approvalId)
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.approvalId,
+                phaseLabel: "计划待批准",
+                summaryText: String(pending.planMarkdown.prefix(120)),
+                forceRefresh: true
+            )
         case .planApprovalResolved(let approvalId):
             if pendingPlanApproval?.approvalId == approvalId { pendingPlanApproval = nil }
-            emitActivity(state: "running", turnId: nil)
+            emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在执行计划", summaryText: currentSummaryExcerpt(), forceRefresh: true)
         case .turnComplete(_, let stopReason):
+            let finalSummary = currentSummaryExcerpt()
             isPrompting = false
             liveBlocks = []
             pendingPermission = nil
@@ -426,14 +654,24 @@ final class ChatSession: ObservableObject {
             pendingUserText = nil
             optimisticUserText = nil
             let state: String
+            let label: String
             if stopReason == "cancelled" {
-                state = "cancelled"
+                state = CodegActivityState.cancelled
+                label = "已停止生成"
             } else if stopReason == "end_turn" {
-                state = "completed"
+                state = CodegActivityState.completed
+                label = "回复已完成"
             } else {
-                state = "failed"
+                state = CodegActivityState.failed
+                label = "执行异常结束"
             }
-            emitActivity(state: state, turnId: nil)
+            emitActivity(
+                state: state,
+                turnId: nil,
+                phaseLabel: label,
+                summaryText: finalSummary,
+                forceRefresh: true
+            )
             Task { [weak self] in
                 await self?.loadHistory()
                 self?.onConversationChanged?()
@@ -460,20 +698,93 @@ final class ChatSession: ObservableObject {
         case .error(let message, let code):
             errorMessage = message
             if code != nil {
-                emitActivity(state: "failed", turnId: nil)
+                emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "发生错误", summaryText: message, forceRefresh: true)
             }
         case .statusChanged(let status):
             if status == "prompting" {
                 isPrompting = true
-                emitActivity(state: "running", turnId: nil)
+                emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在思考", summaryText: currentSummaryExcerpt())
             } else if status == "error" {
-                emitActivity(state: "failed", turnId: nil)
+                emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接出错", summaryText: errorMessage ?? "连接已中断", forceRefresh: true)
             }
         case .planUpdate(let entries):
             replacePlan(entries)
+        case .sessionConfigOptions(let options):
+            configOptions = options
+        case .modeChanged(let modeId):
+            if let existing = modes {
+                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
+            } else {
+                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: [])
+            }
+        case .grokModeChanged(let permissionMode, _):
+            if let existing = modes {
+                modes = SessionModeStateInfo(currentModeId: permissionMode, availableModes: existing.availableModes)
+            }
+        case .configOptionRejected(let optionName, let requested, let actual):
+            noticeMessage = "\(optionName) 无法设为 \(requested)，已保持 \(actual)"
         case .unknown:
             break
         }
+    }
+
+    // MARK: - Live Activity Excerpt Helpers
+
+    private func currentPhaseLabel() -> String {
+        if let last = liveBlocks.last {
+            switch last.kind {
+            case .thinking: return "正在思考"
+            case .text: return "正在回复"
+            case .toolCall(let info): return "执行 · \(info.title.isEmpty ? "工具" : info.title)"
+            case .plan: return "规划步骤"
+            }
+        }
+        return "正在处理"
+    }
+
+    private func currentThinkingExcerpt() -> String {
+        for block in liveBlocks.reversed() {
+            if case .thinking(let text) = block.kind {
+                return compactExcerpt(text)
+            }
+        }
+        return currentSummaryExcerpt()
+    }
+
+    private func currentSummaryExcerpt() -> String {
+        for block in liveBlocks.reversed() {
+            switch block.kind {
+            case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                return compactExcerpt(text)
+            case .toolCall(let info):
+                return toolSummary(info)
+            case .thinking(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                return compactExcerpt(text)
+            default:
+                continue
+            }
+        }
+        return ""
+    }
+
+    private func toolSummary(_ info: ToolCallInfo) -> String {
+        let candidate = info.rawInput ?? info.content ?? info.title
+        return compactExcerpt(candidate)
+    }
+
+    private func compactExcerpt(_ raw: String) -> String {
+        let single = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard single.count > 140 else { return single }
+        return "…" + String(single.suffix(136))
+    }
+
+    private func isRejectOption(_ kind: String) -> Bool {
+        let v = kind.lowercased()
+        return v.contains("reject") || v.contains("deny") || v.contains("cancel") || v.contains("refuse")
     }
 
     // MARK: - Live blocks
@@ -559,13 +870,40 @@ final class ChatSession: ObservableObject {
         return joined.isEmpty ? nil : joined
     }
 
-    private func emitActivity(state: String, turnId: String?) {
-        let session = agentSessionId ?? conversationId.map(String.init) ?? "0"
+    private func emitActivity(
+        state: String,
+        turnId: String?,
+        phaseLabel: String,
+        summaryText: String,
+        pendingActionTitle: String? = nil,
+        pendingRequestId: String? = nil,
+        pendingAllowOptionId: String? = nil,
+        pendingDenyOptionId: String? = nil,
+        forceRefresh: Bool = false
+    ) {
+        let session = conversationId.map(String.init) ?? agentSessionId ?? "0"
         let turn = turnId ?? connectionIdValue ?? "turn"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
             return
         }
-        onActivity?(session, turn, state)
+        let displayTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? folderName
+            ?? "新对话"
+        onActivity?(ActivitySignal(
+            sessionId: session,
+            turnId: turn,
+            state: state,
+            sessionTitle: displayTitle,
+            agentName: agentDisplayName,
+            phaseLabel: phaseLabel,
+            summaryText: summaryText,
+            pendingActionTitle: pendingActionTitle,
+            pendingRequestId: pendingRequestId,
+            pendingAllowOptionId: pendingAllowOptionId,
+            pendingDenyOptionId: pendingDenyOptionId,
+            connectionId: connectionIdValue,
+            forceRefresh: forceRefresh
+        ))
     }
 
     private static func workingDirectory(_ path: String?) -> String? {

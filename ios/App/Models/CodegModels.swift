@@ -488,4 +488,328 @@ struct LiveSnapshotState: Equatable {
     let pendingPlanApproval: PendingPlanApproval?
     let pendingUserMessage: PendingUserMessage?
     let eventSeq: Int
+    let modes: SessionModeStateInfo?
+    let configOptions: [SessionConfigOptionInfo]
+}
+
+// MARK: - Agent Options (Models, Thinking Effort, Modes, Commands)
+
+struct SessionModeInfo: Decodable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let description: String?
+}
+
+struct SessionModeStateInfo: Decodable, Equatable {
+    let currentModeId: String
+    let availableModes: [SessionModeInfo]
+
+    private enum CodingKeys: String, CodingKey {
+        case currentModeId, availableModes
+    }
+
+    init(currentModeId: String, availableModes: [SessionModeInfo]) {
+        self.currentModeId = currentModeId
+        self.availableModes = availableModes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        currentModeId = try c.decodeIfPresent(String.self, forKey: .currentModeId) ?? ""
+        availableModes = try c.decodeIfPresent([SessionModeInfo].self, forKey: .availableModes) ?? []
+    }
+}
+
+struct SessionConfigSelectOptionInfo: Decodable, Equatable, Identifiable {
+    let value: String
+    let name: String
+    let description: String?
+    var id: String { value }
+}
+
+struct SessionConfigSelectGroupInfo: Decodable, Equatable, Identifiable {
+    let group: String
+    let name: String
+    let options: [SessionConfigSelectOptionInfo]
+    var id: String { group }
+}
+
+struct SessionConfigSelectInfo: Decodable, Equatable {
+    let currentValue: String
+    let options: [SessionConfigSelectOptionInfo]
+    let groups: [SessionConfigSelectGroupInfo]
+
+    var allOptions: [SessionConfigSelectOptionInfo] {
+        if !options.isEmpty { return options }
+        return groups.flatMap(\.options)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case currentValue, options, groups
+    }
+
+    init(currentValue: String, options: [SessionConfigSelectOptionInfo], groups: [SessionConfigSelectGroupInfo] = []) {
+        self.currentValue = currentValue
+        self.options = options
+        self.groups = groups
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        currentValue = try c.decodeIfPresent(String.self, forKey: .currentValue) ?? ""
+        options = try c.decodeIfPresent([SessionConfigSelectOptionInfo].self, forKey: .options) ?? []
+        groups = try c.decodeIfPresent([SessionConfigSelectGroupInfo].self, forKey: .groups) ?? []
+    }
+}
+
+struct SessionConfigBooleanInfo: Decodable, Equatable {
+    let currentValue: Bool
+}
+
+enum SessionConfigKindInfo: Decodable, Equatable {
+    case select(SessionConfigSelectInfo)
+    case boolean(SessionConfigBooleanInfo)
+
+    private enum CodingKeys: String, CodingKey {
+        case type, currentValue, options, groups
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decodeIfPresent(String.self, forKey: .type) ?? "select"
+        if type == "boolean" {
+            let val = try c.decodeIfPresent(Bool.self, forKey: .currentValue) ?? false
+            self = .boolean(SessionConfigBooleanInfo(currentValue: val))
+        } else {
+            let cur = try c.decodeIfPresent(String.self, forKey: .currentValue) ?? ""
+            let opts = try c.decodeIfPresent([SessionConfigSelectOptionInfo].self, forKey: .options) ?? []
+            let grps = try c.decodeIfPresent([SessionConfigSelectGroupInfo].self, forKey: .groups) ?? []
+            self = .select(SessionConfigSelectInfo(currentValue: cur, options: opts, groups: grps))
+        }
+    }
+}
+
+struct SessionConfigOptionInfo: Decodable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let description: String?
+    let category: String?
+    let kind: SessionConfigKindInfo
+    let recommendedValue: String?
+
+    var isModelOption: Bool {
+        let cat = (category ?? "").lowercased()
+        let key = id.lowercased()
+        return cat == "model" || key == "model"
+    }
+
+    var isThinkingOption: Bool {
+        let cat = (category ?? "").lowercased()
+        let key = id.lowercased()
+        return cat == "thought_level" || cat == "reasoning_effort" || cat == "thinking"
+            || key.contains("think") || key.contains("reason") || key.contains("effort")
+    }
+
+    var currentDisplayLabel: String {
+        switch kind {
+        case .select(let info):
+            return info.allOptions.first(where: { $0.value == info.currentValue })?.name ?? info.currentValue
+        case .boolean(let info):
+            return info.currentValue ? "开启" : "关闭"
+        }
+    }
+}
+
+struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
+    let name: String
+    let description: String
+    var id: String { name }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, description
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+}
+
+struct AgentOptionsSnapshot: Decodable, Equatable {
+    let modes: SessionModeStateInfo?
+    let configOptions: [SessionConfigOptionInfo]
+    let availableCommands: [AvailableCommandInfo]
+
+    private enum CodingKeys: String, CodingKey {
+        case modes, configOptions, availableCommands
+    }
+
+    init(modes: SessionModeStateInfo? = nil, configOptions: [SessionConfigOptionInfo] = [], availableCommands: [AvailableCommandInfo] = []) {
+        self.modes = modes
+        self.configOptions = configOptions
+        self.availableCommands = availableCommands
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        modes = try c.decodeIfPresent(SessionModeStateInfo.self, forKey: .modes)
+        configOptions = try c.decodeIfPresent([SessionConfigOptionInfo].self, forKey: .configOptions) ?? []
+        availableCommands = try c.decodeIfPresent([AvailableCommandInfo].self, forKey: .availableCommands) ?? []
+    }
+}
+
+// MARK: - Keysmith (KS) Session Switches
+
+struct KeysmithSessionStatus: Decodable, Equatable {
+    let inject: Bool
+    let rewrite: Bool
+}
+
+// MARK: - Workspace Directories & Files
+
+struct DirectoryEntry: Decodable, Equatable, Identifiable {
+    let name: String
+    let path: String
+    let hasChildren: Bool
+    var id: String { path }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, path, hasChildren
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        hasChildren = try c.decodeIfPresent(Bool.self, forKey: .hasChildren) ?? false
+    }
+}
+
+struct WorkspaceFileEntry: Decodable, Equatable, Identifiable {
+    let name: String
+    let path: String
+    let kind: String
+    var id: String { path }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, path, kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "file"
+    }
+}
+
+// MARK: - Server Settings Models
+
+struct ServerHealthInfo: Decodable, Equatable {
+    let status: String
+    let version: String?
+}
+
+struct CodegMcpToolGroup: Decodable, Equatable, Identifiable {
+    let key: String
+    let enabled: Bool
+    let requires: String?
+    var id: String { key }
+}
+
+struct CodegMcpServiceStatus: Decodable, Equatable {
+    let state: String
+    let listening: Bool
+    let toolGroups: [CodegMcpToolGroup]
+    let companionCount: Int
+    let sessionCount: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case state, listening, toolGroups, companionCount, sessionCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "unknown"
+        listening = try c.decodeIfPresent(Bool.self, forKey: .listening) ?? false
+        toolGroups = try c.decodeIfPresent([CodegMcpToolGroup].self, forKey: .toolGroups) ?? []
+        companionCount = try c.decodeIfPresent(Int.self, forKey: .companionCount) ?? 0
+        sessionCount = try c.decodeIfPresent(Int.self, forKey: .sessionCount) ?? 0
+    }
+}
+
+struct ModelProviderInfo: Decodable, Equatable, Identifiable {
+    let id: Int
+    let name: String
+    let apiUrl: String
+    let apiKeyMasked: String
+    let agentType: String
+    let model: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, apiUrl, apiKeyMasked, agentType, model
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        apiUrl = try c.decodeIfPresent(String.self, forKey: .apiUrl) ?? ""
+        apiKeyMasked = try c.decodeIfPresent(String.self, forKey: .apiKeyMasked) ?? ""
+        agentType = try c.decodeIfPresent(String.self, forKey: .agentType) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+    }
+}
+
+struct ServerLogRecord: Decodable, Equatable, Identifiable {
+    let id: String
+    let timestamp: String
+    let level: String
+    let target: String
+    let message: String
+
+    private enum CodingKeys: String, CodingKey {
+        case seq, timestamp, ts, level, target, message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let seq = try c.decodeIfPresent(Int.self, forKey: .seq)
+        let ts1 = try c.decodeIfPresent(String.self, forKey: .timestamp)
+        let ts2 = try c.decodeIfPresent(String.self, forKey: .ts)
+        timestamp = ts1 ?? ts2 ?? ""
+        level = try c.decodeIfPresent(String.self, forKey: .level) ?? "INFO"
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        id = seq.map(String.init) ?? "\(timestamp)-\(message.prefix(24))"
+    }
+}
+
+struct ServerIosSettings: Codable, Equatable {
+    var barkEnabled: Bool
+    var barkUrl: String
+    var serverId: String
+    var notifyOnRunning: Bool
+    var notifyOnWaiting: Bool
+    var notifyOnCompleted: Bool
+    var notifyOnFailed: Bool
+    var ttsUrl: String
+    var ttsHasApiKey: Bool
+    var ttsConfigured: Bool
+    var barkConfigured: Bool
+
+    static let empty = ServerIosSettings(
+        barkEnabled: true,
+        barkUrl: "",
+        serverId: "",
+        notifyOnRunning: false,
+        notifyOnWaiting: true,
+        notifyOnCompleted: true,
+        notifyOnFailed: true,
+        ttsUrl: "",
+        ttsHasApiKey: false,
+        ttsConfigured: false,
+        barkConfigured: false
+    )
 }

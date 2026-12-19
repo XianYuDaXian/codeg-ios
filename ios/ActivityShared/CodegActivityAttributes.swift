@@ -1,16 +1,49 @@
 import ActivityKit
 import Foundation
 
-/// Live Activity content shared by the app and the widget extension.
-///
-/// `activityState` is `running`, `waiting`, `completed`, `failed`, or
-/// `cancelled`. `updatedAt` is Unix milliseconds. No prompt or reply text:
-/// the island only shows the phase.
+/// Live Activity content shared by the host app and the widget extension.
 struct CodegActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var turnId: String
         var activityState: String
         var updatedAt: Double
+        var sessionTitle: String
+        var agentName: String
+        var phaseLabel: String
+        var summaryText: String
+        var pendingActionTitle: String?
+        var pendingRequestId: String?
+        var pendingAllowOptionId: String?
+        var pendingDenyOptionId: String?
+        var connectionId: String?
+
+        init(
+            turnId: String,
+            activityState: String,
+            updatedAt: Double,
+            sessionTitle: String = "Codeg",
+            agentName: String = "",
+            phaseLabel: String = "",
+            summaryText: String = "",
+            pendingActionTitle: String? = nil,
+            pendingRequestId: String? = nil,
+            pendingAllowOptionId: String? = nil,
+            pendingDenyOptionId: String? = nil,
+            connectionId: String? = nil
+        ) {
+            self.turnId = turnId
+            self.activityState = activityState
+            self.updatedAt = updatedAt
+            self.sessionTitle = sessionTitle
+            self.agentName = agentName
+            self.phaseLabel = phaseLabel
+            self.summaryText = summaryText
+            self.pendingActionTitle = pendingActionTitle
+            self.pendingRequestId = pendingRequestId
+            self.pendingAllowOptionId = pendingAllowOptionId
+            self.pendingDenyOptionId = pendingDenyOptionId
+            self.connectionId = connectionId
+        }
     }
 
     var sessionId: String
@@ -34,31 +67,31 @@ enum CodegActivityState {
 
     static func title(for state: String) -> String {
         switch state {
-        case waiting: return "Waiting for you"
-        case completed: return "Session finished"
-        case failed: return "Session failed"
-        case cancelled: return "Session cancelled"
-        default: return "Session is running"
+        case waiting: return "等待你的确认"
+        case completed: return "回复已完成"
+        case failed: return "任务执行失败"
+        case cancelled: return "任务已取消"
+        default: return "正在处理中"
         }
     }
 
     static func compact(for state: String) -> String {
         switch state {
-        case waiting: return "Wait"
-        case completed: return "Done"
-        case failed: return "Fail"
-        case cancelled: return "Stop"
-        default: return "Run"
+        case waiting: return "待确认"
+        case completed: return "已完成"
+        case failed: return "失败"
+        case cancelled: return "已停"
+        default: return "运行中"
         }
     }
 
     static func symbol(for state: String) -> String {
         switch state {
-        case waiting: return "questionmark.bubble"
-        case completed: return "checkmark"
-        case failed: return "exclamationmark"
-        case cancelled: return "stop.fill"
-        default: return "ellipsis"
+        case waiting: return "exclamationmark.bubble.fill"
+        case completed: return "checkmark.circle.fill"
+        case failed: return "xmark.octagon.fill"
+        case cancelled: return "stop.circle.fill"
+        default: return "sparkles"
         }
     }
 }
@@ -67,13 +100,17 @@ struct CodegActivityTarget: Equatable {
     var sessionId: String
     var serverId: String
     var turnId: String?
+    var action: String?
 }
 
-/// `codeg://session/<sessionId>?serverId=<uuid>&turnId=...`
-///
-/// The link carries no token and no permission to run anything.
+/// `codeg://session/<sessionId>?serverId=<uuid>&turnId=...&action=compose|voice`
 enum CodegActivityLink {
-    static func url(sessionId: String, serverId: String, turnId: String?) -> URL? {
+    static func url(
+        sessionId: String,
+        serverId: String,
+        turnId: String?,
+        action: String? = nil
+    ) -> URL? {
         guard isSessionToken(sessionId), UUID(uuidString: serverId) != nil else {
             return nil
         }
@@ -84,6 +121,9 @@ enum CodegActivityLink {
         var items = [URLQueryItem(name: "serverId", value: serverId)]
         if let turnId, isSessionToken(turnId) {
             items.append(URLQueryItem(name: "turnId", value: turnId))
+        }
+        if let action, !action.isEmpty {
+            items.append(URLQueryItem(name: "action", value: action))
         }
         components.queryItems = items
         return components.url
@@ -101,7 +141,8 @@ enum CodegActivityLink {
         guard let serverId, UUID(uuidString: serverId) != nil else { return nil }
         let turnId = components.queryItems?.first(where: { $0.name == "turnId" })?.value
         let turn = turnId.flatMap { isSessionToken($0) ? $0 : nil }
-        return CodegActivityTarget(sessionId: sessionId, serverId: serverId, turnId: turn)
+        let action = components.queryItems?.first(where: { $0.name == "action" })?.value
+        return CodegActivityTarget(sessionId: sessionId, serverId: serverId, turnId: turn, action: action)
     }
 
     static func isSessionToken(_ value: String) -> Bool {

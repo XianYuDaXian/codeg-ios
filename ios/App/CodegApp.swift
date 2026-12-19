@@ -8,6 +8,8 @@ struct CodegApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environment(\.codegPalette, model.appearance.palette)
+                .preferredColorScheme(model.appearance.colorScheme)
         }
     }
 }

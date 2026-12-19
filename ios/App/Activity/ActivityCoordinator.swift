@@ -3,11 +3,11 @@ import Foundation
 import UIKit
 import UserNotifications
 
-/// Local Live Activities and local notifications for one Codeg install.
+/// Local Live Activities and local notifications for Codeg.
 ///
-/// The shell injects `serverId` before `activity.update`. Cross-server
-/// switching stays in the shell: `open` only parses `codeg://session/...`
-/// and emits `session.open`. No APNs registration and no push token upload.
+/// Works in real time in the background when paired with `BackgroundKeepAlive`,
+/// displays rich thinking/tool summaries + interactive buttons in Dynamic Island,
+/// and reconciles against `/api/ios/activities` on foreground resume.
 @MainActor
 final class ActivityCoordinator {
     private let emit: NativeEmit
@@ -22,6 +22,9 @@ final class ActivityCoordinator {
     private var generation = 0
     private var syncing = false
     private var askedNotificationAuth = false
+    private var lastSummaryPushAt: [String: Date] = [:]
+
+    var onActiveCountChanged: ((Int) -> Void)?
 
     init(emit: @escaping NativeEmit, session: URLSession? = nil) {
         self.emit = emit
@@ -47,10 +50,6 @@ final class ActivityCoordinator {
         }
     }
 
-    /// `activity.update` applies one phase. `activity.configure` stores the
-    /// current server's base URL and bearer token. `activity.sync` and
-    /// returning to the foreground GET `/api/ios/activities`. `activity.suspend`
-    /// marks islands stale. Any other type is ignored.
     func handle(_ type: String, id: String, payload: [String: Any]) {
         _ = id
         claimNotificationDelegateIfVacant()
@@ -79,8 +78,6 @@ final class ActivityCoordinator {
         }
     }
 
-    /// Ends islands this process started, drops in-memory credentials, and
-    /// removes this app's pending activity notifications.
     func reset() {
         generation += 1
         chain?.cancel()
@@ -88,17 +85,16 @@ final class ActivityCoordinator {
         credentials = nil
         known.removeAll()
         notificationIds.removeAll()
+        lastSummaryPushAt.removeAll()
         let live = activities
         activities.removeAll()
+        onActiveCountChanged?(0)
         for activity in live.values {
             Task { await activity.end(nil, dismissalPolicy: .immediate) }
         }
         clearNotifications()
     }
 
-    /// Deep link from a notification tap, a Live Activity tap, or the shell.
-    /// Emits `session.open` with `serverId` and `sessionId` (and `turnId`
-    /// when the link has one). Invalid links emit nothing.
     func open(_ url: URL) {
         guard let target = CodegActivityLink.parse(url) else { return }
         var payload: [String: Any] = [
@@ -107,6 +103,9 @@ final class ActivityCoordinator {
         ]
         if let turnId = target.turnId {
             payload["turnId"] = turnId
+        }
+        if let action = target.action {
+            payload["action"] = action
         }
         emit("session.open", UUID().uuidString, payload)
     }
@@ -124,15 +123,8 @@ final class ActivityCoordinator {
 
     private func observeLifecycle() {
         let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.enqueue { await self?.markStale() }
-            }
-        })
+        // Note: Do NOT immediately markStale() on didEnterBackgroundNotification!
+        // With BackgroundKeepAlive active, WebSocket updates continue updating Dynamic Island live.
         observers.append(center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
@@ -155,26 +147,47 @@ final class ActivityCoordinator {
             known[key] = KnownActivity(
                 turnId: state.turnId,
                 state: state.activityState,
-                updatedAt: Int64(state.updatedAt)
+                updatedAt: Int64(state.updatedAt),
+                sessionTitle: state.sessionTitle,
+                agentName: state.agentName
             )
         }
+        notifyActiveCount()
     }
 
     private func apply(_ update: ActivityUpdate, source: UpdateSource) async {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
-        if let previous = known[key], update.updatedAt < previous.updatedAt {
+        let previous = known[key]
+        if let previous, update.updatedAt < previous.updatedAt {
             return
         }
-        let previous = known[key]
-        let changed = previous?.turnId != update.turnId || previous?.state != update.state
+        let stateChanged = previous?.turnId != update.turnId || previous?.state != update.state
+        let now = Date()
+
+        // Throttle high-frequency streaming summary updates to ~1/sec when state didn't change.
+        if !stateChanged, !update.forceRefresh, let last = lastSummaryPushAt[key], now.timeIntervalSince(last) < 0.9 {
+            return
+        }
+        lastSummaryPushAt[key] = now
+
+        let resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
+        let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
+
+        var enriched = update
+        enriched.sessionTitle = resolvedTitle
+        enriched.agentName = resolvedAgent
+
         known[key] = KnownActivity(
-            turnId: update.turnId,
-            state: update.state,
-            updatedAt: update.updatedAt
+            turnId: enriched.turnId,
+            state: enriched.state,
+            updatedAt: enriched.updatedAt,
+            sessionTitle: resolvedTitle,
+            agentName: resolvedAgent
         )
-        let content = Self.content(for: update, staleDate: Self.freshStaleDate(update.updatedAt))
+
+        let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
-        if CodegActivityState.isTerminal(update.state) {
+        if CodegActivityState.isTerminal(enriched.state) {
             if let activity = activities.removeValue(forKey: key) {
                 await activity.update(content)
                 await activity.end(
@@ -187,10 +200,9 @@ final class ActivityCoordinator {
             guard generation == gen else { return }
         } else if ActivityAuthorizationInfo().areActivitiesEnabled {
             let attributes = CodegActivityAttributes(
-                sessionId: update.sessionId,
-                serverId: update.serverId
+                sessionId: enriched.sessionId,
+                serverId: enriched.serverId
             )
-            // Local start only. No pushType, so ActivityKit mints no token.
             if let activity = try? Activity.request(
                 attributes: attributes,
                 content: content,
@@ -203,10 +215,17 @@ final class ActivityCoordinator {
                 activities[key] = activity
             }
         }
-        guard generation == gen, changed, shouldAnnounce(source, previous: previous, update: update) else {
+
+        notifyActiveCount()
+        guard generation == gen, stateChanged, shouldAnnounce(source, previous: previous, update: enriched) else {
             return
         }
-        await notify(update)
+        await notify(enriched)
+    }
+
+    private func notifyActiveCount() {
+        let active = activities.values.filter { !CodegActivityState.isTerminal($0.content.state.activityState) }.count
+        onActiveCountChanged?(active)
     }
 
     private func shouldAnnounce(
@@ -214,6 +233,8 @@ final class ActivityCoordinator {
         previous: KnownActivity?,
         update: ActivityUpdate
     ) -> Bool {
+        // Avoid noisy notification on prompt start; notify on waiting, completed, failed, cancelled.
+        if update.state == CodegActivityState.running { return false }
         if source == .live { return true }
         if previous == nil { return update.state == CodegActivityState.waiting }
         if previous?.state == update.state { return false }
@@ -266,10 +287,12 @@ final class ActivityCoordinator {
             guard generation == gen else { return }
             await endMissing(key)
         }
+        notifyActiveCount()
     }
 
     private func endMissing(_ key: String) async {
         known[key] = nil
+        lastSummaryPushAt[key] = nil
         guard let activity = activities.removeValue(forKey: key) else { return }
         await activity.end(nil, dismissalPolicy: .immediate)
     }
@@ -290,8 +313,15 @@ final class ActivityCoordinator {
         let identifier = "codeg.activity.\(UUID().uuidString)"
         notificationIds[key] = identifier
         let content = UNMutableNotificationContent()
-        content.title = "Codeg"
-        content.body = CodegActivityState.title(for: update.state)
+        let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
+        content.title = "Codeg\(titlePart)"
+        if let pending = update.pendingActionTitle, !pending.isEmpty {
+            content.body = "等待你的确认：\(pending)"
+        } else if !update.summaryText.isEmpty {
+            content.body = "\(CodegActivityState.title(for: update.state))：\(update.summaryText)"
+        } else {
+            content.body = CodegActivityState.title(for: update.state)
+        }
         content.sound = .default
         content.threadIdentifier = update.serverId
         content.userInfo = [
@@ -348,7 +378,16 @@ final class ActivityCoordinator {
             state: CodegActivityAttributes.ContentState(
                 turnId: update.turnId,
                 activityState: update.state,
-                updatedAt: Double(update.updatedAt)
+                updatedAt: Double(update.updatedAt),
+                sessionTitle: update.sessionTitle,
+                agentName: update.agentName,
+                phaseLabel: update.phaseLabel,
+                summaryText: update.summaryText,
+                pendingActionTitle: update.pendingActionTitle,
+                pendingRequestId: update.pendingRequestId,
+                pendingAllowOptionId: update.pendingAllowOptionId,
+                pendingDenyOptionId: update.pendingDenyOptionId,
+                connectionId: update.connectionId
             ),
             staleDate: staleDate
         )
@@ -356,7 +395,7 @@ final class ActivityCoordinator {
 
     nonisolated private static func freshStaleDate(_ updatedAt: Int64) -> Date {
         Date(timeIntervalSince1970: TimeInterval(updatedAt) / 1000)
-            .addingTimeInterval(15 * 60)
+            .addingTimeInterval(30 * 60)
     }
 
     nonisolated static func serverKey(_ serverId: String) -> String {
@@ -387,6 +426,8 @@ private struct KnownActivity {
     var turnId: String
     var state: String
     var updatedAt: Int64
+    var sessionTitle: String
+    var agentName: String
 }
 
 private enum UpdateSource {
@@ -400,6 +441,16 @@ private struct ActivityUpdate {
     var turnId: String
     var state: String
     var updatedAt: Int64
+    var sessionTitle: String
+    var agentName: String
+    var phaseLabel: String
+    var summaryText: String
+    var pendingActionTitle: String?
+    var pendingRequestId: String?
+    var pendingAllowOptionId: String?
+    var pendingDenyOptionId: String?
+    var connectionId: String?
+    var forceRefresh: Bool
 
     init?(payload: [String: Any]) {
         guard
@@ -419,6 +470,16 @@ private struct ActivityUpdate {
         self.turnId = turnId
         self.state = state
         self.updatedAt = updatedAt
+        self.sessionTitle = (payload["sessionTitle"] as? String) ?? ""
+        self.agentName = (payload["agentName"] as? String) ?? ""
+        self.phaseLabel = (payload["phaseLabel"] as? String) ?? ""
+        self.summaryText = String(((payload["summaryText"] as? String) ?? "").prefix(180))
+        self.pendingActionTitle = payload["pendingActionTitle"] as? String
+        self.pendingRequestId = payload["pendingRequestId"] as? String
+        self.pendingAllowOptionId = payload["pendingAllowOptionId"] as? String
+        self.pendingDenyOptionId = payload["pendingDenyOptionId"] as? String
+        self.connectionId = payload["connectionId"] as? String
+        self.forceRefresh = (payload["forceRefresh"] as? Bool) ?? false
     }
 
     private static func millis(_ value: Any?) -> Int64? {

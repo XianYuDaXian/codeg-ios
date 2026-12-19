@@ -3,64 +3,132 @@ import SwiftUI
 struct ChatRoute: Hashable {
     let conversationId: Int?
     let agentType: String
+    let folderId: Int?
+    let draftNonce: UUID
+
+    init(conversationId: Int?, agentType: String, folderId: Int? = nil, draftNonce: UUID = UUID()) {
+        self.conversationId = conversationId
+        self.agentType = agentType
+        self.folderId = folderId
+        self.draftNonce = draftNonce
+    }
 }
 
 enum RootSheet: Identifiable {
     case switcher
     case editor(UUID?)
     case sorter
+    case settings
 
     var id: String {
         switch self {
-        case .switcher:
-            return "switcher"
-        case .sorter:
-            return "sorter"
-        case .editor(let serverId):
-            return "editor-\(serverId?.uuidString ?? "new")"
+        case .switcher: return "switcher"
+        case .sorter: return "sorter"
+        case .settings: return "settings"
+        case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
         }
     }
 }
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
     @Environment(\.scenePhase) private var scenePhase
-    @State private var path: [ChatRoute] = []
+
+    @State private var activeRoute = ChatRoute(conversationId: nil, agentType: "grok")
     @State private var sheet: RootSheet?
     @State private var didLoad = false
     @State private var leftBackground = false
 
+    // Slide-over interactive drawer state
+    @State private var drawerOpen = false
+    @State private var dragTranslation: CGFloat = 0
+
+    private let drawerWidth: CGFloat = 316
+
     var body: some View {
-        VStack(spacing: 0) {
-            if model.banner != nil {
-                BannerBar(onEdit: { sheet = .editor(model.activeServerId) })
+        ZStack(alignment: .leading) {
+            VStack(spacing: 0) {
+                if model.banner != nil {
+                    BannerBar(onEdit: { sheet = .editor(model.activeServerId) })
+                }
+                mainStage
             }
-            NavigationStack(path: $path) {
-                ZStack {
-                    root
-                }
-                .navigationDestination(for: ChatRoute.self) { route in
-                    ChatView(route: route)
-                }
+            .offset(x: drawerProgress * 76)
+            .allowsHitTesting(!drawerOpen)
+
+            // Dimmed Scrim
+            if drawerProgress > 0.005 {
+                Color.black
+                    .opacity(0.48 * Double(drawerProgress))
+                    .ignoresSafeArea()
+                    .onTapGesture { setDrawer(false) }
+                    .transition(.opacity)
+            }
+
+            // Interactive Edge-Swipe Sidebar Drawer
+            if model.servers.isEmpty == false && model.hasToken {
+                SidebarDrawerView(
+                    selectedConversationId: Binding(
+                        get: { activeRoute.conversationId },
+                        set: { _ in }
+                    ),
+                    onSelectConversation: { conv in
+                        activeRoute = ChatRoute(
+                            conversationId: conv.id,
+                            agentType: conv.agentType,
+                            folderId: conv.folderId
+                        )
+                        setDrawer(false)
+                    },
+                    onNewChat: {
+                        startNewDraftChat()
+                        setDrawer(false)
+                    },
+                    onClose: { setDrawer(false) },
+                    onOpenServers: {
+                        setDrawer(false)
+                        sheet = .switcher
+                    },
+                    onOpenSettings: {
+                        setDrawer(false)
+                        sheet = .settings
+                    }
+                )
+                .frame(width: drawerWidth)
+                .offset(x: (drawerProgress - 1) * drawerWidth)
+                .shadow(color: .black.opacity(0.32 * Double(drawerProgress)), radius: 22, x: 4, y: 0)
             }
         }
-        .background(CodegTheme.background)
-        .tint(CodegTheme.accent)
+        .background(palette.background.ignoresSafeArea())
+        .tint(palette.accent)
+        .simultaneousGesture(drawerGesture)
         .task {
             guard !didLoad else { return }
             didLoad = true
             model.load()
+            activeRoute = ChatRoute(
+                conversationId: nil,
+                agentType: model.draftAgentType,
+                folderId: model.draftFolderId
+            )
             await model.refresh()
-            openPending()
+            if !openPending(), let recent = model.conversations.first {
+                activeRoute = ChatRoute(
+                    conversationId: recent.id,
+                    agentType: recent.agentType,
+                    folderId: recent.folderId
+                )
+            }
         }
         .onOpenURL { model.handleOpenURL($0) }
         .onChange(of: model.pendingOpenConversationId) { _, id in
             guard id != nil else { return }
-            Task { @MainActor in openPending() }
+            Task { @MainActor in _ = openPending() }
         }
         .onChange(of: model.activeServerId) { previous, next in
             guard previous != next else { return }
-            path.removeAll()
+            startNewDraftChat()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -90,44 +158,112 @@ struct RootView: View {
                 }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+            case .settings:
+                SettingsView(onOpenServerSwitcher: { sheet = .switcher })
             }
         }
     }
 
     @ViewBuilder
-    private var root: some View {
+    private var mainStage: some View {
         if model.servers.isEmpty {
-            WelcomeView { sheet = .editor(nil) }
-                .navigationTitle("Codeg")
+            NavigationStack {
+                WelcomeView { sheet = .editor(nil) }
+                    .navigationTitle("Codeg")
+            }
         } else if model.activeServer != nil && !model.hasToken {
-            TokenPromptView { sheet = .editor(model.activeServerId) }
-                .navigationTitle("Codeg")
-                .toolbar { serverToolbar }
+            NavigationStack {
+                TokenPromptView { sheet = .editor(model.activeServerId) }
+                    .navigationTitle("Codeg")
+                    .toolbar {
+                        ToolbarItem(placement: .principal) {
+                            ServerMenuButton { sheet = .switcher }
+                        }
+                    }
+            }
         } else {
-            ConversationListView(path: $path, openSheet: { sheet = $0 })
+            ChatView(
+                route: activeRoute,
+                onOpenDrawer: { setDrawer(true) },
+                onNewChat: { startNewDraftChat() },
+                onSwitchDraftConfig: { agent, folderId in
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: agent,
+                        folderId: folderId
+                    )
+                }
+            )
         }
     }
 
-    @ToolbarContentBuilder
-    private var serverToolbar: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            ServerMenuButton { sheet = .switcher }
+    private var drawerProgress: CGFloat {
+        let base: CGFloat = drawerOpen ? 1 : 0
+        let delta = dragTranslation / drawerWidth
+        return min(1, max(0, base + delta))
+    }
+
+    private var drawerGesture: some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+            .onChanged { value in
+                guard !model.servers.isEmpty, model.hasToken else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > abs(dy) * 1.15 else { return }
+                if !drawerOpen {
+                    // Only start opening when dragging from the left edge region (<= 44pt)
+                    guard value.startLocation.x <= 44, dx > 0 else { return }
+                    dragTranslation = min(drawerWidth, dx)
+                } else {
+                    guard dx < 0 else { return }
+                    dragTranslation = max(-drawerWidth, dx)
+                }
+            }
+            .onEnded { value in
+                guard dragTranslation != 0 else { return }
+                let predicted = value.predictedEndTranslation.width
+                if !drawerOpen {
+                    setDrawer(dragTranslation > drawerWidth * 0.3 || predicted > 140)
+                } else {
+                    setDrawer(!(dragTranslation < -drawerWidth * 0.25 || predicted < -120))
+                }
+                dragTranslation = 0
+            }
+    }
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+            drawerOpen = open
+            dragTranslation = 0
         }
     }
 
-    private func openPending() {
-        guard let id = model.pendingOpenConversationId else { return }
-        let agent = model.conversations.first { $0.id == id }?.agentType ?? "grok"
-        let route = ChatRoute(conversationId: id, agentType: agent)
-        if !path.contains(route) {
-            path.append(route)
-        }
+    private func startNewDraftChat() {
+        activeRoute = ChatRoute(
+            conversationId: nil,
+            agentType: model.draftAgentType,
+            folderId: model.draftFolderId
+        )
+    }
+
+    @discardableResult
+    private func openPending() -> Bool {
+        guard let id = model.pendingOpenConversationId else { return false }
+        let conv = model.conversations.first { $0.id == id }
+        activeRoute = ChatRoute(
+            conversationId: id,
+            agentType: conv?.agentType ?? model.draftAgentType,
+            folderId: conv?.folderId
+        )
+        setDrawer(false)
         model.clearPendingOpen()
+        return true
     }
 }
 
 struct ServerMenuButton: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
     var open: () -> Void
 
     var body: some View {
@@ -139,11 +275,11 @@ struct ServerMenuButton: View {
                     .accessibilityHidden(true)
                 Text(model.activeServer?.name ?? "选择服务器")
                     .font(CodegTheme.secondary.weight(.semibold))
-                    .foregroundStyle(CodegTheme.text)
+                    .foregroundStyle(palette.text)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(CodegTheme.caption)
-                    .foregroundStyle(CodegTheme.textSecondary)
+                    .foregroundStyle(palette.textSecondary)
                     .accessibilityHidden(true)
                 if model.isLoadingList {
                     ProgressView()
@@ -154,34 +290,22 @@ struct ServerMenuButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(CodegButtonStyle())
-        .accessibilityLabel("服务器 \(model.activeServer?.name ?? "未选择")，\(phaseName)")
-        .accessibilityHint("打开服务器菜单")
-    }
-
-    private var phaseName: String {
-        switch model.phase {
-        case .online: return "在线"
-        case .connecting: return "连接中"
-        case .recovering: return "恢复中"
-        case .failed: return "连接失败"
-        case .idle: return "未连接"
-        }
     }
 }
 
 struct BannerBar: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
     var onEdit: () -> Void
 
     var body: some View {
         if let banner = model.banner {
             HStack(spacing: CodegTheme.s8) {
                 Image(systemName: banner.note ? "info.circle" : "exclamationmark.triangle")
-                    .foregroundStyle(banner.note ? CodegTheme.warning : CodegTheme.destructive)
-                    .accessibilityHidden(true)
+                    .foregroundStyle(banner.note ? palette.warning : palette.destructive)
                 Text(banner.message)
                     .font(CodegTheme.secondary)
-                    .foregroundStyle(CodegTheme.text)
+                    .foregroundStyle(palette.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if banner.retry {
@@ -203,18 +327,16 @@ struct BannerBar: View {
                     model.banner = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .frame(width: 44, height: 44)
+                        .frame(width: 38, height: 38)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(CodegButtonStyle())
-                .accessibilityLabel("关闭提示")
             }
             .padding(.horizontal, CodegTheme.s12)
-            .background(CodegTheme.surface)
+            .background(palette.surface)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(CodegTheme.border).frame(height: 1)
+                Rectangle().fill(palette.border).frame(height: 0.5)
             }
-            .accessibilityElement(children: .combine)
         }
     }
 }

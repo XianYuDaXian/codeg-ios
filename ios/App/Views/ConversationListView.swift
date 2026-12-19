@@ -289,8 +289,12 @@ enum ChineseTime {
         return day.string(from: date)
     }
 
-    private static func parse(_ raw: String?) -> Date? {
+    static func parseDate(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         return fractional.date(from: raw) ?? internet.date(from: raw)
+    }
+
+    private static func parse(_ raw: String?) -> Date? {
+        parseDate(raw)
     }
 }

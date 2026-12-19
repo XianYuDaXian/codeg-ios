@@ -2,36 +2,225 @@ import MarkdownUI
 import SwiftUI
 import UIKit
 
+enum CodegAppearance: String, CaseIterable, Identifiable, Codable {
+    case warm
+    case oled
+    case paper
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .warm: return "暖炭极简"
+        case .oled: return "纯粹墨黑"
+        case .paper: return "暖白纸感"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .warm: return "暖中性暗底 · 暖陶橘点缀"
+        case .oled: return "深邃纯黑 · 高对比黑白"
+        case .paper: return "温和纸白 · 浅色阅读"
+        }
+    }
+
+    var colorScheme: ColorScheme {
+        self == .paper ? .light : .dark
+    }
+
+    var palette: CodegPalette {
+        switch self {
+        case .warm: return .warm
+        case .oled: return .oled
+        case .paper: return .paper
+        }
+    }
+}
+
+struct CodegPalette: Equatable {
+    let appearance: CodegAppearance
+    let background: Color
+    let elevated: Color
+    let surface: Color
+    let surfaceHover: Color
+    let muted: Color
+    let userBubble: Color
+    let userBubbleText: Color
+    let border: Color
+    let borderStrong: Color
+    let text: Color
+    let textSecondary: Color
+    let textTertiary: Color
+    let accent: Color
+    let accentSoft: Color
+    let accentForeground: Color
+    let sendBackground: Color
+    let sendForeground: Color
+    let success: Color
+    let warning: Color
+    let destructive: Color
+    let info: Color
+    let codeBackground: Color
+    let inlineCodeBackground: Color
+    let drawerBackground: Color
+    let sheetBackground: Color
+    let groupedBackground: Color
+    let groupedCard: Color
+
+    static let warm = CodegPalette(
+        appearance: .warm,
+        background: Color(hex: 0x141416),
+        elevated: Color(hex: 0x1C1C1F),
+        surface: Color(hex: 0x202024),
+        surfaceHover: Color(hex: 0x28282D),
+        muted: Color(hex: 0x25252A),
+        userBubble: Color(hex: 0x2B2B30),
+        userBubbleText: Color(hex: 0xF5F5F7),
+        border: Color.white.opacity(0.08),
+        borderStrong: Color.white.opacity(0.15),
+        text: Color(hex: 0xF2F2F5),
+        textSecondary: Color(hex: 0x98989F),
+        textTertiary: Color(hex: 0x63636A),
+        accent: Color(hex: 0xE07A52),
+        accentSoft: Color(hex: 0xE07A52).opacity(0.16),
+        accentForeground: .white,
+        sendBackground: Color(hex: 0xF2F2F5),
+        sendForeground: Color(hex: 0x141416),
+        success: Color(hex: 0x34C759),
+        warning: Color(hex: 0xF5A524),
+        destructive: Color(hex: 0xFF453A),
+        info: Color(hex: 0x60A5FA),
+        codeBackground: Color(hex: 0x0E0E10),
+        inlineCodeBackground: Color.white.opacity(0.08),
+        drawerBackground: Color(hex: 0x111113),
+        sheetBackground: Color(hex: 0x1C1C1F),
+        groupedBackground: Color(hex: 0x141416),
+        groupedCard: Color(hex: 0x1F1F23)
+    )
+
+    static let oled = CodegPalette(
+        appearance: .oled,
+        background: Color(hex: 0x000000),
+        elevated: Color(hex: 0x0E0E10),
+        surface: Color(hex: 0x151517),
+        surfaceHover: Color(hex: 0x1F1F22),
+        muted: Color(hex: 0x1C1C20),
+        userBubble: Color(hex: 0x222226),
+        userBubbleText: .white,
+        border: Color.white.opacity(0.09),
+        borderStrong: Color.white.opacity(0.17),
+        text: Color(hex: 0xFAFAFA),
+        textSecondary: Color(hex: 0x8E8E93),
+        textTertiary: Color(hex: 0x5C5C63),
+        accent: Color.white,
+        accentSoft: Color.white.opacity(0.13),
+        accentForeground: .black,
+        sendBackground: .white,
+        sendForeground: .black,
+        success: Color(hex: 0x34C759),
+        warning: Color(hex: 0xF5A524),
+        destructive: Color(hex: 0xFF453A),
+        info: Color(hex: 0x60A5FA),
+        codeBackground: Color(hex: 0x0A0A0C),
+        inlineCodeBackground: Color.white.opacity(0.10),
+        drawerBackground: Color(hex: 0x080809),
+        sheetBackground: Color(hex: 0x141416),
+        groupedBackground: Color(hex: 0x000000),
+        groupedCard: Color(hex: 0x141416)
+    )
+
+    static let paper = CodegPalette(
+        appearance: .paper,
+        background: Color(hex: 0xFAFAF8),
+        elevated: Color(hex: 0xF3F2EE),
+        surface: Color(hex: 0xFFFFFF),
+        surfaceHover: Color(hex: 0xF1EFE9),
+        muted: Color(hex: 0xEEEDE8),
+        userBubble: Color(hex: 0xEEECE6),
+        userBubbleText: Color(hex: 0x1A1A1A),
+        border: Color(hex: 0x1A1A1A).opacity(0.08),
+        borderStrong: Color(hex: 0x1A1A1A).opacity(0.15),
+        text: Color(hex: 0x1A1A1A),
+        textSecondary: Color(hex: 0x68686D),
+        textTertiary: Color(hex: 0x9A9AA0),
+        accent: Color(hex: 0xD96B43),
+        accentSoft: Color(hex: 0xD96B43).opacity(0.13),
+        accentForeground: .white,
+        sendBackground: Color(hex: 0x1A1A1A),
+        sendForeground: Color(hex: 0xFAFAF8),
+        success: Color(hex: 0x24A148),
+        warning: Color(hex: 0xD97706),
+        destructive: Color(hex: 0xDC2626),
+        info: Color(hex: 0x2563EB),
+        codeBackground: Color(hex: 0xF4F3EF),
+        inlineCodeBackground: Color(hex: 0x1A1A1A).opacity(0.06),
+        drawerBackground: Color(hex: 0xF4F3EF),
+        sheetBackground: Color(hex: 0xFAFAF8),
+        groupedBackground: Color(hex: 0xF3F2EE),
+        groupedCard: Color(hex: 0xFFFFFF)
+    )
+}
+
+private struct CodegPaletteKey: EnvironmentKey {
+    static let defaultValue: CodegPalette = .warm
+}
+
+extension EnvironmentValues {
+    var codegPalette: CodegPalette {
+        get { self[CodegPaletteKey.self] }
+        set { self[CodegPaletteKey.self] = newValue }
+    }
+}
+
 enum CodegTheme {
     static let s4: CGFloat = 4
     static let s8: CGFloat = 8
     static let s12: CGFloat = 12
     static let s16: CGFloat = 16
     static let s24: CGFloat = 24
+    static let s32: CGFloat = 32
 
-    static let radiusBubble: CGFloat = 18
+    static let radiusSmall: CGFloat = 10
     static let radiusCard: CGFloat = 14
-    static let radiusInput: CGFloat = 22
-    static let radiusSheet: CGFloat = 16
+    static let radiusBubble: CGFloat = 20
+    static let radiusInput: CGFloat = 24
+    static let radiusSheet: CGFloat = 24
 
-    /// Dynamic Type sizes. Defaults sit next to the 16 / 13 / 12 / 14 spec.
-    static let body = Font.system(.body)
-    static let secondary = Font.system(.footnote)
-    static let caption = Font.system(.caption)
-    static let code = Font.system(.footnote, design: .monospaced)
+    static let display = Font.system(size: 28, weight: .bold, design: .serif)
+    static let heading = Font.system(size: 20, weight: .semibold, design: .default)
+    static let subhead = Font.system(size: 16, weight: .semibold, design: .default)
+    static let body = Font.system(size: 15.5, weight: .regular, design: .default)
+    static let secondary = Font.system(size: 13, weight: .regular, design: .default)
+    static let caption = Font.system(size: 12, weight: .regular, design: .default)
+    static let micro = Font.system(size: 11, weight: .medium, design: .default)
+    static let code = Font.system(size: 12.5, weight: .regular, design: .monospaced)
 
-    static let background = dynamic(light: 0xF8FAFC, dark: 0x0F172A)
-    static let surface = dynamic(light: 0xFFFFFF, dark: 0x1B2336)
-    static let surfaceElevated = dynamic(light: 0xF1F5F9, dark: 0x232B3D)
-    static let muted = dynamic(light: 0xF1F5F9, dark: 0x272F42)
-    static let border = dynamic(light: 0xCBD5E1, dark: 0x334155)
-    static let text = dynamic(light: 0x0F172A, dark: 0xF8FAFC)
-    static let textSecondary = dynamic(light: 0x64748B, dark: 0x94A3B8)
-    static let accent = dynamic(light: 0x16A34A, dark: 0x22C55E)
-    static let info = dynamic(light: 0x2563EB, dark: 0x60A5FA)
-    static let destructive = dynamic(light: 0xDC2626, dark: 0xEF4444)
-    static let warning = dynamic(light: 0xD97706, dark: 0xF59E0B)
-    static let userBubble = SwiftUI.Color(hex: 0x2563EB)
+    private static var current: CodegPalette = .warm
+
+    static func apply(_ appearance: CodegAppearance) {
+        current = appearance.palette
+    }
+
+    static var palette: CodegPalette { current }
+    static var background: Color { current.background }
+    static var elevated: Color { current.elevated }
+    static var surface: Color { current.surface }
+    static var surfaceElevated: Color { current.elevated }
+    static var muted: Color { current.muted }
+    static var border: Color { current.border }
+    static var borderStrong: Color { current.borderStrong }
+    static var text: Color { current.text }
+    static var textSecondary: Color { current.textSecondary }
+    static var textTertiary: Color { current.textTertiary }
+    static var accent: Color { current.accent }
+    static var accentSoft: Color { current.accentSoft }
+    static var accentForeground: Color { current.accentForeground }
+    static var info: Color { current.info }
+    static var success: Color { current.success }
+    static var destructive: Color { current.destructive }
+    static var warning: Color { current.warning }
+    static var userBubble: Color { current.userBubble }
 
     static func Color(hex: UInt32) -> SwiftUI.Color {
         SwiftUI.Color(hex: hex)
@@ -39,38 +228,15 @@ enum CodegTheme {
 
     static func phaseColor(_ phase: ShellPhase) -> SwiftUI.Color {
         switch phase {
-        case .online:
-            return accent
-        case .connecting, .recovering:
-            return warning
-        case .failed:
-            return destructive
-        case .idle:
-            return textSecondary
+        case .online: return current.success
+        case .connecting, .recovering: return current.warning
+        case .failed: return current.destructive
+        case .idle: return current.textTertiary
         }
     }
-
-    private static func dynamic(light: UInt32, dark: UInt32) -> SwiftUI.Color {
-        SwiftUI.Color(uiColor: UIColor { traits in
-            let hex = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(hex: hex)
-        })
-    }
 }
 
-private extension UIColor {
-    convenience init(hex: UInt32) {
-        let value = hex & 0xFFFFFF
-        self.init(
-            red: CGFloat((value >> 16) & 0xFF) / 255,
-            green: CGFloat((value >> 8) & 0xFF) / 255,
-            blue: CGFloat(value & 0xFF) / 255,
-            alpha: 1
-        )
-    }
-}
-
-private extension SwiftUI.Color {
+extension Color {
     init(hex: UInt32) {
         let value = hex & 0xFFFFFF
         self.init(
@@ -87,108 +253,156 @@ struct CodegButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
 extension Theme {
-    static let codeg = Theme()
-        .text {
-            ForegroundColor(CodegTheme.text)
-            FontSize(16)
-        }
-        .strong {
-            FontWeight(.semibold)
-        }
-        .link {
-            ForegroundColor(CodegTheme.info)
-        }
-        .code {
-            FontFamilyVariant(.monospaced)
-            FontSize(14)
-            BackgroundColor(CodegTheme.muted)
-        }
-        .heading1 { configuration in
-            configuration.label
-                .markdownMargin(top: 8, bottom: 4)
-                .markdownTextStyle {
-                    FontWeight(.semibold)
-                    FontSize(24)
-                    ForegroundColor(CodegTheme.text)
-                }
-        }
-        .heading2 { configuration in
-            configuration.label
-                .markdownMargin(top: 8, bottom: 4)
-                .markdownTextStyle {
-                    FontWeight(.semibold)
-                    FontSize(20)
-                    ForegroundColor(CodegTheme.text)
-                }
-        }
-        .heading3 { configuration in
-            configuration.label
-                .markdownMargin(top: 6, bottom: 4)
-                .markdownTextStyle {
-                    FontWeight(.semibold)
-                    FontSize(18)
-                    ForegroundColor(CodegTheme.text)
-                }
-        }
-        .paragraph { configuration in
-            configuration.label
-                .relativeLineSpacing(.em(0.2))
-                .markdownMargin(top: 0, bottom: 8)
-        }
-        .blockquote { configuration in
-            configuration.label
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(CodegTheme.border)
-                        .frame(width: 3)
-                }
-                .markdownMargin(top: 4, bottom: 8)
-        }
-        .codeBlock { configuration in
-            VStack(alignment: .leading, spacing: 0) {
-                if let language = configuration.language, !language.isEmpty {
-                    Text(language)
-                        .font(CodegTheme.caption)
-                        .foregroundStyle(CodegTheme.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 6)
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    configuration.label
-                        .fixedSize(horizontal: false, vertical: true)
-                        .markdownTextStyle {
-                            FontFamilyVariant(.monospaced)
-                            FontSize(14)
-                            ForegroundColor(CodegTheme.text)
-                        }
-                        .padding(10)
-                }
+    static func codeg(palette: CodegPalette) -> Theme {
+        Theme()
+            .text {
+                ForegroundColor(palette.text)
+                FontSize(15.5)
             }
-            .background(CodegTheme.surfaceElevated)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .markdownMargin(top: 4, bottom: 8)
+            .strong {
+                FontWeight(.semibold)
+            }
+            .link {
+                ForegroundColor(palette.accent)
+            }
+            .code {
+                FontFamilyVariant(.monospaced)
+                FontSize(13)
+                BackgroundColor(palette.inlineCodeBackground)
+            }
+            .heading1 { configuration in
+                configuration.label
+                    .markdownMargin(top: 12, bottom: 6)
+                    .markdownTextStyle {
+                        FontWeight(.bold)
+                        FontSize(22)
+                        ForegroundColor(palette.text)
+                    }
+            }
+            .heading2 { configuration in
+                configuration.label
+                    .markdownMargin(top: 12, bottom: 5)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(18)
+                        ForegroundColor(palette.text)
+                    }
+            }
+            .heading3 { configuration in
+                configuration.label
+                    .markdownMargin(top: 10, bottom: 4)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(16)
+                        ForegroundColor(palette.text)
+                    }
+            }
+            .paragraph { configuration in
+                configuration.label
+                    .relativeLineSpacing(.em(0.24))
+                    .markdownMargin(top: 0, bottom: 10)
+            }
+            .blockquote { configuration in
+                configuration.label
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(palette.borderStrong)
+                            .frame(width: 3)
+                    }
+                    .markdownMargin(top: 4, bottom: 10)
+            }
+            .codeBlock { configuration in
+                CodeBlockCard(
+                    language: configuration.language,
+                    content: configuration.content,
+                    label: configuration.label,
+                    palette: palette
+                )
+                .markdownMargin(top: 6, bottom: 10)
+            }
+            .listItem { configuration in
+                configuration.label
+                    .markdownMargin(top: 2, bottom: 4)
+            }
+            .thematicBreak {
+                Rectangle()
+                    .fill(palette.border)
+                    .frame(height: 1)
+                    .markdownMargin(top: 10, bottom: 10)
+            }
+    }
+}
+
+private struct CodeBlockCard<LabelView: View>: View {
+    let language: String?
+    let content: String
+    let label: LabelView
+    let palette: CodegPalette
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text((language?.isEmpty == false ? language! : "code").lowercased())
+                    .font(CodegTheme.micro.monospaced())
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = content
+                    copied = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Text(copied ? "已复制" : "复制")
+                    }
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(copied ? palette.success : palette.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(CodegButtonStyle())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(palette.elevated)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(palette.border).frame(height: 0.5)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .markdownTextStyle {
+                        FontFamilyVariant(.monospaced)
+                        FontSize(12.5)
+                        ForegroundColor(palette.text)
+                    }
+                    .padding(12)
+            }
         }
-        .listItem { configuration in
-            configuration.label
-                .markdownMargin(top: 2, bottom: 2)
-        }
-        .thematicBreak {
-            Rectangle()
-                .fill(CodegTheme.border)
-                .frame(height: 1)
-                .markdownMargin(top: 8, bottom: 8)
-        }
+        .background(palette.codeBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.75)
+        )
+    }
 }
 
 struct MarkdownText: View {
+    @Environment(\.codegPalette) private var palette
     let text: String
 
     init(_ text: String) {
@@ -197,7 +411,7 @@ struct MarkdownText: View {
 
     var body: some View {
         Markdown(text)
-            .markdownTheme(.codeg)
+            .markdownTheme(.codeg(palette: palette))
             .frame(maxWidth: .infinity, alignment: .leading)
             .textSelection(.enabled)
     }

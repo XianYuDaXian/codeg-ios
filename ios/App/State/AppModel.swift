@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 
 enum ShellPhase: String {
     case idle, connecting, online, failed, recovering
@@ -13,52 +14,140 @@ struct ShellBanner: Equatable {
     var note = false
 }
 
-/// App-wide server, list, inbox, and voice state. Chat screens own a `ChatSession`.
+/// App-wide server, list, theme, draft preferences, direct attachment handoff, voice, and Live Activity state.
 @MainActor
 final class AppModel: ObservableObject {
+    private static let appearanceKey = "codeg.ios.appearance"
+    private static let draftAgentKey = "codeg.ios.draftAgent"
+    private static let draftFolderKey = "codeg.ios.draftFolderId"
+    private static let ksInjectKey = "codeg.ios.ksInject"
+    private static let ksRewriteKey = "codeg.ios.ksRewrite"
+
+    @Published var appearance: CodegAppearance {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
+            CodegTheme.apply(appearance)
+        }
+    }
+
+    @Published var bgKeepAliveEnabled: Bool {
+        didSet {
+            keepAlive.isEnabled = bgKeepAliveEnabled
+        }
+    }
+
     @Published private(set) var servers: [CodegServer] = []
     @Published private(set) var activeServerId: UUID?
     @Published private(set) var phase: ShellPhase = .idle
     @Published var banner: ShellBanner?
+    @Published private(set) var serverVersion: String?
+    @Published private(set) var serverLatencyMs: Int?
     @Published private(set) var folders: [FolderDetail] = []
     @Published private(set) var conversations: [DbConversationSummary] = []
     @Published private(set) var agents: [AcpAgentInfo] = []
     @Published private(set) var isLoadingList = false
     @Published private(set) var listError: String?
     @Published private(set) var inbox: [InboxItem] = []
+
+    // Pre-chat / New Session Preferences
+    @Published var draftAgentType: String {
+        didSet { UserDefaults.standard.set(draftAgentType, forKey: Self.draftAgentKey) }
+    }
+    @Published var draftFolderId: Int? {
+        didSet {
+            if let draftFolderId {
+                UserDefaults.standard.set(draftFolderId, forKey: Self.draftFolderKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.draftFolderKey)
+            }
+        }
+    }
+    @Published var draftModeId: String?
+    @Published var draftConfigValues: [String: String] = [:]
+    @Published var draftKeysmithInject: Bool {
+        didSet { UserDefaults.standard.set(draftKeysmithInject, forKey: Self.ksInjectKey) }
+    }
+    @Published var draftKeysmithRewrite: Bool {
+        didSet { UserDefaults.standard.set(draftKeysmithRewrite, forKey: Self.ksRewriteKey) }
+    }
+    @Published private(set) var agentOptionsByType: [String: AgentOptionsSnapshot] = [:]
+    @Published private(set) var isLoadingAgentOptions = false
+
+    // Direct attachments pushed from Share Extension / "Open with Codeg" / file pickers
+    @Published var pendingAttachments: [PromptAttachment] = []
+    @Published var pendingComposerAction: String?
+    @Published var pendingOpenConversationId: Int?
+
+    // Voice & TTS
     @Published private(set) var isRecording = false
     @Published private(set) var speechTranscript = ""
     @Published private(set) var isSpeaking = false
     @Published private(set) var speechError: String?
-    @Published var pendingOpenConversationId: Int?
 
     private let store = ServerStore()
     private let voice = VoiceController()
+    private let keepAlive = BackgroundKeepAlive()
     private let openRelay: ActivityOpenRelay
     private let activity: ActivityCoordinator
     private var client: CodegClient?
+    private weak var activeChatSession: ChatSession?
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
+
+    var apiClient: CodegClient? { client }
 
     var activeServer: CodegServer? {
         guard let id = activeServerId else { return nil }
         return servers.first { $0.id == id }
     }
 
-    var hasToken: Bool {
-        guard let id = activeServerId else { return false }
-        return store.token(for: id) != nil
+    var activeToken: String? {
+        guard let id = activeServerId else { return nil }
+        return store.token(for: id)
     }
 
+    var hasToken: Bool { activeToken != nil }
     var displayServers: [CodegServer] { store.displayOrder() }
     var manualServers: [CodegServer] { store.manualOrder() }
 
+    var draftFolder: FolderDetail? {
+        guard let draftFolderId else { return nil }
+        return folders.first { $0.id == draftFolderId }
+    }
+
+    var draftAgentOptions: AgentOptionsSnapshot? {
+        agentOptionsByType[draftAgentType]
+    }
+
+    func agentDisplayName(_ type: String) -> String {
+        if let found = agents.first(where: { $0.agentType == type }), !found.name.isEmpty {
+            return found.name
+        }
+        return type.capitalized
+    }
+
     init() {
+        let savedTheme = UserDefaults.standard.string(forKey: Self.appearanceKey)
+            .flatMap(CodegAppearance.init(rawValue:)) ?? .warm
+        self.appearance = savedTheme
+        CodegTheme.apply(savedTheme)
+
+        self.bgKeepAliveEnabled = keepAlive.isEnabled
+        self.draftAgentType = UserDefaults.standard.string(forKey: Self.draftAgentKey) ?? "grok"
+        let savedFolder = UserDefaults.standard.object(forKey: Self.draftFolderKey) as? Int
+        self.draftFolderId = savedFolder
+        self.draftKeysmithInject = UserDefaults.standard.bool(forKey: Self.ksInjectKey)
+        self.draftKeysmithRewrite = UserDefaults.standard.bool(forKey: Self.ksRewriteKey)
+
         let relay = ActivityOpenRelay()
         openRelay = relay
         activity = ActivityCoordinator { type, _, payload in
             relay.open?(type, payload)
         }
+        activity.onActiveCountChanged = { [weak self] count in
+            self?.keepAlive.setActiveTaskCount(count)
+        }
+
         openRelay.open = { [weak self] type, payload in
             guard type == Bridge.sessionOpen else { return }
             guard
@@ -67,11 +156,13 @@ final class AppModel: ObservableObject {
                 let url = CodegActivityLink.url(
                     sessionId: sessionId,
                     serverId: serverId,
-                    turnId: payload["turnId"] as? String
+                    turnId: payload["turnId"] as? String,
+                    action: payload["action"] as? String
                 )
             else { return }
             self?.handleOpenURL(url)
         }
+
         voice.onTranscriptDelta = { [weak self] delta in
             self?.speechTranscript += delta
         }
@@ -79,16 +170,70 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.speechTranscript = text
             self.isRecording = false
+            self.keepAlive.setAudioSuspended(false)
         }
         voice.onState = { [weak self] state in
-            self?.isSpeaking = state == "playing"
+            guard let self else { return }
+            let playing = state == "playing"
+            self.isSpeaking = playing
+            self.keepAlive.setAudioSuspended(playing || self.isRecording)
         }
         voice.onError = { [weak self] message in
             guard let self else { return }
             self.speechError = message
             self.isRecording = false
             self.isSpeaking = false
+            self.keepAlive.setAudioSuspended(false)
         }
+
+        registerLiveActivityIntents()
+    }
+
+    private func registerLiveActivityIntents() {
+        CodegLiveActivityActionBridge.onRespondPermission = { [weak self] serverId, connectionId, requestId, optionId in
+            guard let self else { return }
+            if let session = self.activeChatSession, session.connectionId == connectionId {
+                await session.respondPermission(optionId: optionId)
+                return
+            }
+            guard let client = self.clientForServer(serverId) else { return }
+            try? await client.respondPermission(connectionId: connectionId, requestId: requestId, optionId: optionId)
+        }
+        CodegLiveActivityActionBridge.onCancel = { [weak self] serverId, connectionId in
+            guard let self else { return }
+            if let session = self.activeChatSession, session.connectionId == connectionId {
+                await session.cancel()
+                return
+            }
+            guard let client = self.clientForServer(serverId) else { return }
+            try? await client.cancel(connectionId: connectionId)
+        }
+        CodegLiveActivityActionBridge.onQuickPrompt = { [weak self] serverId, sessionId, connectionId, text in
+            guard let self else { return }
+            if let session = self.activeChatSession, session.connectionId == connectionId {
+                await session.send(text: text, attachments: [])
+                return
+            }
+            guard let client = self.clientForServer(serverId) else { return }
+            let convId = Int(sessionId)
+            try? await client.prompt(
+                connectionId: connectionId,
+                blocks: [["type": "text", "text": text]],
+                folderId: nil,
+                conversationId: convId,
+                clientMessageId: UUID().uuidString
+            )
+        }
+    }
+
+    private func clientForServer(_ serverId: String) -> CodegClient? {
+        guard let uuid = UUID(uuidString: serverId),
+              let server = store.server(uuid),
+              let token = store.token(for: uuid) else {
+            return client
+        }
+        if activeServerId == uuid, let client { return client }
+        return CodegClient(baseURL: server.baseURL, token: token)
     }
 
     func load() {
@@ -100,6 +245,7 @@ final class AppModel: ObservableObject {
         }
         activeServerId = store.activeId
         configureForActiveServer()
+        syncServerDirectoryForShare()
     }
 
     func select(_ id: UUID) {
@@ -111,9 +257,13 @@ final class AppModel: ObservableObject {
         activeServerId = id
         servers = store.servers
         configureForActiveServer()
+        syncServerDirectoryForShare()
         folders = []
         conversations = []
         agents = []
+        agentOptionsByType = [:]
+        serverVersion = nil
+        serverLatencyMs = nil
         listError = nil
         phase = .connecting
         refreshTask?.cancel()
@@ -130,23 +280,121 @@ final class AppModel: ObservableObject {
         phase = .connecting
         isLoadingList = true
         defer { isLoadingList = false }
+        let started = Date()
         do {
             async let folderList = client.listAllFolderDetails()
             async let conversationList = client.listAllConversations()
             async let agentList = client.listAgents()
-            let (nextFolders, nextConversations, nextAgents) = try await (folderList, conversationList, agentList)
+            async let health = try? client.healthInfo()
+            let (nextFolders, nextConversations, nextAgents, healthInfo) = try await (
+                folderList, conversationList, agentList, health
+            )
             if Task.isCancelled { return }
             folders = nextFolders
             conversations = nextConversations
             agents = nextAgents
+            serverVersion = healthInfo?.version
+            let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+            serverLatencyMs = ms
+            if let id = activeServerId {
+                store.update(id) { $0.latencyMs = ms }
+                servers = store.servers
+            }
+            if !agents.contains(where: { $0.agentType == draftAgentType && $0.available }),
+               let firstAvailable = agents.first(where: \.available) {
+                draftAgentType = firstAvailable.agentType
+            }
+            if let savedFolderId = draftFolderId, !folders.contains(where: { $0.id == savedFolderId }) {
+                draftFolderId = nil
+            }
             phase = .online
             listError = nil
+            syncServerDirectoryForShare()
+            Task { await loadAgentOptions(agentType: draftAgentType, force: false) }
         } catch is CancellationError {
             return
         } catch {
             if Task.isCancelled { return }
             phase = .failed
             listError = readable(error)
+        }
+    }
+
+    func loadAgentOptions(
+        agentType: String,
+        workingDir: String? = nil,
+        configValues: [String: String]? = nil,
+        force: Bool = false
+    ) async {
+        guard let client else { return }
+        if !force, configValues == nil, agentOptionsByType[agentType] != nil {
+            return
+        }
+        isLoadingAgentOptions = true
+        defer { isLoadingAgentOptions = false }
+        do {
+            let dir = workingDir ?? draftFolder?.path
+            let snapshot = try await client.describeAgentOptions(
+                agentType: agentType,
+                workingDir: dir,
+                configValues: configValues
+            )
+            agentOptionsByType[agentType] = snapshot
+            if agentType == draftAgentType {
+                if draftModeId == nil, let mode = snapshot.modes?.currentModeId, !mode.isEmpty {
+                    draftModeId = mode
+                }
+                for opt in snapshot.configOptions {
+                    if draftConfigValues[opt.id] == nil {
+                        switch opt.kind {
+                        case .select(let info):
+                            if !info.currentValue.isEmpty { draftConfigValues[opt.id] = info.currentValue }
+                        case .boolean(let info):
+                            draftConfigValues[opt.id] = info.currentValue ? "true" : "false"
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Silently ignore if agent does not support pre-flight option probing.
+        }
+    }
+
+    func togglePin(_ conversation: DbConversationSummary) async {
+        guard let client else { return }
+        let next = conversation.pinnedAt == nil
+        do {
+            try await client.updateConversationPinned(conversationId: conversation.id, pinned: next)
+            await refresh()
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+        }
+    }
+
+    func deleteConversation(_ conversation: DbConversationSummary) async {
+        guard let client else { return }
+        do {
+            try await client.deleteConversation(conversationId: conversation.id)
+            conversations.removeAll { $0.id == conversation.id }
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+        }
+    }
+
+    func openServerFolder(path: String) async -> FolderDetail? {
+        guard let client else { return nil }
+        do {
+            let opened = try await client.openFolder(path: path)
+            if let idx = folders.firstIndex(where: { $0.id == opened.id }) {
+                folders[idx] = opened
+            } else {
+                folders.insert(opened, at: 0)
+            }
+            draftFolderId = opened.id
+            return opened
+        } catch {
+            banner = ShellBanner(message: readable(error), note: true)
+            return nil
         }
     }
 
@@ -197,6 +445,7 @@ final class AppModel: ObservableObject {
         store.upsert(server)
         store.setToken(token, for: server.id)
         servers = store.servers
+        syncServerDirectoryForShare()
         let shouldSelect = activeServerId == nil || activeServerId == server.id || store.servers.count == 1
         if shouldSelect {
             select(server.id)
@@ -209,6 +458,7 @@ final class AppModel: ObservableObject {
         let fallback = store.displayOrder().first { $0.id != id }?.id
         store.remove(id)
         servers = store.servers
+        syncServerDirectoryForShare()
         guard removingActive else { return }
         client = nil
         voice.reset()
@@ -235,6 +485,7 @@ final class AppModel: ObservableObject {
             store.update(id) { $0.sortIndex = index }
         }
         servers = store.servers
+        syncServerDirectoryForShare()
     }
 
     func probe(baseURL: String, token: String) async -> String {
@@ -246,7 +497,11 @@ final class AppModel: ObservableObject {
         return "连接正常 · \(ms) ms"
     }
 
-    func makeSession(conversation: DbConversationSummary?, agentType: String?) -> ChatSession? {
+    func makeSession(
+        conversation: DbConversationSummary?,
+        agentType: String?,
+        folderId overrideFolderId: Int? = nil
+    ) -> ChatSession? {
         guard let client, let server = activeServer, store.token(for: server.id) != nil else {
             return nil
         }
@@ -257,19 +512,30 @@ final class AppModel: ObservableObject {
                 client: client,
                 serverId: server.id,
                 agentType: conversation.agentType,
+                agentDisplayName: agentDisplayName(conversation.agentType),
                 conversation: conversation,
-                folder: folder
+                folder: folder,
+                initialKeysmithInject: draftKeysmithInject,
+                initialKeysmithRewrite: draftKeysmithRewrite
             )
         } else {
-            let agent = agentType
-                ?? agents.first(where: \.available)?.agentType
-                ?? "grok"
+            let agent = agentType ?? draftAgentType
+            let targetFolderId = overrideFolderId ?? draftFolderId
+            let folder = targetFolderId.flatMap { fid in folders.first { $0.id == fid } }
+            let cached = agentOptionsByType[agent]
             session = ChatSession(
                 client: client,
                 serverId: server.id,
                 agentType: agent,
+                agentDisplayName: agentDisplayName(agent),
                 conversation: nil,
-                folder: nil
+                folder: folder,
+                preferredModeId: draftModeId,
+                preferredConfigValues: draftConfigValues,
+                initialModes: cached?.modes,
+                initialConfigOptions: cached?.configOptions ?? [],
+                initialKeysmithInject: draftKeysmithInject,
+                initialKeysmithRewrite: draftKeysmithRewrite
             )
         }
         session.onConversationChanged = { [weak self] in
@@ -277,9 +543,10 @@ final class AppModel: ObservableObject {
                 await self?.refresh()
             }
         }
-        session.onActivity = { [weak self] sessionId, turnId, state in
-            self?.activityUpdate(sessionId: sessionId, turnId: turnId, state: state)
+        session.onActivity = { [weak self] signal in
+            self?.activityUpdate(signal)
         }
+        activeChatSession = session
         return session
     }
 
@@ -305,7 +572,17 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - URL Handling (Deep Links, Direct Share Handoff, System "Open With Codeg")
+
     func handleOpenURL(_ url: URL) {
+        if url.isFileURL {
+            Task { await importFileURLDirectly(url) }
+            return
+        }
+        if url.scheme?.lowercased() == "codeg", url.host?.lowercased() == "attach" {
+            Task { await importAttachDeepLink(url) }
+            return
+        }
         guard let target = CodegActivityLink.parse(url) else { return }
         guard let serverId = UUID(uuidString: target.serverId) else { return }
         if activeServerId != serverId, store.server(serverId) != nil {
@@ -314,10 +591,63 @@ final class AppModel: ObservableObject {
         if let numeric = Int(target.sessionId), numeric > 0 {
             pendingOpenConversationId = numeric
         }
+        if let action = target.action, !action.isEmpty {
+            pendingComposerAction = action
+        }
+    }
+
+    private func importFileURLDirectly(_ url: URL) async {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            banner = ShellBanner(message: "无法读取打开的文件", note: true)
+            return
+        }
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+        if let attachment = await uploadAttachment(data: data, fileName: url.lastPathComponent, mimeType: mime) {
+            pendingAttachments.append(attachment)
+        }
+    }
+
+    private func importAttachDeepLink(_ url: URL) async {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        if let serverIdStr = components.queryItems?.first(where: { $0.name == "serverId" })?.value,
+           let uuid = UUID(uuidString: serverIdStr),
+           activeServerId != uuid,
+           store.server(uuid) != nil {
+            select(uuid)
+        }
+        if let sessionIdStr = components.queryItems?.first(where: { $0.name == "sessionId" })?.value,
+           let numeric = Int(sessionIdStr), numeric > 0 {
+            pendingOpenConversationId = numeric
+        }
+        let rawIds = components.queryItems?.first(where: { $0.name == "ids" })?.value ?? ""
+        let ids = rawIds.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        refreshInbox()
+        let targets = ids.isEmpty ? inbox : inbox.filter { ids.contains($0.id) }
+        for item in targets {
+            if item.kind == .file, !item.oversize {
+                if let attachment = await importInboxItem(item) {
+                    pendingAttachments.append(attachment)
+                }
+            }
+        }
+    }
+
+    func consumePendingAttachments() -> [PromptAttachment] {
+        let items = pendingAttachments
+        pendingAttachments = []
+        return items
     }
 
     func clearPendingOpen() {
         pendingOpenConversationId = nil
+    }
+
+    func consumePendingComposerAction() -> String? {
+        let action = pendingComposerAction
+        pendingComposerAction = nil
+        return action
     }
 
     func refreshInbox() {
@@ -358,6 +688,8 @@ final class AppModel: ObservableObject {
         refreshInbox()
     }
 
+    // MARK: - Voice & TTS
+
     func startSpeech(sessionId: String?) {
         guard let server = activeServer, let token = store.token(for: server.id) else {
             speechError = "还没有可用的服务器令牌"
@@ -370,6 +702,7 @@ final class AppModel: ObservableObject {
         speechError = nil
         isRecording = true
         speechTranscript = ""
+        keepAlive.setAudioSuspended(true)
         voice.start(server: server, token: token, sessionId: sessionId)
     }
 
@@ -380,6 +713,7 @@ final class AppModel: ObservableObject {
     func cancelSpeech() {
         voice.cancel()
         isRecording = false
+        keepAlive.setAudioSuspended(isSpeaking)
     }
 
     func clearSpeechError() {
@@ -392,13 +726,17 @@ final class AppModel: ObservableObject {
             return
         }
         isSpeaking = true
+        keepAlive.setAudioSuspended(true)
         voice.speak(text: text, server: server, token: token)
     }
 
     func stopSpeaking() {
         voice.stopSpeaking()
         isSpeaking = false
+        keepAlive.setAudioSuspended(isRecording)
     }
+
+    // MARK: - Internal Helpers
 
     private func configureForActiveServer() {
         guard let server = activeServer, let token = store.token(for: server.id), !token.isEmpty else {
@@ -431,22 +769,43 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private func activityUpdate(sessionId: String, turnId: String, state: String) {
+    private func syncServerDirectoryForShare() {
+        ServerDirectory.publish(servers: store.summaries())
+        ServerDirectory.setActiveServer(activeServerId?.uuidString)
+        if let activeId = activeServerId?.uuidString {
+            let rows: [[String: Any]] = conversations.prefix(12).map {
+                [
+                    "id": String($0.id),
+                    "name": ($0.title?.isEmpty == false ? $0.title! : "未命名会话"),
+                ]
+            }
+            ServerDirectory.replaceSessions(rows, serverID: activeId)
+        }
+    }
+
+    private func activityUpdate(_ signal: ActivitySignal) {
         guard let server = activeServer else { return }
-        guard CodegActivityLink.isSessionToken(sessionId), CodegActivityLink.isSessionToken(turnId) else {
+        guard CodegActivityLink.isSessionToken(signal.sessionId), CodegActivityLink.isSessionToken(signal.turnId) else {
             return
         }
-        activity.handle(
-            "activity.update",
-            id: UUID().uuidString,
-            payload: [
-                "serverId": server.id.uuidString,
-                "sessionId": sessionId,
-                "turnId": turnId,
-                "state": state,
-                "updatedAt": NSNumber(value: Int(Date().timeIntervalSince1970 * 1000)),
-            ]
-        )
+        var payload: [String: Any] = [
+            "serverId": server.id.uuidString,
+            "sessionId": signal.sessionId,
+            "turnId": signal.turnId,
+            "state": signal.state,
+            "updatedAt": NSNumber(value: Int(Date().timeIntervalSince1970 * 1000)),
+            "sessionTitle": signal.sessionTitle,
+            "agentName": signal.agentName,
+            "phaseLabel": signal.phaseLabel,
+            "summaryText": signal.summaryText,
+            "forceRefresh": signal.forceRefresh,
+        ]
+        if let v = signal.pendingActionTitle { payload["pendingActionTitle"] = v }
+        if let v = signal.pendingRequestId { payload["pendingRequestId"] = v }
+        if let v = signal.pendingAllowOptionId { payload["pendingAllowOptionId"] = v }
+        if let v = signal.pendingDenyOptionId { payload["pendingDenyOptionId"] = v }
+        if let v = signal.connectionId { payload["connectionId"] = v }
+        activity.handle("activity.update", id: UUID().uuidString, payload: payload)
     }
 
     private func readable(_ error: Error) -> String {
@@ -456,8 +815,6 @@ final class AppModel: ObservableObject {
     }
 }
 
-/// Holds the open handler assigned after `ActivityCoordinator` is constructed.
-/// The coordinator's emit closure captures this box, not `AppModel`.
 private final class ActivityOpenRelay {
     var open: ((String, [String: Any]) -> Void)?
 }

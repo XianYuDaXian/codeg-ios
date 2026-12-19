@@ -1,0 +1,120 @@
+import AppIntents
+import Foundation
+
+/// Host-app dispatcher invoked by `LiveActivityIntent` actions executed inside the main app process.
+@MainActor
+enum CodegLiveActivityActionBridge {
+    static var onRespondPermission: ((_ serverId: String, _ connectionId: String, _ requestId: String, _ optionId: String) async -> Void)?
+    static var onCancel: ((_ serverId: String, _ connectionId: String) async -> Void)?
+    static var onQuickPrompt: ((_ serverId: String, _ sessionId: String, _ connectionId: String, _ text: String) async -> Void)?
+}
+
+@available(iOS 17.0, *)
+struct CodegQuickPermissionIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "回复权限确认"
+
+    @Parameter(title: "Server ID")
+    var serverId: String
+
+    @Parameter(title: "Connection ID")
+    var connectionId: String
+
+    @Parameter(title: "Request ID")
+    var requestId: String
+
+    @Parameter(title: "Option ID")
+    var optionId: String
+
+    init() {
+        self.serverId = ""
+        self.connectionId = ""
+        self.requestId = ""
+        self.optionId = ""
+    }
+
+    init(serverId: String, connectionId: String, requestId: String, optionId: String) {
+        self.serverId = serverId
+        self.connectionId = connectionId
+        self.requestId = requestId
+        self.optionId = optionId
+    }
+
+    func perform() async throws -> some IntentResult {
+        guard !serverId.isEmpty, !connectionId.isEmpty, !requestId.isEmpty, !optionId.isEmpty else {
+            return .result()
+        }
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onRespondPermission }
+        await handler?(serverId, connectionId, requestId, optionId)
+        return .result()
+    }
+}
+
+@available(iOS 17.0, *)
+struct CodegQuickCancelIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "停止生成"
+
+    @Parameter(title: "Server ID")
+    var serverId: String
+
+    @Parameter(title: "Connection ID")
+    var connectionId: String
+
+    init() {
+        self.serverId = ""
+        self.connectionId = ""
+    }
+
+    init(serverId: String, connectionId: String) {
+        self.serverId = serverId
+        self.connectionId = connectionId
+    }
+
+    func perform() async throws -> some IntentResult {
+        guard !serverId.isEmpty, !connectionId.isEmpty else {
+            return .result()
+        }
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onCancel }
+        await handler?(serverId, connectionId)
+        return .result()
+    }
+}
+
+@available(iOS 17.0, *)
+struct CodegQuickContinueIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "发送快捷指令"
+
+    @Parameter(title: "Server ID")
+    var serverId: String
+
+    @Parameter(title: "Session ID")
+    var sessionId: String
+
+    @Parameter(title: "Connection ID")
+    var connectionId: String
+
+    @Parameter(title: "Prompt Text")
+    var promptText: String
+
+    init() {
+        self.serverId = ""
+        self.sessionId = ""
+        self.connectionId = ""
+        self.promptText = "继续"
+    }
+
+    init(serverId: String, sessionId: String, connectionId: String, promptText: String = "继续") {
+        self.serverId = serverId
+        self.sessionId = sessionId
+        self.connectionId = connectionId
+        self.promptText = promptText
+    }
+
+    func perform() async throws -> some IntentResult {
+        guard !serverId.isEmpty, !connectionId.isEmpty, !promptText.isEmpty else {
+            return .result()
+        }
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onQuickPrompt }
+        await handler?(serverId, sessionId, connectionId, promptText)
+        return .result()
+    }
+}
