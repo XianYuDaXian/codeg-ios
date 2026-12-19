@@ -341,7 +341,12 @@ struct FolderPickerSheet: View {
         loadingEntries = true
         browseError = nil
         do {
-            let start = model.draftFolder?.path ?? (try await client.getHomeDirectory())
+            let start: String
+            if let existing = model.draftFolder?.path, !existing.isEmpty {
+                start = existing
+            } else {
+                start = try await client.getHomeDirectory()
+            }
             await loadDirectory(start)
         } catch {
             browseError = error.localizedDescription
