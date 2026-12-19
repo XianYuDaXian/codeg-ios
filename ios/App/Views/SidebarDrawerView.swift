@@ -4,7 +4,7 @@ struct SidebarDrawerView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
 
-    @Binding var selectedConversationId: Int?
+    let selectedConversationId: Int?
     var onSelectConversation: (DbConversationSummary) -> Void
     var onNewChat: () -> Void
     var onClose: () -> Void
@@ -13,6 +13,8 @@ struct SidebarDrawerView: View {
 
     @State private var query = ""
     @State private var selectedFolderId: Int? = nil // nil = 全部
+    @State private var cachedSections: [ConvSection] = []
+    @State private var cachedFolderNames: [Int: String] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,6 +30,11 @@ struct SidebarDrawerView: View {
                 .frame(width: 0.5)
                 .ignoresSafeArea()
         }
+        .onAppear { rebuildCache() }
+        .onChange(of: query) { _, _ in rebuildCache() }
+        .onChange(of: selectedFolderId) { _, _ in rebuildCache() }
+        .onChange(of: model.conversations) { _, _ in rebuildCache() }
+        .onChange(of: model.folders) { _, _ in rebuildCache() }
     }
 
     private var header: some View {
@@ -127,7 +134,7 @@ struct SidebarDrawerView: View {
                             .foregroundStyle(palette.textSecondary)
                     }
                     .frame(maxWidth: .infinity, minHeight: 60)
-                } else if groupedSections.isEmpty {
+                } else if cachedSections.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bubble.left.and.bubble.right")
                             .font(.system(size: 24))
@@ -139,7 +146,7 @@ struct SidebarDrawerView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
                 } else {
-                    ForEach(groupedSections, id: \.title) { section in
+                    ForEach(cachedSections, id: \.title) { section in
                         Text(section.title)
                             .font(CodegTheme.micro.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
@@ -305,27 +312,31 @@ struct SidebarDrawerView: View {
         return parts.joined(separator: " · ")
     }
 
-    private var filtered: [DbConversationSummary] {
+    private struct ConvSection {
+        let title: String
+        let items: [DbConversationSummary]
+    }
+
+    private func rebuildCache() {
+        var folderMap: [Int: String] = [:]
+        folderMap.reserveCapacity(model.folders.count)
+        for f in model.folders {
+            folderMap[f.id] = (f.alias?.isEmpty == false ? f.alias! : f.name)
+        }
+        cachedFolderNames = folderMap
+
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return model.conversations.filter { conversation in
+        let items = model.conversations.filter { conversation in
             if let fid = selectedFolderId, conversation.folderId != fid {
                 return false
             }
             guard !needle.isEmpty else { return true }
             let title = (conversation.title ?? "").lowercased()
             let agent = conversation.agentType.lowercased()
-            let folder = folderName(conversation).lowercased()
+            let folder = (folderMap[conversation.folderId] ?? "").lowercased()
             return title.contains(needle) || agent.contains(needle) || folder.contains(needle)
         }
-    }
 
-    private struct ConvSection {
-        let title: String
-        let items: [DbConversationSummary]
-    }
-
-    private var groupedSections: [ConvSection] {
-        let items = filtered
         let pinned = items.filter { $0.pinnedAt != nil }
         let normal = items.filter { $0.pinnedAt == nil }
 
@@ -358,7 +369,7 @@ struct SidebarDrawerView: View {
         if !yesterday.isEmpty { result.append(ConvSection(title: "昨天", items: yesterday)) }
         if !week.isEmpty { result.append(ConvSection(title: "近 7 天", items: week)) }
         if !earlier.isEmpty { result.append(ConvSection(title: "更早", items: earlier)) }
-        return result
+        cachedSections = result
     }
 
     private func displayTitle(_ conversation: DbConversationSummary) -> String {
@@ -367,8 +378,7 @@ struct SidebarDrawerView: View {
     }
 
     private func folderName(_ conversation: DbConversationSummary) -> String {
-        guard let folder = model.folders.first(where: { $0.id == conversation.folderId }) else { return "" }
-        return folder.alias?.isEmpty == false ? folder.alias! : folder.name
+        cachedFolderNames[conversation.folderId] ?? ""
     }
 
     private func statusColor(_ status: String?) -> Color? {

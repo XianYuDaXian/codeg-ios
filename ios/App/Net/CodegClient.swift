@@ -406,6 +406,38 @@ final class CodegClient {
         try await call("ios/speech_polish", args: ["text": text])
     }
 
+    // MARK: - Auxiliary Panel Git Endpoints
+
+    func getGitBranch(path: String) async throws -> String? {
+        let data = try await perform("get_git_branch", args: ["path": path])
+        if isJSONNull(data) { return nil }
+        return try decoder.decode(String.self, from: data)
+    }
+
+    func gitStatus(path: String) async throws -> [GitStatusEntry] {
+        try await call("git_status", args: ["path": path, "showAllUntracked": true])
+    }
+
+    func gitDiff(path: String, file: String?) async throws -> String {
+        var args: [String: Any] = ["path": path]
+        if let file { args["file"] = file }
+        return try await call("git_diff", args: args)
+    }
+
+    func gitLog(path: String, limit: Int = 30) async throws -> GitLogResult {
+        try await call("git_log", args: ["path": path, "limit": limit, "withFiles": false])
+    }
+
+    func gitCommit(folderId: Int?, path: String, message: String, files: [String]) async throws -> GitCommitResult {
+        var args: [String: Any] = [
+            "path": path,
+            "message": message,
+            "files": files,
+        ]
+        if let folderId { args["folderId"] = folderId }
+        return try await call("git_commit", args: args)
+    }
+
     private func perform(_ command: String, args: [String: Any]) async throws -> Data {
         guard let url = Self.endpoint(baseURL: baseURL, command: command) else {
             throw CodegAPIError(code: "bad_url", message: "服务器地址无效", status: nil)

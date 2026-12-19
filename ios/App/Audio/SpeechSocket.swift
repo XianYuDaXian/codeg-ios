@@ -20,6 +20,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     var onEvent: ((SpeechServerEvent) -> Void)?
 
     private let url: URL
+    private let token: String?
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var readTask: Task<Void, Never>?
@@ -32,8 +33,9 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     private var intentionalClose = false
     private var finished = false
 
-    init(url: URL) {
+    init(url: URL, token: String? = nil) {
         self.url = url
+        self.token = token
     }
 
     func open() {
@@ -41,7 +43,20 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
         configuration.timeoutIntervalForRequest = 300
         configuration.waitsForConnectivity = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-        let task = session.webSocketTask(with: url)
+        let task: URLSessionWebSocketTask
+        if let token, !token.isEmpty {
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let b64 = Data(token.utf8)
+                .base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            request.setValue("codeg-events, codeg-token.\(b64)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+            task = session.webSocketTask(with: request)
+        } else {
+            task = session.webSocketTask(with: url)
+        }
         task.maximumMessageSize = 8_000_000
         self.session = session
         self.task = task

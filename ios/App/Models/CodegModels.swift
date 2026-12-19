@@ -260,13 +260,22 @@ struct PromptAttachment: Identifiable, Equatable {
     let mimeType: String?
     let path: String
     let isImage: Bool
+    var previewData: Data?
 
-    init(id: UUID = UUID(), name: String, mimeType: String?, path: String, isImage: Bool) {
+    init(
+        id: UUID = UUID(),
+        name: String,
+        mimeType: String?,
+        path: String,
+        isImage: Bool,
+        previewData: Data? = nil
+    ) {
         self.id = id
         self.name = name
         self.mimeType = mimeType
         self.path = path
         self.isImage = isImage
+        self.previewData = previewData
     }
 }
 
@@ -572,6 +581,69 @@ struct SubagentItem: Identifiable, Equatable {
 struct FilePreviewContent: Decodable, Equatable {
     let path: String
     let content: String
+}
+
+struct GitStatusEntry: Decodable, Equatable, Identifiable {
+    let status: String
+    let file: String
+    var id: String { "\(status)|\(file)" }
+
+    var shortBadge: String {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("?") { return "?" }
+        if let first = trimmed.first { return String(first).uppercased() }
+        return "M"
+    }
+}
+
+struct GitLogEntry: Decodable, Equatable, Identifiable {
+    let hash: String
+    let fullHash: String
+    let author: String
+    let date: String
+    let message: String
+    var id: String { fullHash.isEmpty ? hash : fullHash }
+
+    private enum CodingKeys: String, CodingKey {
+        case hash, fullHash = "full_hash", author, date, message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hash = try c.decodeIfPresent(String.self, forKey: .hash) ?? ""
+        fullHash = try c.decodeIfPresent(String.self, forKey: .fullHash) ?? hash
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
+struct GitLogResult: Decodable, Equatable {
+    let entries: [GitLogEntry]
+    let hasMore: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case entries, hasMore = "has_more"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decodeIfPresent([GitLogEntry].self, forKey: .entries) ?? []
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+}
+
+struct GitCommitResult: Decodable, Equatable {
+    let committedFiles: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case committedFiles = "committed_files"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        committedFiles = try c.decodeIfPresent(Int.self, forKey: .committedFiles) ?? 0
+    }
 }
 
 // MARK: - Agent Options (Models, Thinking Effort, Modes, Commands)

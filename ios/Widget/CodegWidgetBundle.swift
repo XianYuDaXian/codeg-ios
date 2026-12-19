@@ -54,9 +54,10 @@ struct CodegLiveActivityWidget: Widget {
                                 .background(.white.opacity(0.11), in: Capsule())
                         }
                         if isLive(state.activityState) && !context.isStale {
-                            Text(timerInterval: timerRange(timerOrigin), countsDown: false)
+                            Text(timerStartDate(timerOrigin), style: .timer)
                                 .font(.caption.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.9))
+                                .multilineTextAlignment(.trailing)
                                 .fixedSize(horizontal: true, vertical: false)
                         } else {
                             Text(CodegActivityState.compact(for: state.activityState))
@@ -102,9 +103,10 @@ struct CodegLiveActivityWidget: Widget {
                     .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
             } compactTrailing: {
                 if isLive(state.activityState) && !context.isStale {
-                    Text(timerInterval: timerRange(timerOrigin), countsDown: false)
+                    Text(timerStartDate(timerOrigin), style: .timer)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 46)
                 } else {
                     Text(context.isStale ? "待同步" : CodegActivityState.compact(for: state.activityState))
@@ -328,10 +330,9 @@ struct CodegLiveActivityWidget: Widget {
         }
     }
 
-    private func timerRange(_ startedAtMs: Double) -> ClosedRange<Date> {
+    private func timerStartDate(_ startedAtMs: Double) -> Date {
         let start = Date(timeIntervalSince1970: startedAtMs / 1000)
-        let begin = min(start, Date())
-        return begin...begin.addingTimeInterval(24 * 60 * 60)
+        return min(start, Date())
     }
 }
 

@@ -730,21 +730,12 @@ struct BlockImage: View {
             }
             .buttonStyle(CodegButtonStyle())
             .fullScreenCover(isPresented: $showFullscreen) {
-                ZStack(alignment: .topTrailing) {
-                    Color.black.ignoresSafeArea()
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .ignoresSafeArea()
-                    Button {
-                        showFullscreen = false
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(20)
-                    }
-                }
+                ImageAttachmentLightbox(
+                    image: image,
+                    title: caption,
+                    onEditImage: nil,
+                    onClose: { showFullscreen = false }
+                )
             }
         } else {
             Label(caption, systemImage: "photo")

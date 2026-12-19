@@ -40,39 +40,27 @@ struct RootView: View {
     @State private var didLoad = false
     @State private var leftBackground = false
 
-    // Slide-over interactive drawer state
+    // Slide-over interactive drawer state (drag offset lives inside InteractiveDrawerHost for locked 120fps)
     @State private var drawerOpen = false
-    @State private var dragTranslation: CGFloat = 0
 
     private let drawerWidth: CGFloat = 316
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            VStack(spacing: 0) {
-                if model.banner != nil {
-                    BannerBar(onEdit: { sheet = .editor(model.activeServerId) })
+        InteractiveDrawerHost(
+            isOpen: $drawerOpen,
+            isEnabled: !model.servers.isEmpty && model.hasToken,
+            drawerWidth: drawerWidth,
+            main: {
+                VStack(spacing: 0) {
+                    if model.banner != nil {
+                        BannerBar(onEdit: { sheet = .editor(model.activeServerId) })
+                    }
+                    mainStage
                 }
-                mainStage
-            }
-            .offset(x: drawerProgress * 76)
-            .allowsHitTesting(!drawerOpen)
-
-            // Dimmed Scrim
-            if drawerProgress > 0.005 {
-                Color.black
-                    .opacity(0.48 * Double(drawerProgress))
-                    .ignoresSafeArea()
-                    .onTapGesture { setDrawer(false) }
-                    .transition(.opacity)
-            }
-
-            // Interactive Edge-Swipe Sidebar Drawer
-            if model.servers.isEmpty == false && model.hasToken {
+            },
+            drawer: {
                 SidebarDrawerView(
-                    selectedConversationId: Binding(
-                        get: { activeRoute.conversationId },
-                        set: { _ in }
-                    ),
+                    selectedConversationId: activeRoute.conversationId,
                     onSelectConversation: { conv in
                         activeRoute = ChatRoute(
                             conversationId: conv.id,
@@ -95,14 +83,10 @@ struct RootView: View {
                         sheet = .settings
                     }
                 )
-                .frame(width: drawerWidth)
-                .offset(x: (drawerProgress - 1) * drawerWidth)
-                .shadow(color: .black.opacity(0.32 * Double(drawerProgress)), radius: 22, x: 4, y: 0)
             }
-        }
+        )
         .background(palette.background.ignoresSafeArea())
         .tint(palette.accent)
-        .simultaneousGesture(drawerGesture)
         .task {
             guard !didLoad else { return }
             didLoad = true
@@ -197,44 +181,9 @@ struct RootView: View {
         }
     }
 
-    private var drawerProgress: CGFloat {
-        let base: CGFloat = drawerOpen ? 1 : 0
-        let delta = dragTranslation / drawerWidth
-        return min(1, max(0, base + delta))
-    }
-
-    private var drawerGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .onChanged { value in
-                guard !model.servers.isEmpty, model.hasToken else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.35 else { return }
-                if !drawerOpen {
-                    // Allow swiping right from anywhere in the left ~75% / center area of the screen.
-                    guard value.startLocation.x <= 320, dx > 0 else { return }
-                    dragTranslation = min(drawerWidth, dx)
-                } else {
-                    guard dx < 0 else { return }
-                    dragTranslation = max(-drawerWidth, dx)
-                }
-            }
-            .onEnded { value in
-                guard dragTranslation != 0 else { return }
-                let predicted = value.predictedEndTranslation.width
-                if !drawerOpen {
-                    setDrawer(dragTranslation > drawerWidth * 0.24 || predicted > 110)
-                } else {
-                    setDrawer(!(dragTranslation < -drawerWidth * 0.22 || predicted < -110))
-                }
-                dragTranslation = 0
-            }
-    }
-
     private func setDrawer(_ open: Bool) {
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
             drawerOpen = open
-            dragTranslation = 0
         }
     }
 
@@ -249,6 +198,11 @@ struct RootView: View {
     @discardableResult
     private func openPending() -> Bool {
         guard let id = model.pendingOpenConversationId else { return false }
+        if activeRoute.conversationId == id {
+            setDrawer(false)
+            model.clearPendingOpen()
+            return true
+        }
         let conv = model.conversations.first { $0.id == id }
         activeRoute = ChatRoute(
             conversationId: id,
@@ -258,6 +212,108 @@ struct RootView: View {
         setDrawer(false)
         model.clearPendingOpen()
         return true
+    }
+}
+
+/// Isolated GPU-composited drawer host so drag updates never re-evaluate ChatView or SidebarDrawerView.
+private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
+    @Binding var isOpen: Bool
+    let isEnabled: Bool
+    let drawerWidth: CGFloat
+    let main: Main
+    let drawer: Drawer
+
+    @State private var dragTranslation: CGFloat = 0
+
+    init(
+        isOpen: Binding<Bool>,
+        isEnabled: Bool,
+        drawerWidth: CGFloat,
+        @ViewBuilder main: () -> Main,
+        @ViewBuilder drawer: () -> Drawer
+    ) {
+        self._isOpen = isOpen
+        self.isEnabled = isEnabled
+        self.drawerWidth = drawerWidth
+        self.main = main()
+        self.drawer = drawer()
+    }
+
+    private var progress: CGFloat {
+        let base: CGFloat = isOpen ? 1 : 0
+        return min(1, max(0, base + dragTranslation / drawerWidth))
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            main
+                .offset(x: progress * 72)
+                .allowsHitTesting(!isOpen && dragTranslation == 0)
+
+            // Dimmed scrim — always mounted to avoid view-tree insert/remove hitch on drag start
+            Color.black
+                .opacity(0.46 * Double(progress))
+                .ignoresSafeArea()
+                .allowsHitTesting(isOpen)
+                .onTapGesture {
+                    withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                        isOpen = false
+                        dragTranslation = 0
+                    }
+                }
+
+            if isEnabled {
+                HStack(spacing: 0) {
+                    drawer
+                        .frame(width: drawerWidth)
+                    // Zero-cost GPU gradient edge shadow (replaces expensive dynamic CoreAnimation radius blur)
+                    LinearGradient(
+                        colors: [.black.opacity(0.28 * Double(progress)), .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 14)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+                .offset(x: (progress - 1) * drawerWidth)
+                .allowsHitTesting(isOpen || progress > 0.01)
+            }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                .onChanged { value in
+                    guard isEnabled else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) > abs(dy) * 1.35 else { return }
+                    if !isOpen {
+                        guard value.startLocation.x <= 320, dx > 0 else { return }
+                        dragTranslation = min(drawerWidth, dx)
+                    } else {
+                        // Do not hijack horizontal scrolling on the drawer's project filter tab strip
+                        if value.startLocation.x < drawerWidth && value.startLocation.y < 155 {
+                            return
+                        }
+                        guard dx < 0 else { return }
+                        dragTranslation = max(-drawerWidth, dx)
+                    }
+                }
+                .onEnded { value in
+                    guard dragTranslation != 0 else { return }
+                    let predicted = value.predictedEndTranslation.width
+                    let nextOpen: Bool
+                    if !isOpen {
+                        nextOpen = dragTranslation > drawerWidth * 0.24 || predicted > 110
+                    } else {
+                        nextOpen = !(dragTranslation < -drawerWidth * 0.22 || predicted < -110)
+                    }
+                    withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                        isOpen = nextOpen
+                        dragTranslation = 0
+                    }
+                }
+        )
     }
 }
 

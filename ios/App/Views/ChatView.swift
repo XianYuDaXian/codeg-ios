@@ -15,8 +15,8 @@ struct ChatView: View {
     @State private var booting = false
     @State private var showModelConfig = false
     @State private var showFolderPicker = false
-    @State private var showSubagentDrawer = false
-    @State private var selectedSubagentId: String?
+    @State private var showAuxPanel = false
+    @State private var auxTab: AuxiliaryPanelTab = .overview
     @State private var showAsyncTaskSheet = false
 
     var body: some View {
@@ -28,13 +28,13 @@ struct ChatView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.background.ignoresSafeArea())
 
-            if showSubagentDrawer, let session, !session.subagents.isEmpty {
-                SubagentDrawerPanel(
+            if showAuxPanel, let session {
+                AuxiliaryPanelView(
                     session: session,
-                    selectedSubagentId: $selectedSubagentId,
+                    activeTab: $auxTab,
                     onClose: {
                         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
-                            showSubagentDrawer = false
+                            showAuxPanel = false
                         }
                     }
                 )
@@ -42,13 +42,12 @@ struct ChatView: View {
                 .zIndex(10)
             }
         }
-        .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.88), value: showSubagentDrawer)
+        .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.88), value: showAuxPanel)
         .task(id: route) {
             session?.stop()
             session = nil
             missing = false
-            showSubagentDrawer = false
-            selectedSubagentId = nil
+            showAuxPanel = false
             await ensureSession()
         }
         .onChange(of: model.conversations.count) { _, _ in
@@ -139,27 +138,26 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
-            if let session {
-                SubagentNavMenuButton(
-                    session: session,
-                    onSelect: { subId in
-                        selectedSubagentId = subId
+            HStack(spacing: 2) {
+                Button(action: onNewChat) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 17.5, weight: .medium))
+                        .foregroundStyle(palette.text)
+                        .frame(width: 36, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("新建会话")
+
+                if let session {
+                    AuxPanelNavButton(session: session) { preferredTab in
+                        auxTab = preferredTab
                         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
-                            showSubagentDrawer = true
+                            showAuxPanel = true
                         }
                     }
-                )
+                }
             }
-
-            Button(action: onNewChat) {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(palette.text)
-                    .frame(width: 38, height: 38)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("新建会话")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -279,6 +277,9 @@ struct ChatContent: View {
     var onOpenModelConfig: () -> Void
     var onOpenAsyncTasks: () -> Void
 
+    @State private var isNearBottom = true
+    @State private var didInitialScroll = false
+
     var body: some View {
         VStack(spacing: 0) {
             if case .connecting = session.phase {
@@ -304,40 +305,101 @@ struct ChatContent: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        if session.isDraft {
-                            newChatEmptyState
-                        } else {
-                            ForEach(session.turns) { turn in
-                                TurnView(turn: turn)
-                                    .id(turn.id)
+                ZStack(alignment: .bottom) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            if session.isDraft {
+                                newChatEmptyState
+                            } else {
+                                ForEach(session.turns) { turn in
+                                    TurnView(turn: turn)
+                                        .id(turn.id)
+                                }
+                                if let pending = session.pendingUserText, !pending.isEmpty {
+                                    UserBubble(text: pending)
+                                }
+                                if !session.liveBlocks.isEmpty || session.isPrompting {
+                                    LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
+                                }
+                                ForEach(session.liveFeedbackItems) { item in
+                                    VStack(alignment: .trailing, spacing: 4) {
+                                        Text("已插话")
+                                            .font(CodegTheme.micro.weight(.semibold))
+                                            .foregroundStyle(palette.accent)
+                                            .padding(.trailing, 4)
+                                        UserBubble(text: item.text)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                                }
                             }
-                            if let pending = session.pendingUserText, !pending.isEmpty {
-                                UserBubble(text: pending)
-                            }
-                            if !session.liveBlocks.isEmpty || session.isPrompting {
-                                LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
-                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("chat-bottom")
+                                .onAppear { isNearBottom = true }
+                                .onDisappear {
+                                    if !session.isDraft { isNearBottom = false }
+                                }
                         }
-                        Color.clear
-                            .frame(height: 1)
-                            .id("chat-bottom")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: session.turns.count) { _, _ in scroll(proxy) }
-                .onChange(of: session.liveBlocks) { _, _ in scroll(proxy) }
-                .onChange(of: session.isPrompting) { _, _ in scroll(proxy) }
-                .onChange(of: session.pendingUserText) { _, _ in scroll(proxy) }
-                .onAppear {
-                    scroll(proxy)
-                    if session.connectionId != nil, case .idle = session.phase {
-                        Task { await session.start() }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: session.turns.count) { oldCount, newCount in
+                        if oldCount == 0 && newCount > 0 {
+                            // First history load: snap instantly without top-to-bottom scroll hitch
+                            scroll(proxy, animated: false)
+                            didInitialScroll = true
+                        } else if isNearBottom {
+                            scroll(proxy, animated: true)
+                        }
+                    }
+                    .onChange(of: session.liveBlocks) { _, _ in
+                        if isNearBottom { scroll(proxy, animated: false) }
+                    }
+                    .onChange(of: session.liveFeedbackItems.count) { _, _ in
+                        scroll(proxy, animated: true)
+                    }
+                    .onChange(of: session.isPrompting) { _, _ in
+                        if isNearBottom { scroll(proxy, animated: false) }
+                    }
+                    .onChange(of: session.pendingUserText) { _, _ in
+                        scroll(proxy, animated: true)
+                    }
+                    .onAppear {
+                        if !didInitialScroll {
+                            scroll(proxy, animated: false)
+                            didInitialScroll = true
+                        }
+                        if session.connectionId != nil, case .idle = session.phase {
+                            Task { await session.start() }
+                        }
+                    }
+
+                    // Bottom-centered floating "Scroll to Latest" button
+                    if !isNearBottom && !session.isDraft {
+                        Button {
+                            isNearBottom = true
+                            scroll(proxy, animated: true)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("回到最新")
+                                    .font(CodegTheme.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(palette.text)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 0.7))
+                            .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                        }
+                        .buttonStyle(CodegButtonStyle())
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.85), value: isNearBottom)
             }
         }
         .background(palette.background)
@@ -483,14 +545,52 @@ struct ChatContent: View {
         }
     }
 
-    private func scroll(_ proxy: ScrollViewProxy) {
-        if reduceMotion {
+    private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        if !animated || reduceMotion {
             proxy.scrollTo("chat-bottom", anchor: .bottom)
         } else {
             withAnimation(.easeOut(duration: 0.2)) {
                 proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
         }
+    }
+}
+
+/// Top-right Auxiliary Panel button right beside New Chat; shows a live badge when subagents exist.
+private struct AuxPanelNavButton: View {
+    @ObservedObject var session: ChatSession
+    @Environment(\.codegPalette) private var palette
+    var onOpen: (AuxiliaryPanelTab) -> Void
+
+    private var hasRunningSubagent: Bool {
+        session.subagents.contains(where: \.isRunning)
+    }
+
+    var body: some View {
+        Button {
+            let preferred: AuxiliaryPanelTab = hasRunningSubagent ? .subagents : .overview
+            onOpen(preferred)
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: 17.5, weight: .medium))
+                    .foregroundStyle(hasRunningSubagent ? palette.accent : palette.text)
+                    .frame(width: 36, height: 38)
+                    .contentShape(Rectangle())
+
+                if !session.subagents.isEmpty {
+                    Text("\(session.subagents.count)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 15, height: 15)
+                        .background(hasRunningSubagent ? palette.accent : palette.textSecondary, in: Capsule())
+                        .offset(x: 2, y: 2)
+                }
+            }
+        }
+        .buttonStyle(CodegButtonStyle())
+        .accessibilityLabel("打开辅助面板")
     }
 }
 

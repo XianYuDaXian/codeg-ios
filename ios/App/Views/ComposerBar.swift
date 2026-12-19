@@ -26,6 +26,7 @@ struct ComposerBar: View {
     @State private var uploadCount = 0
     @State private var loadingPhotos = false
     @State private var pulse = false
+    @State private var previewAttachment: PromptAttachment?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -179,6 +180,18 @@ struct ComposerBar: View {
         }
         .onChange(of: model.pendingComposerAction) { _, _ in
             handlePendingComposerAction()
+        }
+        .fullScreenCover(item: $previewAttachment) { item in
+            if let data = item.previewData, let img = UIImage(data: data) {
+                ImageAttachmentLightbox(
+                    image: img,
+                    title: item.name,
+                    onEditImage: { editedImage in
+                        replaceEditedAttachment(item, with: editedImage)
+                    },
+                    onClose: { previewAttachment = nil }
+                )
+            }
         }
     }
 
@@ -389,37 +402,100 @@ struct ComposerBar: View {
         }
     }
 
+    @ViewBuilder
     private func attachmentCard(_ item: PromptAttachment) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: item.isImage ? "photo" : "doc.text")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.accent)
-                .frame(width: 30, height: 30)
-                .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            Text(item.name)
-                .font(CodegTheme.caption.weight(.medium))
-                .foregroundStyle(palette.text)
-                .lineLimit(1)
-                .frame(maxWidth: 130, alignment: .leading)
-            Button {
-                attachments.removeAll { $0.id == item.id }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(width: 22, height: 22)
-                    .background(palette.surfaceHover, in: Circle())
+        if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
+            ZStack(alignment: .topTrailing) {
+                Button {
+                    previewAttachment = item
+                } label: {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 60, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(palette.borderStrong, lineWidth: 0.6)
+                            )
+
+                        Image(systemName: "pencil")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 18, height: 18)
+                            .background(Color.black.opacity(0.65), in: Circle())
+                            .padding(4)
+                    }
+                }
+                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("预览或编辑图片 \(item.name)")
+
+                Button {
+                    attachments.removeAll { $0.id == item.id }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 18, height: 18)
+                        .background(Color.black.opacity(0.72), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                }
+                .buttonStyle(CodegButtonStyle())
+                .offset(x: 4, y: -4)
             }
-            .buttonStyle(CodegButtonStyle())
+            .padding(.top, 4)
+            .padding(.trailing, 4)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: item.isImage ? "photo" : "doc.text")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 30, height: 30)
+                    .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(item.name)
+                    .font(CodegTheme.caption.weight(.medium))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: 130, alignment: .leading)
+                Button {
+                    attachments.removeAll { $0.id == item.id }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(palette.surfaceHover, in: Circle())
+                }
+                .buttonStyle(CodegButtonStyle())
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
+            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(palette.border, lineWidth: 0.5)
+            )
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(palette.border, lineWidth: 0.5)
-        )
+    }
+
+    private func replaceEditedAttachment(_ original: PromptAttachment, with editedImage: UIImage) {
+        guard let data = editedImage.jpegData(compressionQuality: 0.9) else { return }
+        let baseName = (original.name as NSString).deletingPathExtension
+        let newName = "\(baseName)-edited.jpg"
+        Task {
+            uploadCount += 1
+            defer { uploadCount -= 1 }
+            if let uploaded = await model.uploadAttachment(data: data, fileName: newName, mimeType: "image/jpeg") {
+                if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
+                    attachments[idx] = uploaded
+                } else {
+                    attachments.append(uploaded)
+                }
+                previewAttachment = uploaded
+            }
+        }
     }
 
     private var fieldPrompt: String {

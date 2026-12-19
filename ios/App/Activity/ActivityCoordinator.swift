@@ -197,8 +197,8 @@ final class ActivityCoordinator {
         // Preserve original turn start time across streaming updates, foreground/background switches, and server syncs.
         let resolvedStartedAt: Int64
         if let previous, !CodegActivityState.isTerminal(previous.state), previous.startedAt > 0 {
-            if update.startedAt > 0 {
-                resolvedStartedAt = min(previous.startedAt, update.startedAt)
+            if update.startedAt > 0 && update.startedAt < previous.startedAt {
+                resolvedStartedAt = update.startedAt
             } else {
                 resolvedStartedAt = previous.startedAt
             }

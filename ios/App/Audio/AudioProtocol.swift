@@ -75,6 +75,26 @@ enum AudioProtocol {
         return parts.url
     }
 
+    /// Authenticated Codeg server WebSocket proxy `/ws/ios/speech` so upstream API keys stay server-side.
+    static func speechProxyURL(baseURL: String) -> URL? {
+        guard var parts = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        guard let host = parts.host, !host.isEmpty else { return nil }
+        if parts.scheme == "https" {
+            parts.scheme = "wss"
+        } else if parts.scheme == "http" {
+            parts.scheme = "ws"
+        } else if parts.scheme != "ws" && parts.scheme != "wss" {
+            return nil
+        }
+        let trimmed = parts.path.hasSuffix("/") ? String(parts.path.dropLast()) : parts.path
+        parts.path = trimmed + "/ws/ios/speech"
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
+    }
+
     static func ttsRequest(baseURL: String, token: String, text: String) -> URLRequest? {
         guard let url = ttsEndpoint(baseURL: baseURL) else { return nil }
         let bearer = token.hasPrefix("Bearer ") ? String(token.dropFirst("Bearer ".count)) : token

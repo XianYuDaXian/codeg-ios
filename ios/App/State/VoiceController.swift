@@ -17,7 +17,6 @@ final class VoiceController {
     init() {}
 
     func start(server: CodegServer, token: String, speechURL: String, sessionId: String?) {
-        _ = token
         let trimmed = speechURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             isRecording = false
@@ -29,7 +28,7 @@ final class VoiceController {
         coordinator.handle(
             "speech.start",
             id: UUID().uuidString,
-            payload: speechPayload(server, speechURL: trimmed, sessionId: sessionId)
+            payload: speechPayload(server, token: token, speechURL: trimmed, sessionId: sessionId)
         )
     }
 
@@ -63,7 +62,11 @@ final class VoiceController {
     }
 
     func stopSpeaking() {
-        audio?.handle("tts.stop", id: UUID().uuidString, payload: [:])
+        var payload: [String: Any] = [:]
+        if let id = boundServerId?.uuidString {
+            payload["serverId"] = id
+        }
+        audio?.handle("tts.stop", id: UUID().uuidString, payload: payload)
     }
 
     func reset() {
@@ -89,11 +92,12 @@ final class VoiceController {
         return created
     }
 
-    private func speechPayload(_ server: CodegServer, speechURL: String, sessionId: String?) -> [String: Any] {
+    private func speechPayload(_ server: CodegServer, token: String, speechURL: String, sessionId: String?) -> [String: Any] {
         [
             "serverId": server.id.uuidString,
             "baseURL": server.baseURL,
             "speechURL": speechURL,
+            "token": token,
             "sessionId": sessionId ?? "",
         ]
     }

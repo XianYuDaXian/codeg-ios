@@ -1,6 +1,12 @@
 import Combine
 import Foundation
 
+struct LiveFeedbackBubble: Identifiable, Equatable {
+    let id: String
+    let text: String
+    let createdAt: Date
+}
+
 struct ActivitySignal {
     var sessionId: String
     var turnId: String
@@ -40,6 +46,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingQuestion: PendingQuestion?
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
     @Published private(set) var pendingUserText: String?
+    @Published private(set) var liveFeedbackItems: [LiveFeedbackBubble] = []
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
@@ -354,6 +361,8 @@ final class ChatSession: ObservableObject {
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
         let displayText = trimmed.isEmpty ? "[附件]" : trimmed
+        let bubble = LiveFeedbackBubble(id: UUID().uuidString, text: displayText, createdAt: Date())
+        liveFeedbackItems.append(bubble)
         do {
             let outcome = try await client.submitSessionFeedback(
                 connectionId: cid,
@@ -361,11 +370,13 @@ final class ChatSession: ObservableObject {
                 blocks: blocks
             )
             if outcome == "rerouted" {
+                liveFeedbackItems.removeAll { $0.id == bubble.id }
                 await send(text: text, attachments: attachments)
                 return
             }
             showTransientNotice("已插话发送给正在运行的智能体")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
+            liveFeedbackItems.removeAll { $0.id == bubble.id }
             // Turn likely finished right as user tapped — fall back to a normal prompt if no longer prompting.
             if !isPrompting {
                 await send(text: text, attachments: attachments)
@@ -373,6 +384,7 @@ final class ChatSession: ObservableObject {
                 showTransientNotice("插话失败：\(err.message)")
             }
         } catch {
+            liveFeedbackItems.removeAll { $0.id == bubble.id }
             showTransientNotice("插话失败：\(readable(error))")
         }
     }
@@ -822,6 +834,7 @@ final class ChatSession: ObservableObject {
             pendingQuestion = nil
             pendingPlanApproval = nil
             pendingUserText = nil
+            liveFeedbackItems = []
             optimisticUserText = nil
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)

@@ -139,7 +139,9 @@ final class AudioCoordinator {
     }
 
     private func setTTS(_ state: String, requestId: String, forward: (String, String, [String: Any])) {
-        AudioBridge.engine?(forward.0, forward.1, forward.2)
+        var merged = contextPayload()
+        for (k, v) in forward.2 { merged[k] = v }
+        AudioBridge.engine?(forward.0, forward.1, merged)
         if tts == nil {
             emit(Bridge.ttsState, requestId, ["state": state == "ended" || state == "failed" ? "stopped" : state])
             return

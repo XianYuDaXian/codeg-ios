@@ -667,11 +667,13 @@ final class AppModel: ObservableObject {
         do {
             let result = try await client.uploadAttachment(data: data, fileName: fileName, mimeType: mimeType)
             let mime = result.mimeType ?? mimeType
+            let isImage = (mime ?? "").hasPrefix("image/")
             return PromptAttachment(
                 name: result.name,
                 mimeType: mime,
                 path: result.path,
-                isImage: (mime ?? "").hasPrefix("image/")
+                isImage: isImage,
+                previewData: isImage ? data : nil
             )
         } catch is CancellationError {
             return nil

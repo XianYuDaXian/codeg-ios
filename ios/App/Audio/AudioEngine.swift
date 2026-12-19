@@ -110,8 +110,19 @@ final class AudioEngine {
     }
 
     private func startSpeech(id: String, serverId: String, payload: [String: Any]) {
+        let baseURL = AudioProtocol.payloadString(payload, "baseURL") ?? ""
+        let token = AudioProtocol.payloadString(payload, "token") ?? ""
         let speechURL = AudioProtocol.payloadString(payload, "speechURL") ?? ""
-        guard let url = AudioProtocol.realtimeURL(from: speechURL) else {
+
+        let targetURL: URL
+        let socketToken: String?
+        if !baseURL.isEmpty, !token.isEmpty, let proxyURL = AudioProtocol.speechProxyURL(baseURL: baseURL) {
+            targetURL = proxyURL
+            socketToken = token
+        } else if let directURL = AudioProtocol.realtimeURL(from: speechURL) {
+            targetURL = directURL
+            socketToken = nil
+        } else {
             host?.failSpeech(requestId: id, code: "bad_speech_url", message: "语音地址无效")
             return
         }
@@ -128,7 +139,7 @@ final class AudioEngine {
         fold = TranscriptFold()
         sentAudio = false
         finalSent = false
-        let socket = SpeechSocket(url: url)
+        let socket = SpeechSocket(url: targetURL, token: socketToken)
         self.socket = socket
         socket.onEvent = { [weak self] event in
             self?.onSpeech(event, generation: generation)
