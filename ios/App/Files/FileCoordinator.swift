@@ -181,10 +181,12 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         previewItem ?? LocalPreviewItem(url: URL(fileURLWithPath: "/"), title: "")
     }
 
-    func previewControllerDidDismiss(_ controller: QLPreviewController) {
-        if presentedPreview === controller {
-            presentedPreview = nil
-            previewItem = nil
+    nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
+        let identifier = ObjectIdentifier(controller)
+        Task { @MainActor [weak self] in
+            guard let self, let preview = self.presentedPreview, ObjectIdentifier(preview) == identifier else { return }
+            self.presentedPreview = nil
+            self.previewItem = nil
         }
     }
 
@@ -706,8 +708,10 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     }
 
     private func relativeWorkspacePath(_ path: String, root: String) -> String {
-        let file = path.hasPrefix("file:") ? (URL(string: path)?.path ?? path) : path
-        let normalizedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
+        let original = path.hasPrefix("file:") ? (URL(string: path)?.path ?? path) : path
+        let file = original.replacingOccurrences(of: "\\", with: "/")
+        let directory = root.replacingOccurrences(of: "\\", with: "/")
+        let normalizedRoot = directory.hasSuffix("/") ? String(directory.dropLast()) : directory
         if file == normalizedRoot { return "" }
         if file.hasPrefix(normalizedRoot + "/") {
             return String(file.dropFirst(normalizedRoot.count + 1))

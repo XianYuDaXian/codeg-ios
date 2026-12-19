@@ -190,7 +190,11 @@ final class AudioEngine {
 
     private func stopSpeech() {
         guard speechID != nil else { return }
-        guard speechPhase == .connecting || speechPhase == .streaming else { return }
+        if speechPhase == .connecting {
+            failSpeech("麦克风连接尚未就绪，请重新录音。", generation: speechGen)
+            return
+        }
+        guard speechPhase == .streaming else { return }
         speechPhase = .finishing
         let tail = graph.stopCapture()
         drainAudio()

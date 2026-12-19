@@ -42,6 +42,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
         configuration.waitsForConnectivity = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         let task = session.webSocketTask(with: url)
+        task.maximumMessageSize = 8_000_000
         self.session = session
         self.task = task
         task.resume()

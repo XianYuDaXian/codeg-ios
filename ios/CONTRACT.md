@@ -1,6 +1,6 @@
 # Codeg iOS 壳契约
 
-iOS 17.3。主 target 编译 `ios/App/*.swift`（入口 `CodegApp`，不要再声明第二个 `@main`）。`ios/App/Audio/`、`Files/`、`Activity/` 由对应代理实现，不要改写本目录这些类型。
+iOS 17.3。主 target 编译 `App/`、`Shared/` 和 `ActivityShared/`。`Share/` 与主程序共用 `Shared/`，`Widget/` 与主程序共用 `ActivityShared/`。
 
 所有壳类型都在 `@MainActor`。
 
@@ -43,7 +43,7 @@ final class ActivityCoordinator {
 | type | 方向 | payload |
 |---|---|---|
 | `hello` | 页→壳→页 | 壳回复 `version`,`shell:"ios"`,`capabilities`,`serverId`,`serverName`,`baseURL`,`speechURL`,`reason`(`hello`/`foreground`/`recover`)，以及可选 `sessionId`,`workspaceId`,`draft` |
-| `speech.start` | 页→壳 | 可选 `sessionId`,`locale`。引擎随后发 `speech.delta` `{text}`（只预览）和一次 `speech.final` `{text}`，`id` 用 start 的 id |
+| `speech.start` | 页→壳 | 可选 `sessionId`,`locale`。引擎随后发 `speech.delta` `{delta}`（只预览）和一次 `speech.final` `{text}`，`id` 用 start 的 id |
 | `speech.stop` | 页→壳 | 结束本段，仍可有一条 final |
 | `speech.cancel` | 页→壳→页 | 壳回 `{dropped:true,startId}`，不得再 final |
 | `tts.play` | 页→壳 | **必填 `token`**，以及要朗读的文本字段。状态走 `tts.state` |
@@ -52,31 +52,30 @@ final class ActivityCoordinator {
 | `share.text` | 页→壳→页 | 入 `{text}`；回 `{completed,ok}` |
 | `menu.show` | 页→壳 | `{title?,message?,actions:[{id,title,role?:default\|destructive\|cancel,disabled?}]}` |
 | `menu.result` | 壳→页 | `{actionId?,cancelled}`，`id` 与 show 相同 |
-| `files.pick` | 页→壳→页 | 回 `{files:[...],cancelled}` |
-| `files.list` | 双向 | `{files:[{localId,name,size,mime,serverId,pending}]}`。不给沙盒路径 |
-| `files.import` | 页→壳 | **必填 `token`**，`localIds`，可选 `sessionId`。只上传当前服务器收件箱 |
-| `files.ack` | 壳→页 | 每个文件一条：`{localId,ok,serverId,sessionId?,result?,code?,message?}` |
-| `files.preview` | 页→壳 | **必填 `token`**。远程 `{url}` 或 `{path}` 必须落在该 `baseURL`；本地用 `{localId}` |
-| `activity.update` | 页→壳 | `{sessionId,turnId,phase,title?}`。无活动引擎时静默记下 |
+| `files.pick` / `files.list` | 页→壳 | 系统选择器 / 刷新收件箱。回复 `files.items`，载荷 `{items:[{id,name,size,serverId?,sessionId?}]}`，仅当前服务器和未分配项 |
+| `files.session` | 页→壳 | `{sessionId}`，更新分享面板最近会话 |
+| `files.import` | 页→壳 | `{itemId,token,sessionId}`。成功返回 `files.imported` `{itemId,attachment?,text?}` |
+| `files.ack` | 页→壳 | `{itemId}`，编辑器接收后才删除收件箱副本 |
+| `files.preview` | 页→壳 | `{token,path,rootPath}`，受控工作区下载并交给 Quick Look 或系统播放器 |
+| `activity.update` | 页→壳 | `{sessionId,turnId,state,updatedAt}`，时间为毫秒。`activity.configure` 接收 `{token}` 供回前台时请求 `/api/ios/activities` |
 | `session.open` | 壳→页 | `{serverId,sessionId}`，可另带 `workspaceId`,`agent` |
 | `error` | 壳→页 | `{code,message,requestType}` |
 
-`files` 超过 20 MiB 留在原服务器队列并 `ack` `too_large`，不改送到另一台。空文件 `empty`。上传目标是 `{baseURL}/api/upload_attachment`（`file`、可选 `session_id`，`Authorization: Bearer`）。
+`files` 单文件超过 20 MiB 只留超限记录，原始文件请保留在来源应用。空文件跳过。上传目标是 `{baseURL}/api/upload_attachment`（`file`、可选 `session_id`，`Authorization: Bearer`）。
 
 ## 服务器与深链
 
-每个配置：稳定 `serverId`、名称、基址、可选语音地址、Keychain 里该配置自己的 token、独立 WebsiteDataStore。同址可以有多份配置。改基址要重新信任、清该配置的站数据和 token。最近一次 `tts.play` / `files.import` / `files.preview` 的 token 只写入当时的 `serverId`。
+每个配置：稳定 `serverId`、名称、基址、可选语音地址、Keychain 里该配置自己的 token、独立 WebsiteDataStore。同址可以有多份配置。改基址要重新信任、清该配置的站数据和 token。最近一次 `tts.play` / `files.import` / `files.preview` 的 token 只写入当时的 `serverId`。连接测试不携带凭据。
 
 `codeg://session/<id>?serverId=<uuid>`、`codeg://workspace?conversationId=<id>&serverId=<uuid>`，以及已配置主机上的 `conversationId` / `sessionId`。未配置的服务器拒绝，不打开。没有 `serverId` 时用当前配置。页面未就绪就先排队，就绪后再 `session.open`。
 
 录音中切换会先问：留下，或取消录音再切。朗读会停。页面已死时允许强制切换，并说明只能恢复最近保存的草稿。失败时可重试、编辑、回到上一台。
 
-## 引擎挂钩
+## 构建与配置
 
-壳负责隔离和生命周期，不负责音频图、分享扩展和 ActivityKit。
+在 GitHub 的 Actions → iOS → Run workflow 选择 Release 和模拟器测试，下载 `Codeg-unsigned-ipa` 并解压。每次修改 Web 或 Rust 还要另行部署匹配的 Codeg 站点。无签名包不含 Apple 描述文件；主 App 和分享扩展的安装环境都要支持 `Supporting/AppGroup.entitlements` 中的 `group.app.codeg.mobile`。仅主 App 能启动不足以证明共享容器可用。
 
-- `AudioBridge.current`：当前 `AudioCoordinator`。`AudioBridge.engine` 收到已通过校验的 `speech.*` / `tts.*`。转写只能回调该实例的 `noteSpeechDelta` / `noteSpeechFinal` / `failSpeech`；朗读结束或路由变化回调 `noteTTSState`。不要自己往新实例补发旧 id。壳在 `tts.play` 时先回一条 `playing`；引擎随后的 `playing` 会再发一次，Web 按状态幂等处理。
-- `FileBridge.current`：当前 `FileCoordinator`。系统分享扩展不要重定义这个类。
-- `ActivityBridge.current` 与 `ActivityBridge.engine`：`activity.update` 原样转发。深链打开只走 `ActivityCoordinator.open`。
-
-收件箱目录：`Library/Application Support/codeg-ios/inbox/<serverUUID>/`。
+1. 在顶栏新增服务器，填写手机可达的 HTTP(S) 站点和可选 `ws(s)://host:port/v1/realtime?intent=transcription`。确认信任并登录。
+2. 在服务器进程的环境中配置 `CODEG_TTS_URL`（完整 `/v1/tts` 地址）与 `CODEG_TTS_API_KEY`，重启进程。不要将密钥写入工作流或 App。
+3. 可选的 `CODEG_BARK_URL` 指向个人 Bark 推送端点；`CODEG_IOS_SERVER_ID` 从编辑服务器页面复制。Bark 使用自己的推送身份。灵动岛为本地 ActivityKit 活动，App 被挂起时更新可能延迟至恢复。
+4. 在其他 App 的分享菜单中查找 Codeg，选择服务器与会话或只存收件箱，回到目标会话点导入。真机验证时同时检查切服、锁屏、音乐混录、耳机切换和通知点击回到对应会话。

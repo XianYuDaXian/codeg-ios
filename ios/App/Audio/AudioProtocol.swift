@@ -95,9 +95,9 @@ enum AudioProtocol {
             return .created
         case "session.updated":
             return .updated
-        case "conversation.item.input_audio_transcription.delta":
+        case _ where type.hasSuffix(".delta"):
             return .delta(string(object["delta"]) ?? "")
-        case "conversation.item.input_audio_transcription.completed":
+        case _ where type.hasSuffix(".completed") && (object["transcript"] != nil || object["text"] != nil || type == "conversation.item.input_audio_transcription.completed"):
             if let transcript = string(object["transcript"]) { return .completed(transcript) }
             if let text = string(object["text"]) { return .completed(text) }
             return .completed(nil)

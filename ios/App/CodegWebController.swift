@@ -132,27 +132,30 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
             return "地址无效。需要 http 或 https，不能带账号密码。"
         }
         guard let speech = normalizeSpeechURL(draft.speechURL) else {
-            return "语音地址无效。可以留空，或填写 ws、wss、http、https。"
+            return "语音地址无效。可以留空，或填写 ws 或 wss。"
         }
         let trimmed = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = trimmed.isEmpty ? (URL(string: base)?.host ?? "服务器") : String(trimmed.prefix(40))
         if let id = draft.id, var existing = store.server(id) {
-            let changed = originKey(existing.baseURL) != originKey(base)
+            let changed = existing.baseURL != base
+            let speechChanged = existing.speechURL != speech
             existing.name = name
             existing.baseURL = base
             existing.speechURL = speech
             existing.pinned = draft.pinned
             if changed {
+                if InboxStore.list().contains(where: { $0.serverId?.lowercased() == id.uuidString.lowercased() }) {
+                    return "此服务器还有未导入的分享文件。请先处理收件箱，或新增服务器。"
+                }
                 existing.trusted = false
                 existing.memory = .empty
                 existing.latencyMs = nil
                 store.deleteToken(id)
                 clearSiteData(id)
-                FileCoordinator.deleteInbox(id)
             }
             store.upsert(existing)
             publish()
-            Task { _ = await self.switchTo(id, interactive: true, force: changed || self.webView == nil) }
+            Task { _ = await self.switchTo(id, interactive: true, force: changed || speechChanged || self.webView == nil) }
             return nil
         }
         let created = CodegServer(
@@ -198,8 +201,7 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
 
     func probe(baseURL: String, tokenServerId: UUID?) async -> String {
         guard let base = normalizeBaseURL(baseURL) else { return "地址无效" }
-        let token = tokenServerId.flatMap { store.token(for: $0) }
-        switch await ServerProbe.ping(base, token: token) {
+        switch await ServerProbe.ping(base) {
         case .success(let ms):
             if let id = tokenServerId, originKey(store.server(id)?.baseURL ?? "") == originKey(base) {
                 store.update(id) { $0.latencyMs = ms }
@@ -593,7 +595,8 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
             let requested = bridgeString(payload["serverId"])
             if let requested, requested != context.serverId { return }
         }
-        guard let id = UUID(uuidString: context.serverId) else { return }
+        guard payload["sessionId"] != nil || payload["workspaceId"] != nil || payload["folderId"] != nil || payload["draft"] != nil,
+              let id = UUID(uuidString: context.serverId) else { return }
         store.update(id) { server in
             if let sessionId = bridgeString(payload["sessionId"]) { server.memory.sessionId = sessionId }
             if let workspaceId = bridgeString(payload["workspaceId"]) ?? bridgeString(payload["folderId"]) {

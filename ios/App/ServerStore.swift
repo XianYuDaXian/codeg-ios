@@ -154,16 +154,14 @@ final class ServerStore {
 }
 
 enum ServerProbe {
-    static func ping(_ base: String, token: String?) async -> Result<Int, Error> {
+    static func ping(_ base: String) async -> Result<Int, Error> {
         guard let url = URL(string: base) else {
             return .failure(ProbeError.badURL)
         }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let token, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        request.httpShouldHandleCookies = false
         let started = Date()
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
