@@ -955,7 +955,15 @@ final class ChatSession: ObservableObject {
 
     func stopAsyncTask(taskId: String) async -> Bool {
         guard let cid = connectionIdValue else { return false }
-        return (try? await client.stopAsyncTask(connectionId: cid, taskId: taskId)) ?? false
+        do {
+            try await client.stopAsyncTask(connectionId: cid, taskId: taskId)
+            if let idx = asyncTasks.firstIndex(where: { $0.taskId == taskId }) {
+                asyncTasks[idx].state = "stopped"
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     func stop() {

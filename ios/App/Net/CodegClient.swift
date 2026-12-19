@@ -560,13 +560,6 @@ final class CodegClient {
         return try await callPlain("acp_rewind", args: args)
     }
 
-    func stopAsyncTask(connectionId: String, taskId: String) async throws -> Bool {
-        try await callPlain("acp_stop_async_task", args: [
-            "connectionId": connectionId,
-            "taskId": taskId,
-        ])
-    }
-
     func sendGrokInteraction(connectionId: String, command: [String: Any]) async throws -> GrokInteractionResult {
         try await call("acp_send_grok_interaction", args: [
             "connectionId": connectionId,
