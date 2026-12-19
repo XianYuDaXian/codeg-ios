@@ -245,7 +245,7 @@ final class AudioEngine {
             guard speechPhase == .streaming || speechPhase == .finishing, !finalSent else { return }
             guard let piece = fold.ingest(delta: delta) else { return }
             noteEcho(piece)
-            host?.noteSpeechDelta(fold.accumulated, requestId: speechID ?? "")
+            host?.noteSpeechDelta(delta, requestId: speechID ?? "")
         case .completed(let transcript):
             finishSpeech(text: transcript ?? fold.accumulated, generation: generation)
         case .failure(let message):

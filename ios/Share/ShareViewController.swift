@@ -286,7 +286,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     }
 
     private func cancel() {
-        guard !finished else { return }
+        guard !finished, !saving else { return }
         cleanupStaged()
         finished = true
         extensionContext?.cancelRequest(withError: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
@@ -305,9 +305,6 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
             }
         }
     }
-}
-
-private final class ProviderOncePlaceholder {
 }
 
 private struct ShareRow {

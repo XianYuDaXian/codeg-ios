@@ -67,6 +67,7 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
     init() {
         super.init(nibName: nil, bundle: nil)
         nativeEmit = { [weak self] type, id, payload in
+            self?.syncRecording()
             self?.deliver(type, id, payload)
         }
         proxy.owner = self
@@ -395,6 +396,15 @@ final class CodegWebController: UIViewController, ObservableObject, WKNavigation
         }
         let files = FileCoordinator(emit: emit)
         files.presenter = self
+        files.onCredential = audio.onCredential
+        files.onImportTarget = { [weak self] target, staged in
+            Task { @MainActor in
+                defer { if let file = staged.fileURL { try? FileManager.default.removeItem(at: file) } }
+                guard let self, await self.switchTo(target, interactive: true, force: false) == .switched,
+                      self.activeServerId == target else { return }
+                self.files?.receiveStaged(staged)
+            }
+        }
         files.publishServers(store.summaries())
         let activity = ActivityCoordinator(emit: emit)
         self.audio = audio

@@ -59,7 +59,7 @@ final class AudioCoordinator {
     func noteSpeechDelta(_ text: String, requestId: String) {
         guard let speech, speech.id == requestId, speech.generation == generation,
               speech.serverId == context.serverId, !isRetired else { return }
-        emit(Bridge.speechDelta, requestId, ["text": text, "sessionId": speech.sessionId as Any])
+        emit(Bridge.speechDelta, requestId, ["delta": text, "sessionId": speech.sessionId as Any])
     }
 
     func noteSpeechFinal(_ text: String, requestId: String) {
@@ -73,7 +73,6 @@ final class AudioCoordinator {
 
     func failSpeech(requestId: String, code: String, message: String) {
         guard let speech, speech.id == requestId, speech.generation == generation, !isRetired else { return }
-        generation += 1
         self.speech = nil
         isCapturing = false
         fail(id: requestId, code: code, message: message, requestType: Bridge.speechStart)
@@ -83,11 +82,10 @@ final class AudioCoordinator {
         guard let tts, tts.id == requestId, tts.generation == generation,
               tts.serverId == context.serverId, !isRetired else { return }
         if state == "stopped" || state == "ended" || state == "failed" { self.tts = nil }
-        emit(Bridge.ttsState, requestId, ["state": state])
+        emit(Bridge.ttsState, requestId, ["state": state == "ended" || state == "failed" ? "stopped" : state])
     }
 
     private func startSpeech(id: String, payload: [String: Any]) {
-        generation += 1
         guard AudioBridge.engine != nil else {
             isCapturing = false
             fail(id: id, code: "audio_unavailable", message: "语音引擎尚未接入", requestType: Bridge.speechStart)
@@ -112,7 +110,6 @@ final class AudioCoordinator {
 
     private func cancelSpeech(id: String) {
         let startId = speech?.id ?? ""
-        generation += 1
         speech = nil
         isCapturing = false
         AudioBridge.engine?(Bridge.speechCancel, id, contextPayload())
@@ -129,7 +126,6 @@ final class AudioCoordinator {
             fail(id: id, code: "audio_unavailable", message: "语音引擎尚未接入", requestType: Bridge.ttsPlay)
             return
         }
-        generation += 1
         tts = TTSJob(id: id, generation: generation, serverId: context.serverId)
         AudioBridge.engine?(Bridge.ttsPlay, id, payload)
         noteTTSState("playing", requestId: id)
@@ -138,7 +134,7 @@ final class AudioCoordinator {
     private func setTTS(_ state: String, requestId: String, forward: (String, String, [String: Any])) {
         AudioBridge.engine?(forward.0, forward.1, forward.2)
         if tts == nil {
-            emit(Bridge.ttsState, requestId, ["state": state])
+            emit(Bridge.ttsState, requestId, ["state": state == "ended" || state == "failed" ? "stopped" : state])
             return
         }
         noteTTSState(state, requestId: tts?.id ?? requestId)

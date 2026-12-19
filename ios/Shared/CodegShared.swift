@@ -25,7 +25,7 @@ enum CodegShared {
             .appendingPathComponent("Application Support", isDirectory: true)
             .appendingPathComponent("Codeg", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try rejectSymlink(dir)
+        try CodegDisk.rejectSymlink(dir)
         return dir
     }
 }

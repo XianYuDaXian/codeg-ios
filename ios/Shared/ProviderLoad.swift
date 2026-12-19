@@ -62,7 +62,7 @@ enum ProviderLoad {
     }
 
     private static func loadFileURL(_ provider: NSItemProvider) async throws -> StagedPayload {
-        let copied = try await withTimeout(seconds: 25) { done in
+        let copied: BorrowedFile = try await withTimeout(seconds: 25) { done in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
                 if let error {
                     done(.failure(error))
@@ -93,7 +93,7 @@ enum ProviderLoad {
     }
 
     private static func loadRepresentation(_ provider: NSItemProvider, type: String) async throws -> StagedPayload {
-        let copied = try await withTimeout(seconds: 45) { done in
+        let copied: BorrowedFile = try await withTimeout(seconds: 45) { done in
             provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
                 if let error {
                     done(.failure(error))
@@ -208,7 +208,7 @@ enum ProviderLoad {
         try await withCheckedThrowingContinuation { continuation in
             let once = ProviderOnce()
             let timeout = Task {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) } catch { return }
                 once.run {
                     continuation.resume(throwing: FileFlowError(message: "读取超时"))
                 }
@@ -220,6 +220,19 @@ enum ProviderLoad {
                 }
             }
         }
+    }
+}
+
+private final class ProviderOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let should = !done
+        done = true
+        lock.unlock()
+        if should { body() }
     }
 }
 

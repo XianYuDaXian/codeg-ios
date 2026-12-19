@@ -18,7 +18,7 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     /// Shell stores the latest upload token against this server. Tokens are not persisted by the inbox.
     var onCredential: ((String, String) -> Void)?
     /// Fired only when Open In should move a staged file to another configured server.
-    var onImportTarget: ((UUID, URL) -> Void)?
+    var onImportTarget: ((UUID, StagedPayload) -> Void)?
     var sessionLabel: String?
 
     func bind(_ payload: [String: Any]) {
@@ -26,8 +26,12 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
     }
 
     /// Accepts a file the shell already copied while switching servers.
-    func receiveStaged(_ url: URL) {
-        open(url)
+    func receiveStaged(_ staged: StagedPayload) {
+        guard let server = ServerDirectory.load().activeServerId else { return }
+        do {
+            _ = try InboxStore.commit(staged, serverId: server, sessionId: nil)
+            emitItems("open")
+        } catch { fail("open", error) }
     }
 
     static func deleteInbox(_ id: UUID) {
@@ -103,13 +107,15 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
                     let target = await self.confirmOpenTarget(fileName: staged.name, serverID: serverID)
                     guard token == self.generation else { return }
                     if let target, !CodegNames.sameID(target, serverID) {
-                        let held = try self.holdForSwitch(staged)
                         if let uuid = UUID(uuidString: target) {
-                            self.onImportTarget?(uuid, held)
+                            self.onImportTarget?(uuid, staged)
                         }
                         return
                     }
-                    if target == nil { return }
+                    if target == nil {
+                        if let file = staged.fileURL { try? FileManager.default.removeItem(at: file) }
+                        return
+                    }
                 }
                 _ = try InboxStore.commit(staged, serverId: serverID, sessionId: nil)
                 self.emitItems("open")
@@ -153,15 +159,6 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in done(nil) })
         configurePopover(sheet, on: host)
         host.present(sheet, animated: true)
-    }
-
-    private func holdForSwitch(_ staged: StagedPayload) throws -> URL {
-        guard let source = staged.fileURL else {
-            throw FileFlowError(message: "文件内容丢失")
-        }
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-hold-\(UUID().uuidString)")
-        try FileManager.default.moveItem(at: source, to: dest)
-        return dest
     }
 
     func activate() {
@@ -481,6 +478,8 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
             requestURL = endpoint
             method = "POST"
             body = try JSONSerialization.data(withJSONObject: ["rootPath": root, "path": path])
+        } else if let issued = try await issueTicket(path: path, origin: origin, tokenText: tokenText) {
+            requestURL = issued
         } else {
             throw FileFlowError(message: "只能预览受控下载地址或本地收件箱文件")
         }
@@ -671,6 +670,43 @@ final class FileCoordinator: NSObject, QLPreviewControllerDataSource, QLPreviewC
         return row
     }
 
+    private func issueTicket(path: String, origin: CodegOrigin, tokenText: String) async throws -> URL? {
+        guard let root = workspaceRoot(for: path) else { return nil }
+        let relative = String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard isWorkspaceRelative(relative), let endpoint = origin.endpoint("/api/workspace_download_ticket") else {
+            return nil
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(try authorization(tokenText), forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "rootPath": root,
+            "path": relative,
+            "kind": "file",
+        ])
+        let outcome = try await transport.data(request: request, maxBytes: 16_384, streamTo: nil)
+        try throwIfHTTPFailed(outcome)
+        guard let object = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any],
+              let raw = object["url"] as? String,
+              let url = ticketURL(path: raw, origin: origin)
+        else {
+            throw FileFlowError(message: "服务器没有返回受控下载地址")
+        }
+        return url
+    }
+
+    private func workspaceRoot(for path: String) -> String? {
+        guard path.hasPrefix("/") || path.hasPrefix("file:") else { return nil }
+        let file = path.hasPrefix("file:") ? URL(string: path)?.path ?? "" : path
+        guard file.hasPrefix("/"), !file.contains(".."), !file.contains("\0") else { return nil }
+        let parent = (file as NSString).deletingLastPathComponent
+        guard parent != file, parent.count > 1 else { return nil }
+        return parent
+    }
+
     private func ticketURL(path: String, origin: CodegOrigin) -> URL? {
         let relative: String
         if path.hasPrefix("https://") || path.hasPrefix("http://") {
@@ -851,7 +887,10 @@ private enum PreviewKind {
             "public.presentation",
             "public.spreadsheet",
         ]
-        return names.contains(type.identifier) || names.contains { type.conforms(to: UTType($0) ?? .data) }
+        return names.contains(type.identifier) || names.contains { identifier in
+            guard let office = UTType(identifier) else { return false }
+            return type.conforms(to: office)
+        }
     }
 }
 
