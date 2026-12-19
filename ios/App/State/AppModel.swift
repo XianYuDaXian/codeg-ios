@@ -84,6 +84,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isPolishingSpeech = false
     @Published private(set) var speechTranscript = ""
     @Published private(set) var isSpeaking = false
+    @Published private(set) var speakingTurnId: String?
     @Published private(set) var speechError: String?
 
     private let store = ServerStore()
@@ -239,6 +240,9 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             let playing = state == "playing"
             self.isSpeaking = playing
+            if !playing {
+                self.speakingTurnId = nil
+            }
             self.keepAlive.setAudioSuspended(playing || self.isRecording)
         }
         voice.onError = { [weak self] message in
@@ -246,6 +250,7 @@ final class AppModel: ObservableObject {
             self.speechError = message
             self.isRecording = false
             self.isSpeaking = false
+            self.speakingTurnId = nil
             self.keepAlive.setAudioSuspended(false)
         }
 
@@ -836,7 +841,7 @@ final class AppModel: ObservableObject {
         speechError = nil
     }
 
-    func speak(_ text: String) {
+    func speak(_ text: String, turnId: String? = nil) {
         guard let server = activeServer, let token = store.token(for: server.id) else {
             speechError = "还没有可用的服务器令牌"
             return
@@ -847,6 +852,7 @@ final class AppModel: ObservableObject {
         }
         speechError = nil
         isSpeaking = true
+        speakingTurnId = turnId
         keepAlive.setAudioSuspended(true)
         voice.speak(text: text, server: server, token: token)
     }
@@ -854,6 +860,7 @@ final class AppModel: ObservableObject {
     func stopSpeaking() {
         voice.stopSpeaking()
         isSpeaking = false
+        speakingTurnId = nil
         keepAlive.setAudioSuspended(isRecording)
     }
 
@@ -867,6 +874,7 @@ final class AppModel: ObservableObject {
                 voiceKey = nil
                 isRecording = false
                 isSpeaking = false
+                speakingTurnId = nil
             }
             return
         }

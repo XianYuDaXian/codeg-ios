@@ -230,23 +230,24 @@ struct TurnView: View {
                     }
                     .buttonStyle(CodegButtonStyle())
 
-                    if model.isTtsAvailable || model.isSpeaking {
+                    if model.isTtsAvailable || (model.isSpeaking && model.speakingTurnId == turn.id) {
+                        let isThisTurnSpeaking = model.isSpeaking && model.speakingTurnId == turn.id
                         Button {
-                            if model.isSpeaking {
+                            if isThisTurnSpeaking {
                                 model.stopSpeaking()
                             } else {
-                                model.speak(plain)
+                                model.speak(plain, turnId: turn.id)
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: model.isSpeaking ? "stop.circle" : "speaker.wave.2")
-                                Text(model.isSpeaking ? "停止朗读" : "朗读")
+                                Image(systemName: isThisTurnSpeaking ? "stop.circle" : "speaker.wave.2")
+                                Text(isThisTurnSpeaking ? "停止朗读" : "朗读")
                             }
                             .font(CodegTheme.caption)
-                            .foregroundStyle(model.isSpeaking ? palette.accent : palette.textTertiary)
+                            .foregroundStyle(isThisTurnSpeaking ? palette.accent : palette.textTertiary)
                             .padding(.horizontal, 8)
                             .frame(minHeight: 32)
-                            .background(model.isSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(isThisTurnSpeaking ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())

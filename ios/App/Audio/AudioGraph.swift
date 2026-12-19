@@ -1,15 +1,15 @@
 import AVFoundation
 import Foundation
 
-/// Shared playAndRecord graph. Capture and TTS stay on one engine so voice processing can see playback.
-final class AudioGraph {
+/// Shared audio controller: `AVAudioEngine` for 24 kHz mic capture + dedicated `AVAudioPlayer` for MP3 TTS playback.
+/// Separating TTS playback onto `AVAudioPlayer` avoids CoreAudio 561145187 (`!rec`) & format conflicts on iOS.
+final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     private let session = AVAudioSession.sharedInstance()
     private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var ttsPlayer: AVAudioPlayer?
     private let pump = PCMPump()
     private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
 
-    private var attached = false
     private var activated = false
     private var capturing = false
     private var keepEngine = false
@@ -49,29 +49,46 @@ final class AudioGraph {
         }
     }
 
-    func activate() throws {
-        guard !activated else { return }
-        try session.setCategory(.playAndRecord, mode: echoControl ? .voiceChat : .default, options: options)
-        try session.setPreferredIOBufferDuration(0.02)
-        try session.setActive(true)
-        activated = true
-        if !attached {
-            engine.attach(player)
-            attached = true
+    private func configureSession(
+        category: AVAudioSession.Category,
+        mode: AVAudioSession.Mode,
+        options: AVAudioSession.CategoryOptions
+    ) throws {
+        do {
+            try session.setCategory(category, mode: mode, options: options)
+            try session.setActive(true)
+        } catch {
+            // CoreAudio error 561145187 (`!rec`) / category conflict recovery:
+            // cleanly deactivate any stale session (e.g. BackgroundKeepAlive or prior playback) and retry once.
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try session.setCategory(category, mode: mode, options: options)
+            try session.setActive(true)
         }
+        activated = true
+    }
+
+    func activate() throws {
+        if engine.isRunning && !capturing {
+            engine.stop()
+        }
+        try configureSession(
+            category: .playAndRecord,
+            mode: echoControl ? .voiceChat : .default,
+            options: options
+        )
+        try? session.setPreferredIOBufferDuration(0.02)
         applyRoute()
         installObservers()
     }
 
     func startCapture() throws {
-        try session.setCategory(.playAndRecord, mode: echoControl ? .voiceChat : .default, options: options)
-        try session.setPreferredIOBufferDuration(0.02)
-        try session.setActive(true)
-        activated = true
-        if !attached {
-            engine.attach(player)
-            attached = true
-        }
+        stopPlayback()
+        try configureSession(
+            category: .playAndRecord,
+            mode: echoControl ? .voiceChat : .default,
+            options: options
+        )
+        try? session.setPreferredIOBufferDuration(0.02)
         applyRoute()
         installObservers()
         _ = try prepareInput()
@@ -87,16 +104,14 @@ final class AudioGraph {
         }
     }
 
-    /// Stops the microphone tap and returns a short tail frame. Playback is left running.
+    /// Stops the microphone tap and returns a short tail frame.
     @discardableResult
     func stopCapture() -> Data? {
         guard capturing else { return pump.flush() }
         engine.inputNode.removeTap(onBus: 0)
         capturing = false
         let tail = pump.flush()
-        if !keepEngine {
-            engine.stop()
-        }
+        engine.stop()
         return tail
     }
 
@@ -117,65 +132,77 @@ final class AudioGraph {
     }
 
     func activateForPlaybackOnly() throws {
-        try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
-        try session.setActive(true)
-        activated = true
-        if !attached {
-            engine.attach(player)
-            attached = true
+        if engine.isRunning && !capturing {
+            engine.stop()
         }
+        try configureSession(
+            category: .playback,
+            mode: .spokenAudio,
+            options: [.mixWithOthers]
+        )
         installObservers()
     }
 
     func play(url: URL, token: Int) throws {
         if !capturing {
             try activateForPlaybackOnly()
-        } else if !activated {
-            try activate()
         } else {
             try? session.setActive(true)
         }
-        let file = try AVAudioFile(forReading: url)
+        ttsPlayer?.delegate = nil
+        ttsPlayer?.stop()
+        ttsPlayer = nil
+
+        let audioPlayer = try AVAudioPlayer(contentsOf: url)
+        audioPlayer.delegate = self
+        audioPlayer.prepareToPlay()
         playToken = token
-        player.stop()
-        engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
-        if !engine.isRunning {
-            engine.prepare()
-            try engine.start()
-        }
+        ttsPlayer = audioPlayer
         keepEngine = true
         playerPaused = false
-        player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.onSegmentFinished?(token)
-            }
+        guard audioPlayer.play() else {
+            ttsPlayer = nil
+            keepEngine = false
+            throw AudioGraphError.playbackFailed
         }
-        player.play()
     }
 
     func pausePlayback() {
         guard keepEngine else { return }
-        player.pause()
+        ttsPlayer?.pause()
         playerPaused = true
     }
 
     func resumePlayback() throws {
         guard keepEngine else { return }
-        if !engine.isRunning {
-            engine.prepare()
-            try engine.start()
-        }
         playerPaused = false
-        player.play()
+        ttsPlayer?.play()
     }
 
     func stopPlayback() {
         playToken += 1
-        player.stop()
+        ttsPlayer?.delegate = nil
+        ttsPlayer?.stop()
+        ttsPlayer = nil
         keepEngine = false
         playerPaused = false
-        if !capturing {
-            engine.stop()
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        _ = flag
+        let finishedToken = playToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ttsPlayer === player else { return }
+            self.onSegmentFinished?(finishedToken)
+        }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        _ = error
+        let finishedToken = playToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ttsPlayer === player else { return }
+            self.onSegmentFinished?(finishedToken)
         }
     }
 
@@ -187,11 +214,10 @@ final class AudioGraph {
             capturing = false
         }
         let resumePlayer = keepEngine && !playerPaused
-        player.pause()
+        ttsPlayer?.pause()
         engine.stop()
         do {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-            try session.setActive(true)
+            try configureSession(category: .playAndRecord, mode: .voiceChat, options: options)
             try engine.inputNode.setVoiceProcessingEnabled(true)
             engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration =
                 AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
@@ -206,18 +232,18 @@ final class AudioGraph {
         applyRoute()
         if wasCapturing {
             try? startCapture()
-        } else if keepEngine {
-            try? engine.start()
         }
         if resumePlayer {
-            player.play()
+            ttsPlayer?.play()
         }
     }
 
     func shutdown() {
         capturing = false
         keepEngine = false
-        player.stop()
+        ttsPlayer?.delegate = nil
+        ttsPlayer?.stop()
+        ttsPlayer = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         pump.reset()
@@ -308,7 +334,7 @@ final class AudioGraph {
                 capturing = false
             }
             if keepEngine {
-                player.pause()
+                ttsPlayer?.pause()
                 playerPaused = true
             }
             onInterruption?(.began)
@@ -338,10 +364,12 @@ enum AudioInterruption {
 
 enum AudioGraphError: LocalizedError {
     case inputFormat
+    case playbackFailed
 
     var errorDescription: String? {
         switch self {
         case .inputFormat: return "麦克风格式不可用"
+        case .playbackFailed: return "音频播放启动失败"
         }
     }
 }
