@@ -331,8 +331,28 @@ final class CodegClient {
         ])
     }
 
-    func readFilePreview(path: String) async throws -> FilePreviewContent {
-        try await call("read_file_preview", args: ["path": path])
+    func readFilePreview(rootPath: String, path: String) async throws -> FilePreviewContent {
+        try await call("read_file_preview", args: [
+            "rootPath": rootPath,
+            "path": path,
+        ])
+    }
+
+    func readFileBase64(path: String, maxBytes: Int? = nil) async throws -> String {
+        var args: [String: Any] = ["path": path]
+        if let maxBytes { args["maxBytes"] = maxBytes }
+        let data = try await perform("read_file_base64", args: args)
+        return try JSONDecoder().decode(String.self, from: data)
+    }
+
+    func readWorkspaceFileBase64(rootPath: String, path: String, maxBytes: Int? = nil) async throws -> String {
+        var args: [String: Any] = [
+            "rootPath": rootPath,
+            "path": path,
+        ]
+        if let maxBytes { args["maxBytes"] = maxBytes }
+        let data = try await perform("read_workspace_file_base64", args: args)
+        return try JSONDecoder().decode(String.self, from: data)
     }
 
     func disconnect(connectionId: String) async throws {

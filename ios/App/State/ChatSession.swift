@@ -1,10 +1,24 @@
 import Combine
 import Foundation
 
+struct PendingUserImage: Identifiable, Equatable {
+    let id: String
+    let data: Data
+    let mimeType: String
+}
+
 struct LiveFeedbackBubble: Identifiable, Equatable {
     let id: String
     let text: String
+    let images: [PendingUserImage]
     let createdAt: Date
+
+    init(id: String, text: String, images: [PendingUserImage] = [], createdAt: Date) {
+        self.id = id
+        self.text = text
+        self.images = images
+        self.createdAt = createdAt
+    }
 }
 
 struct ActivitySignal {
@@ -33,7 +47,7 @@ final class ChatSession: ObservableObject {
 
     let agentType: String
     let agentDisplayName: String
-    private(set) var conversationId: Int?
+    @Published private(set) var conversationId: Int?
     private(set) var folderId: Int?
     private(set) var folderName: String?
     private(set) var folderPath: String?
@@ -46,6 +60,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingQuestion: PendingQuestion?
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
     @Published private(set) var pendingUserText: String?
+    @Published private(set) var pendingUserImages: [PendingUserImage] = []
     @Published private(set) var liveFeedbackItems: [LiveFeedbackBubble] = []
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
@@ -85,7 +100,7 @@ final class ChatSession: ObservableObject {
     }
 
     var isDraft: Bool {
-        turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil
+        turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil && pendingUserImages.isEmpty
     }
 
     var isKeysmithEligible: Bool {
@@ -105,6 +120,23 @@ final class ChatSession: ObservableObject {
     var currentModeLabel: String? {
         guard let modes else { return nil }
         return modes.availableModes.first(where: { $0.id == modes.currentModeId })?.name ?? modes.currentModeId
+    }
+
+    /// Most recent plan/checklist entries across live turn blocks and persisted turns.
+    var latestPlanEntries: [PlanEntry] {
+        for block in liveBlocks.reversed() {
+            if case .plan(let entries) = block.kind, !entries.isEmpty {
+                return entries
+            }
+        }
+        for turn in turns.reversed() {
+            for block in turn.blocks.reversed() {
+                if case .plan(let entries) = block, !entries.isEmpty {
+                    return entries
+                }
+            }
+        }
+        return []
     }
 
     init(
@@ -272,11 +304,35 @@ final class ChatSession: ObservableObject {
     }
 
     func loadTaskOutputFile(path: String) async -> String? {
-        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return try? await client.readFilePreview(path: path).content
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let b64 = try? await client.readFileBase64(path: trimmed, maxBytes: 512_000),
+           let data = Data(base64Encoded: b64),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        if let root = folderPath, !root.isEmpty {
+            return try? await client.readFilePreview(rootPath: root, path: trimmed).content
+        }
+        return nil
     }
 
     func send(text: String, attachments: [PromptAttachment]) async {
+        let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
+        if blocks.isEmpty { return }
+        let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let optimisticImages: [PendingUserImage] = attachments.compactMap { att in
+            guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
+            return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
+        }
+        let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
+        pendingUserText = optimistic
+        pendingUserImages = optimisticImages
+        optimisticUserText = optimistic
+        isPrompting = true
+        turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        errorMessage = nil
+
         do {
             if case .closed = phase {
                 await reconnect()
@@ -292,8 +348,7 @@ final class ChatSession: ObservableObject {
                         )
                         conversationId = newId
                         if title == nil {
-                            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                            title = trimmed.isEmpty ? folderName : String(trimmed.prefix(36))
+                            title = shown.isEmpty ? folderName : String(shown.prefix(36))
                         }
                         onConversationChanged?()
                     } else {
@@ -310,18 +365,13 @@ final class ChatSession: ObservableObject {
                 await connectIfNeeded()
             }
             guard let cid = connectionIdValue else {
+                isPrompting = false
+                pendingUserText = nil
+                pendingUserImages = []
+                optimisticUserText = nil
                 if errorMessage == nil { errorMessage = "尚未连接到代理" }
                 return
             }
-            let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
-            if blocks.isEmpty { return }
-            let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let optimistic = shown.isEmpty ? "[附件]" : shown
-            pendingUserText = optimistic
-            optimisticUserText = optimistic
-            isPrompting = true
-            turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            errorMessage = nil
             emitActivity(
                 state: CodegActivityState.running,
                 turnId: nil,
@@ -341,6 +391,7 @@ final class ChatSession: ObservableObject {
         } catch {
             isPrompting = false
             pendingUserText = nil
+            pendingUserImages = []
             optimisticUserText = nil
             errorMessage = readable(error)
         }
@@ -360,13 +411,18 @@ final class ChatSession: ObservableObject {
             return
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
-        let displayText = trimmed.isEmpty ? "[附件]" : trimmed
-        let bubble = LiveFeedbackBubble(id: UUID().uuidString, text: displayText, createdAt: Date())
+        let feedbackImages: [PendingUserImage] = attachments.compactMap { att in
+            guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
+            return PendingUserImage(id: att.id, data: data, mimeType: att.mimeType ?? "image/jpeg")
+        }
+        let displayText = trimmed.isEmpty ? (feedbackImages.isEmpty ? "[附件]" : "") : trimmed
+        let apiText = trimmed.isEmpty ? "[附件]" : trimmed
+        let bubble = LiveFeedbackBubble(id: UUID().uuidString, text: displayText, images: feedbackImages, createdAt: Date())
         liveFeedbackItems.append(bubble)
         do {
             let outcome = try await client.submitSessionFeedback(
                 connectionId: cid,
-                text: displayText,
+                text: apiText,
                 blocks: blocks
             )
             if outcome == "rerouted" {
@@ -673,8 +729,16 @@ final class ChatSession: ObservableObject {
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
-        pendingUserText = joinedUserText(snapshot.pendingUserMessage)
-        isPrompting = !snapshot.liveBlocks.isEmpty || snapshot.status == "prompting"
+        if let snapText = joinedUserText(snapshot.pendingUserMessage) {
+            pendingUserText = snapText
+        } else if optimisticUserText == nil && pendingUserImages.isEmpty {
+            pendingUserText = nil
+        }
+        let snapImages = extractedUserImages(snapshot.pendingUserMessage)
+        if !snapImages.isEmpty {
+            pendingUserImages = snapImages
+        }
+        isPrompting = !snapshot.liveBlocks.isEmpty || snapshot.status == "prompting" || optimisticUserText != nil || !pendingUserImages.isEmpty
         if conversationId == nil { conversationId = snapshot.conversationId }
         if folderId == nil { folderId = snapshot.folderId }
         if let snapModes = snapshot.modes { modes = snapModes }
@@ -834,6 +898,7 @@ final class ChatSession: ObservableObject {
             pendingQuestion = nil
             pendingPlanApproval = nil
             pendingUserText = nil
+            pendingUserImages = []
             liveFeedbackItems = []
             optimisticUserText = nil
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
@@ -880,6 +945,10 @@ final class ChatSession: ObservableObject {
             let text = joinedUserText(message)
             if let text, text != optimisticUserText {
                 pendingUserText = text
+            }
+            let imgs = extractedUserImages(message)
+            if !imgs.isEmpty {
+                pendingUserImages = imgs
             }
         case .error(let message, let code):
             errorMessage = message
@@ -1160,21 +1229,75 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private static func canonicalToolName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Strip MCP / host prefixes: mcp__srv__tool, srv/tool, srv:tool, srv.tool
+        var name = trimmed
+        if name.hasPrefix("mcp__") {
+            let parts = name.components(separatedBy: "__")
+            if let last = parts.last, !last.isEmpty { name = last }
+        } else if let idx = name.lastIndex(where: { $0 == "/" || $0 == ":" || $0 == "." }) {
+            let suffix = String(name[name.index(after: idx)...])
+            if !suffix.isEmpty { name = suffix }
+        }
+        if name.contains("__"), let last = name.components(separatedBy: "__").last, !last.isEmpty {
+            name = last
+        }
+        return name
+    }
+
+    private static let nonSubagentTools: Set<String> = [
+        "get_command_or_subagent_output",
+        "manage_subagents",
+        "define_subagent",
+        "list_subagents",
+        "kill_subagent",
+        "get_delegation_status",
+        "cancel_delegation",
+        "steer_delegation",
+        "resume_delegation",
+        "send_message",
+        "check_user_feedback",
+        "run_command",
+        "manage_task",
+        "bash",
+        "shell",
+        "terminal",
+    ]
+
+    private static let strictSubagentTools: Set<String> = [
+        "delegate_to_agent",
+        "invoke_subagent",
+        "spawn_agent",
+        "run_subagent",
+        "start_subagent",
+        "launch_subagent",
+        "create_subagent",
+        "dispatch_subagent",
+        "agent",
+    ]
+
     private static func isSubagentTool(name: String, kind: String?, input: String?) -> Bool {
-        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let canonical = canonicalToolName(name)
+        if nonSubagentTools.contains(canonical) {
+            return false
+        }
+        if strictSubagentTools.contains(canonical) {
+            return true
+        }
         let lowerKind = (kind ?? "").lowercased()
-        if lowerKind == "subagent" || lowerKind == "agent" || lowerKind == "delegate" {
+        if lowerKind == "subagent" || lowerKind == "delegate" {
             return true
         }
-        if lowerName == "agent"
-            || lowerName == "task"
-            || lowerName.contains("subagent")
-            || lowerName.contains("delegate_to_agent")
-            || lowerName == "spawn_agent" {
-            return true
+        // Claude Code / ACP `Task` tool is only a subagent when it carries subagent_type or Task variant
+        if canonical == "task" {
+            if let raw = input,
+               raw.contains("\"subagent_type\"") || raw.contains("\"variant\":\"Task\"") || raw.contains("\"prompt\"") {
+                return true
+            }
+            return false
         }
-        if let raw = input,
-           raw.contains("\"subagent_type\"") || raw.contains("\"variant\":\"Task\"") || raw.contains("\"agent_type\"") {
+        if let raw = input, raw.contains("\"subagent_type\"") || raw.contains("\"variant\":\"Task\"") {
             return true
         }
         return false
@@ -1283,6 +1406,23 @@ final class ChatSession: ObservableObject {
             return
         }
         liveBlocks.append(LiveBlock(id: "plan-\(UUID().uuidString)", kind: .plan(entries)))
+    }
+
+    private func extractedUserImages(_ message: PendingUserMessage?) -> [PendingUserImage] {
+        guard let message else { return [] }
+        var images: [PendingUserImage] = []
+        for (idx, block) in message.blocks.enumerated() {
+            if case .image(let b64, let mime) = block,
+               !b64.isEmpty,
+               let data = Data(base64Encoded: b64) {
+                images.append(PendingUserImage(
+                    id: "\(message.messageId)-img-\(idx)",
+                    data: data,
+                    mimeType: mime
+                ))
+            }
+        }
+        return images
     }
 
     private func joinedUserText(_ message: PendingUserMessage?) -> String? {

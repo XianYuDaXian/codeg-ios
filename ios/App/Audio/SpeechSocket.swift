@@ -4,12 +4,14 @@ enum SpeechSocketError: LocalizedError {
     case closed
     case timeout
     case connect
+    case server(String)
 
     var errorDescription: String? {
         switch self {
         case .closed: return "语音连接已关闭"
         case .timeout: return "语音服务超时"
         case .connect: return "语音连接失败"
+        case .server(let message): return message
         }
     }
 }
@@ -25,6 +27,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     private var task: URLSessionWebSocketTask?
     private var readTask: Task<Void, Never>?
     private var sawCreated = false
+    private(set) var createdSessionType: String?
     private var sawUpdated = false
     private var createdWait: CheckedContinuation<Void, Error>?
     private var updatedWait: CheckedContinuation<Void, Error>?
@@ -169,12 +172,18 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
             return
         }
         switch AudioProtocol.interpret(object) {
-        case .created:
+        case .created(let sessionType):
+            createdSessionType = sessionType
             sawCreated = true
             resume(&createdWait)
         case .updated:
             sawUpdated = true
             resume(&updatedWait)
+        case .failure(let message):
+            if createdWait != nil || updatedWait != nil {
+                failWaiters(SpeechSocketError.server(message))
+            }
+            onEvent?(.failure(message))
         case .ignore:
             break
         case let other:

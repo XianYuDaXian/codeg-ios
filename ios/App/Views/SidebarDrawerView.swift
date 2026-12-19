@@ -1,25 +1,49 @@
 import SwiftUI
 
 struct SidebarDrawerView: View {
+    enum RecentFilter: String, CaseIterable {
+        case all = "全部"
+        case chats = "聊天"
+        case folders = "文件夹"
+    }
+
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
 
     let selectedConversationId: Int?
     var onSelectConversation: (DbConversationSummary) -> Void
     var onNewChat: () -> Void
+    var onNewChatMode: () -> Void
+    var onNewConversationInFolder: (Int) -> Void
+    var onOpenFolderPicker: (_ startBrowsing: Bool) -> Void
     var onClose: () -> Void
     var onOpenServers: () -> Void
     var onOpenSettings: () -> Void
 
     @State private var query = ""
-    @State private var selectedFolderId: Int? = nil // nil = 全部
-    @State private var cachedSections: [ConvSection] = []
+    @State private var pinnedExpanded = true
+    @State private var foldersExpanded = false
+    @State private var expandedFolderIds: Set<Int> = []
+    @State private var chatsExpanded = false
+    @State private var recentExpanded = true
+    @State private var recentFilter: RecentFilter = .all
+    @State private var showAllRecent = false
+
+    // Cached derived lists (recomputed only when underlying data/filter changes — zero work during 120fps drag)
     @State private var cachedFolderNames: [Int: String] = [:]
+    @State private var cachedChatFolderIds: Set<Int> = []
+    @State private var cachedProjectFolders: [FolderDetail] = []
+    @State private var cachedByFolder: [Int: [DbConversationSummary]] = [:]
+    @State private var cachedPinned: [DbConversationSummary] = []
+    @State private var cachedChats: [DbConversationSummary] = []
+    @State private var cachedRecentGroups: [RecentGroup] = []
+    @State private var cachedRecentTotal = 0
+
+    private let recentInitialLimit = 18
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            folderFilterBar
             conversationList
             footer
         }
@@ -32,7 +56,8 @@ struct SidebarDrawerView: View {
         }
         .onAppear { rebuildCache() }
         .onChange(of: query) { _, _ in rebuildCache() }
-        .onChange(of: selectedFolderId) { _, _ in rebuildCache() }
+        .onChange(of: recentFilter) { _, _ in rebuildCache() }
+        .onChange(of: showAllRecent) { _, _ in rebuildCache() }
         .onChange(of: model.conversations) { _, _ in rebuildCache() }
         .onChange(of: model.folders) { _, _ in rebuildCache() }
     }
@@ -59,61 +84,30 @@ struct SidebarDrawerView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 38)
+            .frame(height: 36)
             .background(palette.surface, in: Capsule())
             .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
 
             Button(action: onClose) {
                 Image(systemName: "chevron.left.2")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(palette.textSecondary)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 34, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel("收起侧栏")
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-    }
-
-    private var folderFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                filterChip(title: "全部", isSelected: selectedFolderId == nil) {
-                    selectedFolderId = nil
-                }
-                ForEach(model.folders) { folder in
-                    let label = (folder.alias?.isEmpty == false ? folder.alias! : folder.name)
-                    filterChip(title: label, isSelected: selectedFolderId == folder.id) {
-                        selectedFolderId = folder.id
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
-        }
-    }
-
-    private func filterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(CodegTheme.caption.weight(.medium))
-                .foregroundStyle(isSelected ? palette.text : palette.textSecondary)
-                .padding(.horizontal, 11)
-                .frame(height: 28)
-                .background(isSelected ? palette.surface : Color.clear, in: Capsule())
-                .overlay(
-                    Capsule().stroke(isSelected ? palette.borderStrong : palette.border, lineWidth: 0.6)
-                )
-        }
-        .buttonStyle(CodegButtonStyle())
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
     }
 
     private var conversationList: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            // `pinnedViews: [.sectionHeaders]` freezes each section's header at the top (like Excel freeze-row)
+            // until the user finishes scrolling past that section's content.
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 if let error = model.listError {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(error)
@@ -125,7 +119,7 @@ struct SidebarDrawerView: View {
                         .font(CodegTheme.caption.weight(.semibold))
                         .foregroundStyle(palette.accent)
                     }
-                    .padding(12)
+                    .padding(14)
                 } else if model.isLoadingList && model.conversations.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -134,33 +128,185 @@ struct SidebarDrawerView: View {
                             .foregroundStyle(palette.textSecondary)
                     }
                     .frame(maxWidth: .infinity, minHeight: 60)
-                } else if cachedSections.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 24))
-                            .foregroundStyle(palette.textTertiary)
-                        Text(query.isEmpty ? "还没有会话" : "没有匹配的会话")
-                            .font(CodegTheme.secondary)
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
                 } else {
-                    ForEach(cachedSections, id: \.title) { section in
-                        Text(section.title)
-                            .font(CodegTheme.micro.weight(.semibold))
-                            .foregroundStyle(palette.textTertiary)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 12)
-                            .padding(.bottom, 4)
+                    // 0. 置顶 (Pinned) — only shown when pinned items exist
+                    if !cachedPinned.isEmpty {
+                        Section {
+                            if pinnedExpanded {
+                                ForEach(cachedPinned) { conv in
+                                    conversationRow(conv, showFolderHint: true)
+                                }
+                            }
+                        } header: {
+                            sectionHeader(
+                                title: "置顶",
+                                count: cachedPinned.count,
+                                expanded: pinnedExpanded,
+                                onToggle: { pinnedExpanded.toggle() }
+                            ) {
+                                EmptyView()
+                            }
+                        }
+                    }
 
-                        ForEach(section.items) { conversation in
-                            conversationRow(conversation)
+                    // 1. 文件夹 (Folders)
+                    Section {
+                        if foldersExpanded && cachedProjectFolders.isEmpty {
+                            Text(query.isEmpty ? "暂无工作区文件夹，点右上角打开目录" : "没有匹配的文件夹")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textTertiary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                    } header: {
+                        sectionHeader(
+                            title: "文件夹",
+                            count: nil,
+                            expanded: foldersExpanded,
+                            onToggle: { foldersExpanded.toggle() }
+                        ) {
+                            HStack(spacing: 2) {
+                                headerIconButton("arrow.clockwise", label: "刷新列表") {
+                                    Task { await model.refresh() }
+                                }
+                                headerIconButton("folder.badge.plus", label: "浏览并打开文件夹") {
+                                    onOpenFolderPicker(true)
+                                }
+                                headerIconButton("folder", label: "选择工作区") {
+                                    onOpenFolderPicker(false)
+                                }
+                            }
+                        }
+                    }
+
+                    // Each expanded project folder is its OWN Section so its header + "+ 新会话" button
+                    // stays frozen at the top while scrolling through long folder conversation lists!
+                    if foldersExpanded {
+                        ForEach(cachedProjectFolders) { folder in
+                            let convs = cachedByFolder[folder.id] ?? []
+                            let isFolderOpen = expandedFolderIds.contains(folder.id) || !query.isEmpty
+                            Section {
+                                if isFolderOpen {
+                                    if convs.isEmpty {
+                                        Text("暂无会话")
+                                            .font(CodegTheme.micro)
+                                            .foregroundStyle(palette.textTertiary)
+                                            .padding(.leading, 30)
+                                            .padding(.vertical, 6)
+                                    } else {
+                                        ForEach(convs) { conv in
+                                            conversationRow(conv, showFolderHint: false, leadingIndent: 12)
+                                        }
+                                    }
+                                }
+                            } header: {
+                                folderGroupHeader(folder: folder, count: convs.count, expanded: isFolderOpen)
+                            }
+                        }
+                    }
+
+                    // 2. 聊天 (Chats)
+                    Section {
+                        if chatsExpanded || !query.isEmpty {
+                            if cachedChats.isEmpty {
+                                Text(query.isEmpty ? "暂无聊天模式会话" : "没有匹配的聊天")
+                                    .font(CodegTheme.caption)
+                                    .foregroundStyle(palette.textTertiary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                            } else {
+                                ForEach(cachedChats) { conv in
+                                    conversationRow(conv, showFolderHint: false)
+                                }
+                            }
+                        }
+                    } header: {
+                        sectionHeader(
+                            title: "聊天",
+                            count: nil,
+                            expanded: chatsExpanded || !query.isEmpty,
+                            onToggle: { chatsExpanded.toggle() }
+                        ) {
+                            headerIconButton("square.and.pencil", label: "新建聊天") {
+                                onNewChatMode()
+                            }
+                        }
+                    }
+
+                    // 3. 最近 (Recent)
+                    Section {
+                        if recentExpanded {
+                            if cachedRecentGroups.isEmpty {
+                                Text(query.isEmpty ? "还没有最近会话" : "没有匹配的会话")
+                                    .font(CodegTheme.caption)
+                                    .foregroundStyle(palette.textTertiary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                            } else {
+                                ForEach(cachedRecentGroups, id: \.id) { group in
+                                    recentSubheader(group)
+                                    ForEach(group.items) { conv in
+                                        conversationRow(conv, showFolderHint: false)
+                                    }
+                                }
+                                if !showAllRecent && query.isEmpty && cachedRecentTotal > recentInitialLimit {
+                                    let hiddenCount = cachedRecentTotal - recentInitialLimit
+                                    Button {
+                                        showAllRecent = true
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Text("显示更多 (\(hiddenCount))")
+                                                .font(CodegTheme.caption)
+                                        }
+                                        .foregroundStyle(palette.textTertiary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(CodegButtonStyle())
+                                }
+                            }
+                        }
+                    } header: {
+                        sectionHeader(
+                            title: "最近",
+                            count: nil,
+                            expanded: recentExpanded,
+                            onToggle: { recentExpanded.toggle() }
+                        ) {
+                            HStack(spacing: 2) {
+                                Menu {
+                                    ForEach(RecentFilter.allCases, id: \.self) { opt in
+                                        Button {
+                                            recentFilter = opt
+                                        } label: {
+                                            if recentFilter == opt {
+                                                Label(opt.rawValue, systemImage: "checkmark")
+                                            } else {
+                                                Text(opt.rawValue)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(recentFilter == .all ? palette.textTertiary : palette.accent)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("筛选最近会话")
+
+                                headerIconButton("square.and.pencil", label: "新建会话") {
+                                    onNewChat()
+                                }
+                            }
                         }
                     }
                 }
             }
-            .padding(.horizontal, 10)
             .padding(.bottom, 16)
         }
         .refreshable {
@@ -168,62 +314,200 @@ struct SidebarDrawerView: View {
         }
     }
 
-    private func conversationRow(_ conversation: DbConversationSummary) -> some View {
+    // MARK: - Sticky Section Headers (Excel Freeze-Row Style)
+
+    private func sectionHeader<Trailing: View>(
+        title: String,
+        count: Int?,
+        expanded: Bool,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 4) {
+            Button(action: onToggle) {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                    if let count {
+                        Text("\(count)")
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            trailing()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 2)
+        .background(palette.drawerBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.border.opacity(0.35)).frame(height: 0.5)
+        }
+    }
+
+    private func folderGroupHeader(folder: FolderDetail, count: Int, expanded: Bool) -> some View {
+        let label = (folder.alias?.isEmpty == false ? folder.alias! : folder.name)
+        return HStack(spacing: 6) {
+            Button {
+                if expandedFolderIds.contains(folder.id) {
+                    expandedFolderIds.remove(folder.id)
+                } else {
+                    expandedFolderIds.insert(folder.id)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: expanded ? "folder.fill" : "folder")
+                        .font(.system(size: 13))
+                        .foregroundStyle(expanded ? palette.accent : palette.textSecondary)
+                    Text(label)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Spacer(minLength: 4)
+                }
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            headerIconButton("square.and.pencil", label: "在 \(label) 中新建会话") {
+                onNewConversationInFolder(folder.id)
+            }
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .background(palette.drawerBackground)
+    }
+
+    private func recentSubheader(_ group: RecentGroup) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: group.icon)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textTertiary)
+            Text(group.title)
+                .font(CodegTheme.caption)
+                .foregroundStyle(palette.textTertiary)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+    }
+
+    private func headerIconButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(CodegButtonStyle())
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - Conversation Row (Web/Desktop Compact Style)
+
+    private func conversationRow(
+        _ conversation: DbConversationSummary,
+        showFolderHint: Bool,
+        leadingIndent: CGFloat = 0
+    ) -> some View {
         let isSelected = selectedConversationId == conversation.id
-        let folderLabel = folderName(conversation)
+        let isRunning = conversation.status == "in_progress"
+        let isError = conversation.status == "cancelled" || conversation.status == "error" || conversation.status == "failed"
+        let folderLabel = showFolderHint ? (cachedFolderNames[conversation.folderId] ?? "") : ""
+
         return Button {
             onSelectConversation(conversation)
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+            HStack(spacing: 8) {
+                // Agent emblem + status dot
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: agentIcon(conversation.agentType))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(agentColor(conversation.agentType))
+                        .frame(width: 18, height: 18)
+                    Circle()
+                        .fill(statusDotColor(conversation.status))
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: 2, y: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
                     Text(displayTitle(conversation))
-                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(palette.text)
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(ChineseTime.relative(conversation.updatedAt ?? conversation.createdAt))
-                        .font(CodegTheme.micro)
-                        .foregroundStyle(palette.textTertiary)
-                }
-                HStack(spacing: 6) {
-                    if let dotColor = statusColor(conversation.status) {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(model.agentDisplayName(conversation.agentType))
-                        .font(CodegTheme.micro)
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(1)
-                    if !folderLabel.isEmpty {
-                        Text("·")
-                            .font(CodegTheme.micro)
-                            .foregroundStyle(palette.textTertiary)
+                    if showFolderHint && !folderLabel.isEmpty {
                         Text(folderLabel)
                             .font(CodegTheme.micro)
-                            .foregroundStyle(palette.textSecondary)
+                            .foregroundStyle(palette.textTertiary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 0)
-                    if conversation.pinnedAt != nil {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(palette.accent)
-                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if conversation.pinnedAt != nil {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(palette.textTertiary)
+                }
+
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(palette.warning)
+                        .scaleEffect(0.85)
+                } else if isError {
+                    Image(systemName: "xmark.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.destructive)
+                } else {
+                    Text(compactRelativeTime(conversation.updatedAt ?? conversation.createdAt))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textTertiary)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? palette.surface : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                isSelected ? palette.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(CodegButtonStyle())
+        .padding(.leading, 8 + leadingIndent)
+        .padding(.trailing, 8)
         .contextMenu {
             Button {
                 Task { await model.togglePin(conversation) }
             } label: {
-                Label(conversation.pinnedAt == nil ? "置顶会话" : "取消置顶", systemImage: conversation.pinnedAt == nil ? "pin" : "pin.slash")
+                Label(
+                    conversation.pinnedAt == nil ? "置顶会话" : "取消置顶",
+                    systemImage: conversation.pinnedAt == nil ? "pin" : "pin.slash"
+                )
             }
             Button(role: .destructive) {
                 Task { await model.deleteConversation(conversation) }
@@ -232,6 +516,8 @@ struct SidebarDrawerView: View {
             }
         }
     }
+
+    // MARK: - Footer
 
     private var footer: some View {
         HStack(spacing: 8) {
@@ -312,34 +598,80 @@ struct SidebarDrawerView: View {
         return parts.joined(separator: " · ")
     }
 
-    private struct ConvSection {
+    // MARK: - Cache & Grouping
+
+    private struct RecentGroup {
+        let id: String
         let title: String
+        let icon: String
         let items: [DbConversationSummary]
     }
 
     private func rebuildCache() {
         var folderMap: [Int: String] = [:]
+        var chatIds: Set<Int> = []
+        var projFolders: [FolderDetail] = []
         folderMap.reserveCapacity(model.folders.count)
+
         for f in model.folders {
-            folderMap[f.id] = (f.alias?.isEmpty == false ? f.alias! : f.name)
+            let label = (f.alias?.isEmpty == false ? f.alias! : f.name)
+            folderMap[f.id] = label
+            if f.kind == "chat" || f.name.lowercased() == "chat" {
+                chatIds.insert(f.id)
+            } else {
+                projFolders.append(f)
+            }
         }
         cachedFolderNames = folderMap
+        cachedChatFolderIds = chatIds
 
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let items = model.conversations.filter { conversation in
-            if let fid = selectedFolderId, conversation.folderId != fid {
-                return false
-            }
+        let matchesQuery: (DbConversationSummary) -> Bool = { conv in
             guard !needle.isEmpty else { return true }
-            let title = (conversation.title ?? "").lowercased()
-            let agent = conversation.agentType.lowercased()
-            let folder = (folderMap[conversation.folderId] ?? "").lowercased()
-            return title.contains(needle) || agent.contains(needle) || folder.contains(needle)
+            let t = (conv.title ?? "").lowercased()
+            let a = conv.agentType.lowercased()
+            let fn = (folderMap[conv.folderId] ?? "").lowercased()
+            return t.contains(needle) || a.contains(needle) || fn.contains(needle)
         }
 
-        let pinned = items.filter { $0.pinnedAt != nil }
-        let normal = items.filter { $0.pinnedAt == nil }
+        let filteredAll = model.conversations.filter(matchesQuery)
+        cachedPinned = filteredAll.filter { $0.pinnedAt != nil }
+        cachedChats = filteredAll.filter { chatIds.contains($0.folderId) }
 
+        var byFolder: [Int: [DbConversationSummary]] = [:]
+        for conv in filteredAll where !chatIds.contains(conv.folderId) {
+            byFolder[conv.folderId, default: []].append(conv)
+        }
+        cachedByFolder = byFolder
+
+        // Filter project folders when searching (keep folders whose name matches OR that have matching conversations)
+        if needle.isEmpty {
+            cachedProjectFolders = projFolders
+        } else {
+            cachedProjectFolders = projFolders.filter { f in
+                let label = (folderMap[f.id] ?? "").lowercased()
+                return label.contains(needle) || !(byFolder[f.id]?.isEmpty ?? true)
+            }
+        }
+
+        // Build Recent section (respecting recentFilter)
+        let recentPool = filteredAll.filter { conv in
+            switch recentFilter {
+            case .all: return true
+            case .chats: return chatIds.contains(conv.folderId)
+            case .folders: return !chatIds.contains(conv.folderId)
+            }
+        }
+        cachedRecentTotal = recentPool.count
+
+        let limitedRecent: [DbConversationSummary]
+        if showAllRecent || !needle.isEmpty || recentPool.count <= recentInitialLimit {
+            limitedRecent = recentPool
+        } else {
+            limitedRecent = Array(recentPool.prefix(recentInitialLimit))
+        }
+
+        var running: [DbConversationSummary] = []
         var today: [DbConversationSummary] = []
         var yesterday: [DbConversationSummary] = []
         var week: [DbConversationSummary] = []
@@ -347,7 +679,11 @@ struct SidebarDrawerView: View {
 
         let cal = Calendar.current
         let now = Date()
-        for conv in normal {
+        for conv in limitedRecent {
+            if conv.status == "in_progress" {
+                running.append(conv)
+                continue
+            }
             if let date = ChineseTime.parseDate(conv.updatedAt ?? conv.createdAt) {
                 if cal.isDateInToday(date) {
                     today.append(conv)
@@ -363,13 +699,23 @@ struct SidebarDrawerView: View {
             }
         }
 
-        var result: [ConvSection] = []
-        if !pinned.isEmpty { result.append(ConvSection(title: "置顶", items: pinned)) }
-        if !today.isEmpty { result.append(ConvSection(title: "今天", items: today)) }
-        if !yesterday.isEmpty { result.append(ConvSection(title: "昨天", items: yesterday)) }
-        if !week.isEmpty { result.append(ConvSection(title: "近 7 天", items: week)) }
-        if !earlier.isEmpty { result.append(ConvSection(title: "更早", items: earlier)) }
-        cachedSections = result
+        var groups: [RecentGroup] = []
+        if !running.isEmpty {
+            groups.append(RecentGroup(id: "running", title: "进行中", icon: "waveform.path.ecg", items: running))
+        }
+        if !today.isEmpty {
+            groups.append(RecentGroup(id: "today", title: "今天", icon: "calendar", items: today))
+        }
+        if !yesterday.isEmpty {
+            groups.append(RecentGroup(id: "yesterday", title: "昨天", icon: "calendar", items: yesterday))
+        }
+        if !week.isEmpty {
+            groups.append(RecentGroup(id: "week", title: "近 7 天", icon: "clock", items: week))
+        }
+        if !earlier.isEmpty {
+            groups.append(RecentGroup(id: "earlier", title: "更早", icon: "archivebox", items: earlier))
+        }
+        cachedRecentGroups = groups
     }
 
     private func displayTitle(_ conversation: DbConversationSummary) -> String {
@@ -377,15 +723,42 @@ struct SidebarDrawerView: View {
         return raw.isEmpty ? "未命名会话" : raw
     }
 
-    private func folderName(_ conversation: DbConversationSummary) -> String {
-        cachedFolderNames[conversation.folderId] ?? ""
+    private func agentIcon(_ agentType: String) -> String {
+        switch agentType.lowercased() {
+        case "grok": return "circle.slash"
+        case "codex": return "cpu"
+        case "claude_code": return "sparkles"
+        case "antigravity": return "location.north.fill"
+        case "gemini": return "sparkle"
+        default: return "bubble.left.fill"
+        }
     }
 
-    private func statusColor(_ status: String?) -> Color? {
-        switch status {
-        case "in_progress": return palette.accent
-        case "pending_review": return palette.warning
-        default: return nil
+    private func agentColor(_ agentType: String) -> Color {
+        switch agentType.lowercased() {
+        case "codex": return Color(red: 0.45, green: 0.56, blue: 0.96)
+        case "claude_code": return palette.accent
+        default: return palette.text
         }
+    }
+
+    private func statusDotColor(_ status: String?) -> Color {
+        switch status {
+        case "in_progress": return palette.warning
+        case "cancelled", "failed", "error": return palette.destructive
+        default: return Color(red: 0.25, green: 0.56, blue: 0.98)
+        }
+    }
+
+    private func compactRelativeTime(_ raw: String?) -> String {
+        guard let date = ChineseTime.parseDate(raw) else { return "" }
+        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        if secs < 60 { return "刚刚" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)m" }
+        let hours = mins / 60
+        if hours < 24 { return "\(hours)h" }
+        let days = hours / 24
+        return "\(days)d"
     }
 }

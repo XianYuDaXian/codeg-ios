@@ -19,6 +19,7 @@ enum RootSheet: Identifiable {
     case editor(UUID?)
     case sorter
     case settings
+    case folderPicker(startBrowsing: Bool)
 
     var id: String {
         switch self {
@@ -26,6 +27,7 @@ enum RootSheet: Identifiable {
         case .sorter: return "sorter"
         case .settings: return "settings"
         case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
+        case .folderPicker(let browsing): return "folder-\(browsing)"
         }
     }
 }
@@ -73,6 +75,28 @@ struct RootView: View {
                         startNewDraftChat()
                         setDrawer(false)
                     },
+                    onNewChatMode: {
+                        model.draftFolderId = nil
+                        activeRoute = ChatRoute(
+                            conversationId: nil,
+                            agentType: model.draftAgentType,
+                            folderId: nil
+                        )
+                        setDrawer(false)
+                    },
+                    onNewConversationInFolder: { folderId in
+                        model.draftFolderId = folderId
+                        activeRoute = ChatRoute(
+                            conversationId: nil,
+                            agentType: model.draftAgentType,
+                            folderId: folderId
+                        )
+                        setDrawer(false)
+                    },
+                    onOpenFolderPicker: { startBrowsing in
+                        setDrawer(false)
+                        sheet = .folderPicker(startBrowsing: startBrowsing)
+                    },
                     onClose: { setDrawer(false) },
                     onOpenServers: {
                         setDrawer(false)
@@ -114,14 +138,21 @@ struct RootView: View {
             guard previous != next else { return }
             startNewDraftChat()
         }
+        .onChange(of: activeRoute) { _, next in
+            model.setVisibleConversationId(scenePhase == .active ? next.conversationId : nil)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 leftBackground = true
+                model.setVisibleConversationId(nil)
                 model.cancelSpeech()
-            } else if phase == .active, leftBackground {
-                leftBackground = false
-                model.refreshInbox()
-                Task { await model.refresh() }
+            } else if phase == .active {
+                model.setVisibleConversationId(activeRoute.conversationId)
+                if leftBackground {
+                    leftBackground = false
+                    model.refreshInbox()
+                    Task { await model.refresh() }
+                }
             }
         }
         .sheet(item: $sheet) { item in
@@ -144,6 +175,19 @@ struct RootView: View {
                 .presentationDragIndicator(.visible)
             case .settings:
                 SettingsView(onOpenServerSwitcher: { sheet = .switcher })
+            case .folderPicker(let startBrowsing):
+                FolderPickerSheet(
+                    selectedFolderId: model.draftFolderId,
+                    startBrowsing: startBrowsing
+                ) { pickedFolderId in
+                    model.draftFolderId = pickedFolderId
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: model.draftAgentType,
+                        folderId: pickedFolderId
+                    )
+                    Task { await model.refresh() }
+                }
             }
         }
     }
@@ -291,10 +335,6 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
                         guard value.startLocation.x <= 320, dx > 0 else { return }
                         dragTranslation = min(drawerWidth, dx)
                     } else {
-                        // Do not hijack horizontal scrolling on the drawer's project filter tab strip
-                        if value.startLocation.x < drawerWidth && value.startLocation.y < 155 {
-                            return
-                        }
                         guard dx < 0 else { return }
                         dragTranslation = max(-drawerWidth, dx)
                     }

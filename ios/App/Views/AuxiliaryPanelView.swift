@@ -1,9 +1,12 @@
+import PDFKit
 import SwiftUI
 import UIKit
 
 enum AuxiliaryPanelTab: String, CaseIterable, Identifiable {
     case overview = "详情"
+    case nav = "导航"
     case subagents = "子代理"
+    case tasks = "任务"
     case files = "文件"
     case changes = "变更"
     case commits = "提交"
@@ -13,7 +16,9 @@ enum AuxiliaryPanelTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: return "info.circle"
+        case .nav: return "list.bullet.indent"
         case .subagents: return "square.stack.3d.up"
+        case .tasks: return "checklist"
         case .files: return "folder"
         case .changes: return "plusminus.circle"
         case .commits: return "clock.arrow.circlepath"
@@ -29,9 +34,13 @@ struct AuxiliaryPanelView: View {
     @Environment(\.codegPalette) private var palette
 
     @Binding var activeTab: AuxiliaryPanelTab
+    var onJumpToTurn: ((String) -> Void)? = nil
     var onClose: () -> Void
 
     @State private var dragOffset: CGFloat = 0
+
+    // Message Navigation state
+    @State private var navSearch = ""
 
     // Subagent tab state
     @State private var selectedSubagentId: String?
@@ -39,12 +48,18 @@ struct AuxiliaryPanelView: View {
     @State private var loadingChildId: Int?
     @State private var showSubagentPrompt = false
 
-    // Workspace Files tab state
-    @State private var currentDirPath: String = ""
-    @State private var dirEntries: [WorkspaceFileEntry] = []
+    // Workspace File Tree & Preview state
+    @State private var allWorkspaceFiles: [WorkspaceFileEntry] = []
+    @State private var expandedDirPaths: Set<String> = []
+    @State private var fileSearch = ""
     @State private var loadingFiles = false
     @State private var previewFilePath: String?
     @State private var previewFileContent: String?
+    @State private var previewImage: UIImage?
+    @State private var previewPDFData: Data?
+    @State private var previewError: String?
+    @State private var markdownShowSource = false
+    @State private var showImageFullscreen = false
     @State private var loadingPreview = false
 
     // Git Changes & Commits state
@@ -213,9 +228,18 @@ struct AuxiliaryPanelView: View {
 
     private func tabBadge(_ tab: AuxiliaryPanelTab) -> Int? {
         switch tab {
-        case .subagents: return session.subagents.isEmpty ? nil : session.subagents.count
-        case .changes: return gitChanges.isEmpty ? nil : gitChanges.count
-        default: return nil
+        case .nav:
+            let count = userNavTurns.count
+            return count == 0 ? nil : count
+        case .subagents:
+            return session.subagents.isEmpty ? nil : session.subagents.count
+        case .tasks:
+            let total = session.asyncTasks.count + (session.latestPlanEntries.isEmpty ? 0 : session.latestPlanEntries.count)
+            return total == 0 ? nil : total
+        case .changes:
+            return gitChanges.isEmpty ? nil : gitChanges.count
+        default:
+            return nil
         }
     }
 
@@ -224,8 +248,12 @@ struct AuxiliaryPanelView: View {
         switch activeTab {
         case .overview:
             overviewTab
+        case .nav:
+            navTab
         case .subagents:
             subagentsTab
+        case .tasks:
+            tasksTab
         case .files:
             filesTab
         case .changes:
@@ -256,6 +284,10 @@ struct AuxiliaryPanelView: View {
                         infoRow("会话 ID", value: "#\(cid)", mono: true)
                     }
                     infoRow("连接状态", value: session.isConnected ? (session.isPrompting ? "运行中" : "已连接") : "未连接")
+                }
+
+                if !session.latestPlanEntries.isEmpty {
+                    planChecklistCard(entries: session.latestPlanEntries)
                 }
 
                 infoCard(title: "工作区") {
@@ -324,6 +356,177 @@ struct AuxiliaryPanelView: View {
                 .foregroundStyle(palette.text)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - 1b. 计划任务卡片 & 消息导航 (Plan & Message Nav)
+
+    private func planChecklistCard(entries: [PlanEntry]) -> some View {
+        let completedCount = entries.filter { $0.status.lowercased() == "completed" || $0.status.lowercased() == "done" }.count
+        let ratio = entries.isEmpty ? 0 : Double(completedCount) / Double(entries.count)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("计划任务")
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.textTertiary)
+                Spacer()
+                Text("\(completedCount) / \(entries.count)")
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(completedCount == entries.count ? palette.success : palette.accent)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(palette.border).frame(height: 4)
+                        Capsule()
+                            .fill(completedCount == entries.count ? palette.success : palette.accent)
+                            .frame(width: max(0, geo.size.width * ratio), height: 4)
+                    }
+                }
+                .frame(height: 4)
+
+                ForEach(entries) { entry in
+                    let st = entry.status.lowercased()
+                    HStack(alignment: .top, spacing: 8) {
+                        if st == "completed" || st == "done" {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.success)
+                        } else if st == "in_progress" || st == "running" {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.accent)
+                                .frame(width: 13, height: 13)
+                        } else if st == "failed" || st == "cancelled" {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.destructive)
+                        } else {
+                            Image(systemName: "circle")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                        Text(entry.content)
+                            .font(CodegTheme.caption)
+                            .foregroundStyle((st == "completed" || st == "done") ? palette.textSecondary : palette.text)
+                            .strikethrough(st == "completed" || st == "done")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(12)
+            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+        }
+    }
+
+    private struct NavTurnItem: Identifiable {
+        let id: String
+        let index: Int
+        let preview: String
+        let hasImage: Bool
+    }
+
+    private var userNavTurns: [NavTurnItem] {
+        var result: [NavTurnItem] = []
+        var idx = 0
+        for turn in session.turns where turn.role == "user" {
+            idx += 1
+            let text = turn.blocks.compactMap { block -> String? in
+                if case .text(let s) = block { return s }
+                return nil
+            }.joined(separator: " ")
+            let hasImg = turn.blocks.contains { block in
+                if case .image = block { return true }
+                return false
+            }
+            let cleaned = CodegPlainText.cleanSummary(text, maxChars: 90)
+            let preview = cleaned.isEmpty ? (hasImg ? "[图片消息]" : "（空消息）") : cleaned
+            result.append(NavTurnItem(id: turn.id, index: idx, preview: preview, hasImage: hasImg))
+        }
+        return result
+    }
+
+    private var navTab: some View {
+        let needle = navSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let items = needle.isEmpty
+            ? userNavTurns
+            : userNavTurns.filter { $0.preview.lowercased().contains(needle) || "#\($0.index)".contains(needle) }
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.textTertiary)
+                TextField("搜索对话消息快速跳转", text: $navSearch)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.text)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !navSearch.isEmpty {
+                    Button { navSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            Divider().overlay(palette.border)
+
+            if items.isEmpty {
+                ContentUnavailableView(
+                    userNavTurns.isEmpty ? "暂无对话消息" : "没有匹配的消息",
+                    systemImage: "list.bullet.indent",
+                    description: Text("发送消息后，可在此目录一键定位到任意回合。")
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { item in
+                            Button {
+                                onJumpToTurn?(item.id)
+                                onClose()
+                            } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text("#\(item.index)")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(palette.accentSoft, in: Capsule())
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.preview)
+                                            .font(CodegTheme.caption)
+                                            .foregroundStyle(palette.text)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        if item.hasImage {
+                                            Label("含图片", systemImage: "photo")
+                                                .font(CodegTheme.micro)
+                                                .foregroundStyle(palette.textTertiary)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "arrow.turn.down.right")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.textTertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                            Divider().overlay(palette.border)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -472,7 +675,185 @@ struct AuxiliaryPanelView: View {
         }
     }
 
-    // MARK: - 3. 文件浏览器 (Files)
+    // MARK: - 2b. 计划与后台任务 (Tasks & Plan)
+
+    private var tasksTab: some View {
+        Group {
+            if session.asyncTasks.isEmpty && session.latestPlanEntries.isEmpty {
+                ContentUnavailableView(
+                    "暂无计划或后台任务",
+                    systemImage: "checklist",
+                    description: Text("智能体的计划步骤清单与后台命令任务会在此处清晰展示。")
+                )
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !session.latestPlanEntries.isEmpty {
+                            planChecklistCard(entries: session.latestPlanEntries)
+                        }
+                        if !session.asyncTasks.isEmpty {
+                            HStack {
+                                Text("后台任务（\(session.asyncTasks.count)）")
+                                    .font(CodegTheme.caption.weight(.semibold))
+                                    .foregroundStyle(palette.textTertiary)
+                                Spacer()
+                                if session.asyncTasks.contains(where: { !$0.isRunning }) {
+                                    Button("清理已结束") {
+                                        session.clearSettledAsyncTasks()
+                                    }
+                                    .font(CodegTheme.caption.weight(.semibold))
+                                    .foregroundStyle(palette.accent)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+
+                            ForEach(session.asyncTasks) { task in
+                                asyncTaskCard(task)
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+    }
+
+    private func asyncTaskCard(_ task: AsyncTaskRecord) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(task.isRunning ? palette.accent : (task.state == "failed" ? palette.destructive : palette.success))
+                    .frame(width: 7, height: 7)
+                Text(task.name.isEmpty ? task.taskId : task.name)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(2)
+                Spacer(minLength: 6)
+                Text(task.isRunning ? "运行中" : (task.state == "failed" ? "失败" : (task.state == "stopped" ? "已停止" : "已完成")))
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(task.isRunning ? palette.accent : (task.state == "failed" ? palette.destructive : palette.textSecondary))
+                if task.isRunning {
+                    Button {
+                        Task { await session.stopAsyncTask(task.taskId) }
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(palette.destructive)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                }
+            }
+            if !task.description.isEmpty {
+                Text(task.description)
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(3)
+            }
+            if let tail = task.outputTail, !tail.isEmpty {
+                Text(tail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(6)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(12)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+    }
+
+    // MARK: - 3. 文件树浏览与常见文件查看 (File Tree & Preview)
+
+    private struct FlatTreeRow: Identifiable {
+        let id: String
+        let name: String
+        let relPath: String
+        let isDir: Bool
+        let depth: Int
+        let childCount: Int
+    }
+
+    private var flattenedFileTree: [FlatTreeRow] {
+        let needle = fileSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !needle.isEmpty {
+            return allWorkspaceFiles
+                .filter { $0.path.lowercased().contains(needle) || $0.name.lowercased().contains(needle) }
+                .prefix(200)
+                .map { entry in
+                    FlatTreeRow(
+                        id: entry.path,
+                        name: entry.path,
+                        relPath: entry.path,
+                        isDir: entry.kind == "dir" || entry.kind == "directory",
+                        depth: 0,
+                        childCount: 0
+                    )
+                }
+        }
+
+        // Build parent -> direct children map from normalized relative paths
+        var childrenByParent: [String: [(name: String, relPath: String, isDir: Bool)]] = [:]
+        var knownDirs: Set<String> = [""]
+
+        func registerNode(relPath: String, isDir: Bool) {
+            let norm = relPath
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !norm.isEmpty else { return }
+            let comps = norm.split(separator: "/").map(String.init)
+            // Ensure all ancestor directories exist in the tree
+            var cur = ""
+            for i in 0..<(comps.count - 1) {
+                let parent = cur
+                cur = cur.isEmpty ? comps[i] : "\(cur)/\(comps[i])"
+                if !knownDirs.contains(cur) {
+                    knownDirs.insert(cur)
+                    childrenByParent[parent, default: []].append((name: comps[i], relPath: cur, isDir: true))
+                }
+            }
+            let parent = comps.count > 1 ? comps.dropLast().joined(separator: "/") : ""
+            let leaf = comps.last ?? norm
+            if isDir {
+                if !knownDirs.contains(norm) {
+                    knownDirs.insert(norm)
+                    childrenByParent[parent, default: []].append((name: leaf, relPath: norm, isDir: true))
+                }
+            } else {
+                childrenByParent[parent, default: []].append((name: leaf, relPath: norm, isDir: false))
+            }
+        }
+
+        for entry in allWorkspaceFiles {
+            let isDir = entry.kind == "dir" || entry.kind == "directory"
+            registerNode(relPath: entry.path, isDir: isDir)
+        }
+
+        var rows: [FlatTreeRow] = []
+        func walk(parent: String, depth: Int) {
+            let kids = (childrenByParent[parent] ?? []).sorted { a, b in
+                if a.isDir != b.isDir { return a.isDir }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+            for item in kids {
+                let subCount = item.isDir ? (childrenByParent[item.relPath]?.count ?? 0) : 0
+                rows.append(FlatTreeRow(
+                    id: item.relPath,
+                    name: item.name,
+                    relPath: item.relPath,
+                    isDir: item.isDir,
+                    depth: depth,
+                    childCount: subCount
+                ))
+                if item.isDir && expandedDirPaths.contains(item.relPath) {
+                    walk(parent: item.relPath, depth: depth + 1)
+                }
+            }
+        }
+        walk(parent: "", depth: 0)
+        return rows
+    }
 
     private var filesTab: some View {
         Group {
@@ -480,119 +861,123 @@ struct AuxiliaryPanelView: View {
                 ContentUnavailableView(
                     "当前为聊天模式",
                     systemImage: "folder",
-                    description: Text("绑定工作区目录后，可在此浏览项目文件与源码。")
+                    description: Text("绑定工作区目录后，可在此以树状结构浏览项目文件与预览常见文档、Markdown 与图片。")
                 )
             } else if let previewPath = previewFilePath {
+                filePreviewPane(relPath: previewPath)
+            } else {
                 VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Button {
-                            previewFilePath = nil
-                            previewFileContent = nil
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                Text("返回")
-                            }
-                            .font(CodegTheme.caption.weight(.semibold))
-                            .foregroundStyle(palette.accent)
-                        }
-                        Text((previewPath as NSString).lastPathComponent)
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.textTertiary)
+                        TextField("搜索文件树…", text: $fileSearch)
+                            .font(.system(size: 13))
                             .foregroundStyle(palette.text)
-                            .lineLimit(1)
-                        Spacer()
-                        if let text = previewFileContent {
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !fileSearch.isEmpty {
+                            Button { fileSearch = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(palette.textTertiary)
+                            }
+                        } else if !expandedDirPaths.isEmpty {
                             Button {
-                                UIPasteboard.general.string = text
+                                expandedDirPaths.removeAll()
                             } label: {
-                                Image(systemName: "doc.on.doc")
+                                Image(systemName: "rectangle.compress.vertical")
                                     .font(.system(size: 13))
                                     .foregroundStyle(palette.textSecondary)
                             }
+                            .accessibilityLabel("全部折叠")
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(palette.elevated)
+                    .padding(.vertical, 8)
+
                     Divider().overlay(palette.border)
 
-                    if loadingPreview {
-                        ProgressView("读取文件…")
+                    if loadingFiles && allWorkspaceFiles.isEmpty {
+                        ProgressView("加载工作区文件树…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(previewFileContent ?? "无法读取文件内容")
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(palette.text)
-                                .textSelection(.enabled)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .background(palette.codeBackground)
-                    }
-                }
-            } else {
-                VStack(spacing: 0) {
-                    if let root = workspaceRoot, !currentDirPath.isEmpty, currentDirPath != root {
-                        HStack {
-                            Button {
-                                let parent = (currentDirPath as NSString).deletingLastPathComponent
-                                currentDirPath = parent.hasPrefix(root) ? parent : root
-                                Task { await loadFiles() }
-                            } label: {
-                                Label("上一级", systemImage: "arrow.up.left")
-                                    .font(CodegTheme.caption.weight(.semibold))
-                                    .foregroundStyle(palette.accent)
-                            }
-                            Spacer()
-                            Text(relativePath(currentDirPath, root: root))
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.textTertiary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(palette.elevated)
-                        Divider().overlay(palette.border)
-                    }
-
-                    if loadingFiles && dirEntries.isEmpty {
-                        ProgressView("加载文件列表…")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if dirEntries.isEmpty {
-                        ContentUnavailableView("空目录", systemImage: "folder")
+                    } else if flattenedFileTree.isEmpty {
+                        ContentUnavailableView(
+                            fileSearch.isEmpty ? "工作区为空" : "没有匹配的文件",
+                            systemImage: "folder"
+                        )
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 0) {
-                                ForEach(dirEntries) { entry in
+                                ForEach(flattenedFileTree) { row in
+                                    let isExpanded = expandedDirPaths.contains(row.relPath)
                                     Button {
-                                        if entry.kind == "dir" || entry.kind == "directory" {
-                                            currentDirPath = entry.path
-                                            Task { await loadFiles() }
+                                        if row.isDir {
+                                            withAnimation(.easeOut(duration: 0.16)) {
+                                                if isExpanded {
+                                                    expandedDirPaths.remove(row.relPath)
+                                                } else {
+                                                    expandedDirPaths.insert(row.relPath)
+                                                }
+                                            }
                                         } else {
-                                            Task { await openFilePreview(entry.path) }
+                                            Task { await openFilePreview(row.relPath) }
                                         }
                                     } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: (entry.kind == "dir" || entry.kind == "directory") ? "folder.fill" : "doc.text")
-                                                .font(.system(size: 14))
-                                                .foregroundStyle((entry.kind == "dir" || entry.kind == "directory") ? palette.accent : palette.textSecondary)
-                                                .frame(width: 22)
-                                            Text(entry.name)
-                                                .font(.system(size: 13.5, design: .monospaced))
+                                        HStack(spacing: 6) {
+                                            // Tree indentation guides
+                                            if row.depth > 0 {
+                                                HStack(spacing: 0) {
+                                                    ForEach(0..<row.depth, id: \.self) { _ in
+                                                        Rectangle()
+                                                            .fill(palette.border.opacity(0.6))
+                                                            .frame(width: 1)
+                                                            .padding(.leading, 7)
+                                                            .padding(.trailing, 8)
+                                                    }
+                                                }
+                                                .frame(height: 36)
+                                            }
+
+                                            if row.isDir {
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(palette.textTertiary)
+                                                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                                                    .frame(width: 12)
+                                            } else {
+                                                Color.clear.frame(width: 12, height: 1)
+                                            }
+
+                                            Image(systemName: row.isDir ? (isExpanded ? "folder.fill" : "folder") : fileIconName(row.relPath))
+                                                .font(.system(size: 13.5))
+                                                .foregroundStyle(row.isDir ? palette.accent : fileIconColor(row.relPath))
+                                                .frame(width: 18)
+
+                                            Text(row.name)
+                                                .font(.system(size: 13, design: .monospaced))
                                                 .foregroundStyle(palette.text)
                                                 .lineLimit(1)
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(palette.textTertiary)
+                                                .truncationMode(.middle)
+
+                                            Spacer(minLength: 4)
+
+                                            if row.isDir && row.childCount > 0 {
+                                                Text("\(row.childCount)")
+                                                    .font(CodegTheme.micro)
+                                                    .foregroundStyle(palette.textTertiary)
+                                            }
                                         }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 36)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(CodegButtonStyle())
-                                    Divider().overlay(palette.border)
+                                    Divider().overlay(palette.border.opacity(0.45))
                                 }
                             }
                         }
@@ -600,6 +985,159 @@ struct AuxiliaryPanelView: View {
                 }
             }
         }
+    }
+
+    private func filePreviewPane(relPath: String) -> some View {
+        let isMD = isMarkdownFile(relPath)
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    previewFilePath = nil
+                    previewFileContent = nil
+                    previewImage = nil
+                    previewPDFData = nil
+                    previewError = nil
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("文件树")
+                    }
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                }
+
+                Text((relPath as NSString).lastPathComponent)
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer()
+
+                if isMD && previewFileContent != nil {
+                    Button(markdownShowSource ? "渲染" : "源码") {
+                        markdownShowSource.toggle()
+                    }
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.accentSoft, in: Capsule())
+                }
+
+                if let text = previewFileContent {
+                    Button {
+                        UIPasteboard.general.string = text
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(palette.elevated)
+            Divider().overlay(palette.border)
+
+            if loadingPreview {
+                ProgressView("读取文件…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let img = previewImage {
+                VStack(spacing: 12) {
+                    Spacer()
+                    Button {
+                        showImageFullscreen = true
+                    } label: {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 420)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    Text("轻点图片可全屏多指缩放 · \(Int(img.size.width)) × \(Int(img.size.height))")
+                        .font(CodegTheme.micro)
+                        .foregroundStyle(palette.textTertiary)
+                    Spacer()
+                }
+                .padding(16)
+                .fullScreenCover(isPresented: $showImageFullscreen) {
+                    ImageAttachmentLightbox(
+                        image: img,
+                        title: (relPath as NSString).lastPathComponent,
+                        onEditImage: nil,
+                        onClose: { showImageFullscreen = false }
+                    )
+                }
+            } else if let pdfData = previewPDFData {
+                PDFPreviewRepresentable(data: pdfData)
+            } else if let err = previewError {
+                ContentUnavailableView(
+                    "无法预览此文件",
+                    systemImage: "doc.questionmark",
+                    description: Text(err)
+                )
+            } else if let content = previewFileContent {
+                if isMD && !markdownShowSource {
+                    ScrollView {
+                        MarkdownText(content)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(content)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(palette.text)
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .background(palette.codeBackground)
+                }
+            } else {
+                ContentUnavailableView("文件内容为空", systemImage: "doc")
+            }
+        }
+    }
+
+    private func fileExtension(_ path: String) -> String {
+        (path as NSString).pathExtension.lowercased()
+    }
+
+    private func isImageFile(_ path: String) -> Bool {
+        ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "ico", "tif", "tiff"].contains(fileExtension(path))
+    }
+
+    private func isPDFFile(_ path: String) -> Bool {
+        fileExtension(path) == "pdf"
+    }
+
+    private func isMarkdownFile(_ path: String) -> Bool {
+        ["md", "mdx", "markdown"].contains(fileExtension(path))
+    }
+
+    private func fileIconName(_ path: String) -> String {
+        if isImageFile(path) { return "photo" }
+        if isPDFFile(path) { return "doc.richtext" }
+        if isMarkdownFile(path) { return "doc.text.fill" }
+        switch fileExtension(path) {
+        case "swift", "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "kt", "c", "cpp", "h", "sh":
+            return "chevron.left.forwardslash.chevron.right"
+        case "json", "yaml", "yml", "toml", "xml", "plist":
+            return "curlybraces"
+        default:
+            return "doc.text"
+        }
+    }
+
+    private func fileIconColor(_ path: String) -> Color {
+        if isImageFile(path) { return palette.success }
+        if isPDFFile(path) { return palette.destructive }
+        if isMarkdownFile(path) { return palette.accent }
+        return palette.textSecondary
     }
 
     // MARK: - 4. 变更与 Diff (Changes)
@@ -802,16 +1340,17 @@ struct AuxiliaryPanelView: View {
         case .overview:
             await loadBranch()
             if force { await session.loadHistory() }
+        case .nav:
+            if force { await session.loadHistory() }
         case .subagents:
             await session.refreshChildConversations()
             if let cid = activeSubagent?.childConversationId {
                 await loadChildTurns(cid)
             }
+        case .tasks:
+            break
         case .files:
-            if currentDirPath.isEmpty, let root = workspaceRoot {
-                currentDirPath = root
-            }
-            if force || dirEntries.isEmpty {
+            if force || allWorkspaceFiles.isEmpty {
                 await loadFiles()
             }
         case .changes:
@@ -835,25 +1374,47 @@ struct AuxiliaryPanelView: View {
     }
 
     private func loadFiles() async {
-        guard let client = model.apiClient, !currentDirPath.isEmpty else { return }
+        guard let root = workspaceRoot, let client = model.apiClient else { return }
         loadingFiles = true
         defer { loadingFiles = false }
-        if let list = try? await client.listWorkspaceFiles(path: currentDirPath) {
-            dirEntries = list.sorted { lhs, rhs in
-                let lDir = lhs.kind == "dir" || lhs.kind == "directory"
-                let rDir = rhs.kind == "dir" || rhs.kind == "directory"
-                if lDir != rDir { return lDir }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
+        if let list = try? await client.listWorkspaceFiles(path: root) {
+            allWorkspaceFiles = list
         }
     }
 
-    private func openFilePreview(_ path: String) async {
-        guard let client = model.apiClient else { return }
-        previewFilePath = path
+    private func openFilePreview(_ relPath: String) async {
+        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        previewFilePath = relPath
+        previewFileContent = nil
+        previewImage = nil
+        previewPDFData = nil
+        previewError = nil
+        markdownShowSource = false
         loadingPreview = true
         defer { loadingPreview = false }
-        previewFileContent = try? await client.readFilePreview(path: path).content
+
+        do {
+            if isImageFile(relPath) {
+                let b64 = try await client.readWorkspaceFileBase64(rootPath: root, path: relPath, maxBytes: 12_000_000)
+                if let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
+                    previewImage = img
+                } else {
+                    previewError = "图片格式不受支持或数据损坏"
+                }
+            } else if isPDFFile(relPath) {
+                let b64 = try await client.readWorkspaceFileBase64(rootPath: root, path: relPath, maxBytes: 16_000_000)
+                if let data = Data(base64Encoded: b64) {
+                    previewPDFData = data
+                } else {
+                    previewError = "PDF 数据解码失败"
+                }
+            } else {
+                let preview = try await client.readFilePreview(rootPath: root, path: relPath)
+                previewFileContent = preview.content
+            }
+        } catch {
+            previewError = error.localizedDescription
+        }
     }
 
     private func loadChanges() async {
@@ -948,5 +1509,25 @@ struct AuxiliaryPanelView: View {
         if line.hasPrefix("+") && !line.hasPrefix("+++") { return palette.success.opacity(0.12) }
         if line.hasPrefix("-") && !line.hasPrefix("---") { return palette.destructive.opacity(0.12) }
         return Color.clear
+    }
+}
+
+private struct PDFPreviewRepresentable: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.backgroundColor = .clear
+        view.document = PDFDocument(data: data)
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document == nil {
+            uiView.document = PDFDocument(data: data)
+        }
     }
 }

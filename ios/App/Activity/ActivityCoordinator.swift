@@ -23,8 +23,14 @@ final class ActivityCoordinator {
     private var syncing = false
     private var askedNotificationAuth = false
     private var lastSummaryPushAt: [String: Date] = [:]
+    private var visibleSessionId: String?
 
     var onActiveCountChanged: ((Int) -> Void)?
+
+    func setVisibleSessionId(_ sessionId: String?) {
+        visibleSessionId = sessionId
+        relay.visibleSessionId = sessionId
+    }
 
     init(emit: @escaping NativeEmit, session: URLSession? = nil) {
         self.emit = emit
@@ -335,6 +341,13 @@ final class ActivityCoordinator {
     }
 
     private func notify(_ update: ActivityUpdate) async {
+        // Suppress local notification banner/sound if user is actively viewing this exact conversation in foreground.
+        if UIApplication.shared.applicationState == .active,
+           let visible = visibleSessionId,
+           !visible.isEmpty,
+           visible == update.sessionId {
+            return
+        }
         guard let link = CodegActivityLink.url(
             sessionId: update.sessionId,
             serverId: update.serverId,
@@ -566,6 +579,7 @@ private struct ServerCredentials {
 
 private final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: (@MainActor (URL) -> Void)?
+    @MainActor var visibleSessionId: String?
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -585,7 +599,15 @@ private final class ActivityNotificationRelay: NSObject, UNUserNotificationCente
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         _ = center
-        _ = notification
+        let sid = notification.request.content.userInfo["sessionId"] as? String
+        let suppress = await MainActor.run {
+            UIApplication.shared.applicationState == .active
+                && sid != nil
+                && visibleSessionId == sid
+        }
+        if suppress {
+            return []
+        }
         return [.banner, .sound]
     }
 }

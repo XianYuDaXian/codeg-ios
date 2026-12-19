@@ -473,7 +473,27 @@ struct TurnStepsCollapseGroup: View {
                         stepPieceView(piece)
                     }
                 }
-                .padding(.leading, 4)
+                .padding(.leading, 18)
+                .overlay(alignment: .leading) {
+                    Button {
+                        withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                            expanded = false
+                        }
+                    } label: {
+                        Color.clear
+                            .frame(width: 18)
+                            .frame(maxHeight: .infinity)
+                            .overlay {
+                                Capsule()
+                                    .fill(isLive ? palette.accent.opacity(0.45) : palette.borderStrong)
+                                    .frame(width: 2)
+                                    .padding(.vertical, 4)
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起步骤")
+                }
                 .transition(.opacity)
             }
         }
@@ -934,12 +954,30 @@ struct PlanBlock: View {
 struct BlockImage: View {
     @Environment(\.codegPalette) private var palette
     let data: String?
+    let rawData: Data?
     let mimeType: String?
     let uri: String?
     @State private var showFullscreen = false
 
+    init(data: String? = nil, rawData: Data? = nil, mimeType: String?, uri: String? = nil) {
+        self.data = data
+        self.rawData = rawData
+        self.mimeType = mimeType
+        self.uri = uri
+    }
+
+    private var resolvedImage: UIImage? {
+        if let rawData, let image = UIImage(data: rawData) {
+            return image
+        }
+        if let raw = data, !raw.isEmpty, let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
+            return image
+        }
+        return nil
+    }
+
     var body: some View {
-        if let raw = data, let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
+        if let image = resolvedImage {
             Button {
                 showFullscreen = true
             } label: {

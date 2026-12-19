@@ -2,17 +2,19 @@ import Foundation
 
 /// Wire helpers for transcription and TTS. No secrets and no audio hardware.
 enum AudioProtocol {
-    static let sampleRate = 16_000
+    /// OpenAI Realtime API requires 24 kHz mono PCM16 (`audio/pcm`).
+    static let sampleRate = 24_000
     static let channels = 1
     static let bytesPerSample = 2
-    /// 100 ms of 16 kHz mono s16le.
+    /// 100 ms of 24 kHz mono s16le.
     static let chunkBytes = sampleRate * bytesPerSample * channels / 10
 
-    static func sessionUpdateObject() -> [String: Any] {
-        [
+    static func sessionUpdateObject(sessionType: String? = nil) -> [String: Any] {
+        let resolvedType = (sessionType == "realtime") ? "realtime" : "transcription"
+        return [
             "type": "session.update",
             "session": [
-                "type": "transcription",
+                "type": resolvedType,
                 "audio": [
                     "input": [
                         "format": [
@@ -20,7 +22,7 @@ enum AudioProtocol {
                             "rate": sampleRate,
                         ],
                         "transcription": [
-                            "model": "gpt-live-transcribe",
+                            "model": "gpt-4o-transcribe",
                         ],
                         "turn_detection": NSNull(),
                     ],
@@ -112,7 +114,8 @@ enum AudioProtocol {
         guard let type = string(object["type"]) else { return .ignore }
         switch type {
         case "session.created":
-            return .created
+            let sessionType = (object["session"] as? [String: Any]).flatMap { string($0["type"]) }
+            return .created(sessionType)
         case "session.updated":
             return .updated
         case _ where type.hasSuffix(".delta"):
@@ -186,7 +189,7 @@ enum AudioProtocolError: Error {
 }
 
 enum SpeechServerEvent: Equatable {
-    case created
+    case created(String?)
     case updated
     case delta(String)
     case completed(String?)
@@ -335,33 +338,33 @@ enum AudioSelfCheck {
             if !condition { failures.append(message) }
         }
 
-        expect(AudioProtocol.chunkBytes == 3200, "chunkBytes \(AudioProtocol.chunkBytes)")
+        expect(AudioProtocol.chunkBytes == 4800, "chunkBytes \(AudioProtocol.chunkBytes)")
 
         var chunker = PCMChunker()
-        expect(chunker.append(Data(repeating: 1, count: 3199)).isEmpty, "3199 holds")
+        expect(chunker.append(Data(repeating: 1, count: 4799)).isEmpty, "4799 holds")
         let one = chunker.append(Data([2]))
-        expect(one.count == 1 && one[0].count == 3200, "3200 emits")
+        expect(one.count == 1 && one[0].count == 4800, "4800 emits")
         expect(chunker.flushEven() == nil, "exact flush empty")
         var batch = PCMChunker()
-        let two = batch.append(Data(repeating: 3, count: 6400))
-        expect(two.count == 2 && two.allSatisfy { $0.count == 3200 }, "6400")
+        let two = batch.append(Data(repeating: 3, count: 9600))
+        expect(two.count == 2 && two.allSatisfy { $0.count == 4800 }, "9600")
         var odd = PCMChunker()
         _ = odd.append(Data(repeating: 4, count: 3))
         expect(odd.flushEven()?.count == 2, "odd tail dropped")
 
         do {
-            let data = try AudioProtocol.jsonData(AudioProtocol.sessionUpdateObject())
+            let data = try AudioProtocol.jsonData(AudioProtocol.sessionUpdateObject(sessionType: "realtime"))
             let text = String(decoding: data, as: UTF8.self)
             expect(text.contains("\"type\":\"session.update\""), "update type")
             expect(text.contains("\"type\":\"audio\\/pcm\"") || text.contains("\"type\":\"audio/pcm\""), "pcm type \(text)")
-            expect(text.contains("\"rate\":16000"), "rate")
-            expect(text.contains("\"model\":\"gpt-live-transcribe\""), "model")
+            expect(text.contains("\"rate\":24000"), "rate")
+            expect(text.contains("\"model\":\"gpt-4o-transcribe\""), "model")
             expect(text.contains("\"turn_detection\":null"), "turn null")
             let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             let session = parsed?["session"] as? [String: Any]
             let input = ((session?["audio"] as? [String: Any])?["input"] as? [String: Any])
             expect(input?["turn_detection"] is NSNull, "turn NSNull")
-            expect((session?["type"] as? String) == "transcription", "session type")
+            expect((session?["type"] as? String) == "realtime", "session type")
         } catch {
             failures.append("session json \(error)")
         }
@@ -372,7 +375,7 @@ enum AudioSelfCheck {
         expect((append["audio"] as? String) == "AAE=", "append b64")
         expect((AudioProtocol.commitObject()["type"] as? String) == "input_audio_buffer.commit", "commit")
 
-        expect(AudioProtocol.interpret(["type": "session.created"]) == .created, "created")
+        expect(AudioProtocol.interpret(["type": "session.created", "session": ["type": "realtime"]]) == .created("realtime"), "created")
         expect(AudioProtocol.interpret(["type": "session.updated"]) == .updated, "updated")
         expect(
             AudioProtocol.interpret([

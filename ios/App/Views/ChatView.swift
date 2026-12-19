@@ -18,6 +18,7 @@ struct ChatView: View {
     @State private var showAuxPanel = false
     @State private var auxTab: AuxiliaryPanelTab = .overview
     @State private var showAsyncTaskSheet = false
+    @State private var scrollTargetTurnId: String? = nil
 
     var body: some View {
         ZStack {
@@ -32,6 +33,9 @@ struct ChatView: View {
                 AuxiliaryPanelView(
                     session: session,
                     activeTab: $auxTab,
+                    onJumpToTurn: { turnId in
+                        scrollTargetTurnId = turnId
+                    },
                     onClose: {
                         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
                             showAuxPanel = false
@@ -174,7 +178,8 @@ struct ChatView: View {
                 session: session,
                 onOpenFolderPicker: { showFolderPicker = true },
                 onOpenModelConfig: { showModelConfig = true },
-                onOpenAsyncTasks: { showAsyncTaskSheet = true }
+                onOpenAsyncTasks: { showAsyncTaskSheet = true },
+                scrollTargetTurnId: $scrollTargetTurnId
             )
         } else if unavailable {
             ContentUnavailableView(
@@ -276,6 +281,7 @@ struct ChatContent: View {
     var onOpenFolderPicker: () -> Void
     var onOpenModelConfig: () -> Void
     var onOpenAsyncTasks: () -> Void
+    @Binding var scrollTargetTurnId: String?
 
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
@@ -315,19 +321,32 @@ struct ChatContent: View {
                                     TurnView(turn: turn)
                                         .id(turn.id)
                                 }
-                                if let pending = session.pendingUserText, !pending.isEmpty {
-                                    UserBubble(text: pending)
+                                if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
+                                    VStack(alignment: .trailing, spacing: 8) {
+                                        ForEach(session.pendingUserImages) { img in
+                                            BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                        }
+                                        if let pending = session.pendingUserText, !pending.isEmpty {
+                                            UserBubble(text: pending)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
                                 }
                                 if !session.liveBlocks.isEmpty || session.isPrompting {
                                     LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
                                 }
                                 ForEach(session.liveFeedbackItems) { item in
-                                    VStack(alignment: .trailing, spacing: 4) {
+                                    VStack(alignment: .trailing, spacing: 6) {
                                         Text("已插话")
                                             .font(CodegTheme.micro.weight(.semibold))
                                             .foregroundStyle(palette.accent)
                                             .padding(.trailing, 4)
-                                        UserBubble(text: item.text)
+                                        ForEach(item.images) { img in
+                                            BlockImage(rawData: img.data, mimeType: img.mimeType)
+                                        }
+                                        if !item.text.isEmpty {
+                                            UserBubble(text: item.text)
+                                        }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                                 }
@@ -365,13 +384,32 @@ struct ChatContent: View {
                     .onChange(of: session.pendingUserText) { _, _ in
                         scroll(proxy, animated: true)
                     }
+                    .onChange(of: session.pendingUserImages.count) { _, _ in
+                        scroll(proxy, animated: true)
+                    }
+                    .onChange(of: scrollTargetTurnId) { _, target in
+                        guard let target else { return }
+                        isNearBottom = false
+                        withAnimation(.easeOut(duration: 0.28)) {
+                            proxy.scrollTo(target, anchor: .top)
+                        }
+                        scrollTargetTurnId = nil
+                    }
                     .onAppear {
+                        if let cid = session.conversationId {
+                            model.setVisibleConversationId(cid)
+                        }
                         if !didInitialScroll {
                             scroll(proxy, animated: false)
                             didInitialScroll = true
                         }
                         if session.connectionId != nil, case .idle = session.phase {
                             Task { await session.start() }
+                        }
+                    }
+                    .onChange(of: session.conversationId) { _, nextId in
+                        if let nextId {
+                            model.setVisibleConversationId(nextId)
                         }
                     }
 

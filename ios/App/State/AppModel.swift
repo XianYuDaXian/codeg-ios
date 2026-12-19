@@ -755,6 +755,10 @@ final class AppModel: ObservableObject {
         pendingOpenConversationId = nil
     }
 
+    func setVisibleConversationId(_ id: Int?) {
+        activity.setVisibleSessionId(id.map(String.init))
+    }
+
     func consumePendingComposerAction() -> String? {
         let action = pendingComposerAction
         pendingComposerAction = nil

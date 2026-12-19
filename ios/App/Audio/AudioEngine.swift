@@ -161,7 +161,7 @@ final class AudioEngine {
             try graph.activate()
             try await socket.waitCreated()
             guard current(generation, startedEpoch) else { return }
-            try await socket.send(AudioProtocol.sessionUpdateObject())
+            try await socket.send(AudioProtocol.sessionUpdateObject(sessionType: socket.createdSessionType))
             try await socket.waitUpdated()
             guard current(generation, startedEpoch) else { return }
             acceptAudio = true
