@@ -135,6 +135,9 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         var request = URLRequest(url: url)
         request.setValue(Self.protocols(token: token).joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 8_000_000
         self.session = session
