@@ -107,8 +107,8 @@ final class CodegProtocolTests: XCTestCase {
             XCTFail("question_request")
         }
         XCTAssertEqual(
-            AcpEvent.parse(object(#"{"type":"plan_approval_request","approval_id":"a1","tool_call_id":"t1","plan_markdown":"# Plan"}"#)),
-            .planApprovalRequest(PendingPlanApproval(approvalId: "a1", toolCallId: "t1", planMarkdown: "# Plan"))
+            AcpEvent.parse(object(#"{"type":"plan_approval_request","approval_id":"a1","tool_call_id":"t1","plan_markdown":"Plan body"}"#)),
+            .planApprovalRequest(PendingPlanApproval(approvalId: "a1", toolCallId: "t1", planMarkdown: "Plan body"))
         )
         XCTAssertEqual(
             AcpEvent.parse(object(#"{"type":"turn_complete","session_id":"s1","stop_reason":"end_turn"}"#)),
