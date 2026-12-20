@@ -307,16 +307,6 @@ struct TurnView: View {
                 copied = false
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if isCollapsible && text.count > 420 && !expanded {
-                Button("展开") { expanded = true }
-                    .font(CodegTheme.micro.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(palette.surface, in: Capsule())
-                    .padding(6)
-            }
-        }
         .sheet(item: $shareItem) { item in
             ShareActivitySheet(text: item.text)
         }
@@ -1290,6 +1280,16 @@ struct UserBubble: View {
                 .sheet(item: $shareItem) { item in
                     ShareActivitySheet(text: item.text)
                 }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if isCollapsible && text.count > 420 && !expanded {
+                Button("展开") { expanded = true }
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(palette.surface, in: Capsule())
+                    .padding(6)
+            }
         }
     }
 }
