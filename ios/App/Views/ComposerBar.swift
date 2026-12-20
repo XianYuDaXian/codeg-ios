@@ -42,6 +42,9 @@ struct ComposerBar: View {
     @State private var cachedMentionFiles: [WorkspaceFileEntry] = []
     @State private var cachedMentionCommits: [GitLogEntry] = []
     @State private var loadedMentionWorkspace: String?
+    @State private var cursorUTF16: Int? = nil
+    @State private var desiredCursorUTF16: Int? = nil
+    @State private var desiredCursorNonce = 0
 
     private var inputCard: some View {
         // Floating Island Input Card
@@ -90,8 +93,14 @@ struct ComposerBar: View {
                 textColor: UIColor(palette.text),
                 placeholderColor: UIColor(palette.textTertiary),
                 tintColor: UIColor(palette.accent),
+                isDark: palette.appearance != .paper,
                 dimmedSuffixCount: activeDimmedSuffixCount,
                 highlightCharIndex: morphHighlightIndex,
+                desiredCursorUTF16: desiredCursorUTF16,
+                desiredCursorNonce: desiredCursorNonce,
+                onCursorChange: { offset in
+                    cursorUTF16 = offset
+                },
                 onPastePayloads: { payloads in
                     uploadPastedPayloads(payloads)
                 }
@@ -550,15 +559,7 @@ struct ComposerBar: View {
     }
 
     private var activeMentionQuery: String? {
-        guard let atIdx = text.lastIndex(of: "@") else { return nil }
-        // Require start-of-text or whitespace right before `@` (avoid triggering inside emails)
-        if atIdx > text.startIndex {
-            let prev = text[text.index(before: atIdx)]
-            if !prev.isWhitespace && prev != "\n" { return nil }
-        }
-        let after = String(text[text.index(after: atIdx)...])
-        if after.contains(" ") || after.contains("\n") { return nil }
-        return after
+        MentionParser.activeMention(in: text, cursorUTF16: cursorUTF16)?.query
     }
 
     private var activeKsHits: [KsRewriteHit] {
@@ -569,11 +570,11 @@ struct ComposerBar: View {
     }
 
     private func replaceTrailingMention(with insertion: String) {
-        guard let atIdx = text.lastIndex(of: "@") else {
-            text += insertion
-            return
-        }
-        text = String(text[..<atIdx]) + insertion
+        let updated = MentionParser.replacingActiveMention(in: text, cursorUTF16: cursorUTF16, with: insertion)
+        text = updated.text
+        cursorUTF16 = updated.cursorUTF16
+        desiredCursorUTF16 = updated.cursorUTF16
+        desiredCursorNonce &+= 1
     }
 
     private func absorbPendingInsertText() {
@@ -1085,6 +1086,7 @@ struct ComposerBar: View {
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""
+        cursorUTF16 = nil
         quotedText = nil
         attachments = []
         speechBase = ""
@@ -1103,6 +1105,7 @@ struct ComposerBar: View {
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
         text = ""
+        cursorUTF16 = nil
         quotedText = nil
         attachments = []
         speechBase = ""

@@ -190,8 +190,8 @@ struct MentionSuggestionPanel: View {
                         } else {
                             ForEach(filteredAgents) { agent in
                                 let label = agent.name.isEmpty ? agent.agentType : agent.name
-                                mentionRow(
-                                    icon: "sparkles",
+                                agentMentionRow(
+                                    agentType: agent.agentType,
                                     title: label,
                                     subtitle: agent.description ?? agent.agentType
                                 ) {
@@ -274,6 +274,31 @@ struct MentionSuggestionPanel: View {
                 .stroke(palette.borderStrong, lineWidth: 0.7)
         )
         .shadow(color: .black.opacity(0.25), radius: 12, y: -4)
+    }
+
+    private func agentMentionRow(agentType: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                DesktopAgentIcon(agent: agentType, size: 15)
+                    .foregroundStyle(palette.text)
+                    .frame(width: 20)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CodegButtonStyle())
     }
 
     private func mentionRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {

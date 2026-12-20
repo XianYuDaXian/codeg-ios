@@ -8,7 +8,7 @@ struct PastedPayload {
     let mimeType: String?
 }
 
-/// Auto-growing UITextView wrapper supporting native iOS 15+ image & file pasting directly inside the input box.
+/// Auto-growing UITextView wrapper supporting inline mention tokens, Chinese IME, and image/file pasting.
 struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
@@ -17,8 +17,12 @@ struct PasteableTextView: UIViewRepresentable {
     var textColor: UIColor
     var placeholderColor: UIColor
     var tintColor: UIColor
+    var isDark: Bool = true
     var dimmedSuffixCount: Int = 0
     var highlightCharIndex: Int? = nil
+    var desiredCursorUTF16: Int? = nil
+    var desiredCursorNonce: Int = 0
+    var onCursorChange: ((Int) -> Void)? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -28,9 +32,12 @@ struct PasteableTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> CodegComposerTextView {
         let tv = CodegComposerTextView()
         tv.backgroundColor = .clear
-        tv.font = UIFont.systemFont(ofSize: 15.5)
+        tv.baseFont = UIFont.systemFont(ofSize: 15.5)
+        tv.font = tv.baseFont
+        tv.baseTextColor = textColor
         tv.textColor = textColor
         tv.tintColor = tintColor
+        tv.isDarkTheme = isDark
         tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
         tv.textContainer.lineFragmentPadding = 4
         tv.isScrollEnabled = true
@@ -42,75 +49,88 @@ struct PasteableTextView: UIViewRepresentable {
         }
         tv.placeholderText = placeholder
         tv.placeholderColor = placeholderColor
+        tv.resetTypingAttributes()
         return tv
     }
 
     func updateUIView(_ uiView: CodegComposerTextView, context: Context) {
         context.coordinator.parent = self
         uiView.tintColor = tintColor
+        uiView.baseTextColor = textColor
+        uiView.isDarkTheme = isDark
         uiView.placeholderText = placeholder
         uiView.placeholderColor = placeholderColor
-        let needsStyledRender = dimmedSuffixCount > 0 || highlightCharIndex != nil
-        if needsStyledRender {
-            let nsText = text as NSString
-            let totalChars = text.count
-            let clampedDim = min(max(0, dimmedSuffixCount), totalChars)
-            let committedCharEnd = max(0, totalChars - clampedDim)
-            let baseFont = uiView.font ?? UIFont.systemFont(ofSize: 15.5)
-            let attr = NSMutableAttributedString(
-                string: text,
-                attributes: [
-                    .font: baseFont,
-                    .foregroundColor: textColor,
-                ]
-            )
-            if clampedDim > 0, committedCharEnd < totalChars {
-                let startIdx = text.index(text.startIndex, offsetBy: committedCharEnd)
-                let dimRange = NSRange(startIdx..<text.endIndex, in: text)
-                if dimRange.location != NSNotFound && dimRange.length > 0 {
-                    attr.addAttribute(.foregroundColor, value: textColor.withAlphaComponent(0.42), range: dimRange)
+
+        if text.isEmpty && uiView.attributedText.length > 0 {
+            uiView.unmarkText()
+        }
+
+        if uiView.markedTextRange == nil {
+            let currentRaw = uiView.serializedText()
+            let styleKey = CodegComposerTextView.RenderStyle(dark: isDark, text: textColor, tint: tintColor,
+                dimmed: dimmedSuffixCount, highlight: highlightCharIndex)
+            let hasExplicitCursor = desiredCursorNonce != uiView.lastAppliedCursorNonce
+            let needsRebuild = currentRaw != text
+                || styleKey != uiView.lastRenderedStyleKey
+                || MentionAttributedCodec.hasUnconvertedMention(in: uiView.attributedText)
+
+            if needsRebuild {
+                let targetRawCursor: Int
+                if hasExplicitCursor, let requested = desiredCursorUTF16 {
+                    targetRawCursor = requested
+                    uiView.lastAppliedCursorNonce = desiredCursorNonce
+                } else {
+                    let prevRawLoc = MentionAttributedCodec.rawUTF16Offset(
+                        forDisplayOffset: uiView.selectedRange.location,
+                        in: uiView.attributedText
+                    )
+                    let oldRawLen = (currentRaw as NSString).length
+                    let newRawLen = (text as NSString).length
+                    if currentRaw != text && prevRawLoc == oldRawLen {
+                        targetRawCursor = newRawLen
+                    } else {
+                        targetRawCursor = min(prevRawLoc, newRawLen)
+                    }
                 }
-            }
-            if let hi = highlightCharIndex, hi >= 0, hi < totalChars {
-                let startIdx = text.index(text.startIndex, offsetBy: max(0, hi - 1))
-                let endIdx = text.index(text.startIndex, offsetBy: min(totalChars, hi + 1))
-                let hiRange = NSRange(startIdx..<endIdx, in: text)
-                if hiRange.location != NSNotFound && hiRange.length > 0 {
-                    attr.addAttribute(.foregroundColor, value: tintColor, range: hiRange)
-                }
-            }
-            let prevSelected = uiView.selectedRange
-            uiView.attributedText = attr
-            if prevSelected.location <= nsText.length {
-                uiView.selectedRange = NSRange(location: min(prevSelected.location, nsText.length), length: 0)
-            }
-            uiView.typingAttributes = [
-                .font: baseFont,
-                .foregroundColor: textColor,
-            ]
-            uiView.wasStyledAttributed = true
-            uiView.updatePlaceholderVisibility()
-            context.coordinator.recalcHeight(uiView)
-        } else {
-            if uiView.wasStyledAttributed || uiView.text != text {
-                let prevSelected = uiView.selectedRange
-                uiView.wasStyledAttributed = false
-                uiView.textColor = textColor
-                uiView.text = text
-                let len = (text as NSString).length
-                if prevSelected.location <= len {
-                    uiView.selectedRange = NSRange(location: prevSelected.location, length: 0)
-                }
-                uiView.typingAttributes = [
-                    .font: uiView.font ?? UIFont.systemFont(ofSize: 15.5),
-                    .foregroundColor: textColor,
-                ]
+
+                let attr = MentionAttributedCodec.buildAttributedString(
+                    from: text,
+                    font: uiView.baseFont,
+                    textColor: textColor,
+                    isDark: isDark,
+                    maxAttachmentWidth: uiView.maxMentionChipWidth(),
+                    dimmedSuffixCount: dimmedSuffixCount,
+                    highlightCharIndex: highlightCharIndex,
+                    tintColor: tintColor
+                )
+                let newDisplayCursor = min(
+                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: targetRawCursor, in: text),
+                    attr.length
+                )
+
+                uiView.isProgrammaticUpdate = true
+                uiView.attributedText = attr
+                uiView.selectedRange = NSRange(location: newDisplayCursor, length: 0)
+                uiView.resetTypingAttributes()
+                uiView.lastRenderedStyleKey = styleKey
+                uiView.isProgrammaticUpdate = false
                 uiView.updatePlaceholderVisibility()
+                context.coordinator.lastReportedCursor = targetRawCursor
                 context.coordinator.recalcHeight(uiView)
-            } else {
-                uiView.textColor = textColor
+            } else if hasExplicitCursor, let requested = desiredCursorUTF16 {
+                uiView.lastAppliedCursorNonce = desiredCursorNonce
+                let newDisplayCursor = min(
+                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: requested, in: text),
+                    uiView.attributedText.length
+                )
+                uiView.isProgrammaticUpdate = true
+                uiView.selectedRange = NSRange(location: newDisplayCursor, length: 0)
+                uiView.resetTypingAttributes()
+                uiView.isProgrammaticUpdate = false
+                context.coordinator.lastReportedCursor = requested
             }
         }
+
         if isFocused, !uiView.isFirstResponder {
             DispatchQueue.main.async { uiView.becomeFirstResponder() }
         } else if !isFocused, uiView.isFirstResponder {
@@ -120,6 +140,7 @@ struct PasteableTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: PasteableTextView
+        var lastReportedCursor: Int = -1
 
         init(_ parent: PasteableTextView) {
             self.parent = parent
@@ -138,9 +159,69 @@ struct PasteableTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            parent.text = textView.text ?? ""
-            (textView as? CodegComposerTextView)?.updatePlaceholderVisibility()
-            recalcHeight(textView)
+            guard let tv = textView as? CodegComposerTextView, !tv.isProgrammaticUpdate else { return }
+            tv.updatePlaceholderVisibility()
+
+            if tv.markedTextRange != nil {
+                // Keep IME marked text intact while still updating binding & height.
+                parent.text = tv.serializedText()
+                recalcHeight(tv)
+                return
+            }
+
+            if MentionAttributedCodec.hasUnconvertedMention(in: tv.attributedText) {
+                let raw = tv.serializedText()
+                let rawCursor = MentionAttributedCodec.rawUTF16Offset(
+                    forDisplayOffset: tv.selectedRange.location,
+                    in: tv.attributedText
+                )
+                let attr = MentionAttributedCodec.buildAttributedString(
+                    from: raw,
+                    font: tv.baseFont,
+                    textColor: tv.baseTextColor,
+                    isDark: tv.isDarkTheme,
+                    maxAttachmentWidth: tv.maxMentionChipWidth(),
+                    dimmedSuffixCount: parent.dimmedSuffixCount,
+                    highlightCharIndex: parent.highlightCharIndex,
+                    tintColor: tv.tintColor
+                )
+                let displayCursor = min(
+                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: rawCursor, in: raw),
+                    attr.length
+                )
+                tv.isProgrammaticUpdate = true
+                tv.attributedText = attr
+                tv.selectedRange = NSRange(location: displayCursor, length: 0)
+                tv.resetTypingAttributes()
+                tv.isProgrammaticUpdate = false
+                tv.updatePlaceholderVisibility()
+            } else {
+                tv.resetTypingAttributes()
+            }
+
+            parent.text = tv.serializedText()
+            reportCursor(tv)
+            recalcHeight(tv)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let tv = textView as? CodegComposerTextView, !tv.isProgrammaticUpdate else { return }
+            guard tv.markedTextRange == nil else { return }
+            tv.resetTypingAttributes()
+            reportCursor(tv)
+        }
+
+        private func reportCursor(_ tv: CodegComposerTextView) {
+            let rawCursor = MentionAttributedCodec.rawUTF16Offset(
+                forDisplayOffset: tv.selectedRange.location,
+                in: tv.attributedText
+            )
+            guard rawCursor != lastReportedCursor else { return }
+            lastReportedCursor = rawCursor
+            DispatchQueue.main.async {
+                guard self.lastReportedCursor == rawCursor else { return }
+                self.parent.onCursorChange?(rawCursor)
+            }
         }
 
         func recalcHeight(_ textView: UITextView) {
@@ -161,7 +242,19 @@ struct PasteableTextView: UIViewRepresentable {
 
 final class CodegComposerTextView: UITextView {
     var onPastePayloads: (([PastedPayload]) -> Void)?
-    var wasStyledAttributed = false
+    var baseFont: UIFont = UIFont.systemFont(ofSize: 15.5)
+    var baseTextColor: UIColor = .label
+    var isDarkTheme: Bool = true
+    var lastAppliedCursorNonce: Int = 0
+    struct RenderStyle: Equatable {
+        let dark: Bool
+        let text: UIColor
+        let tint: UIColor
+        let dimmed: Int
+        let highlight: Int?
+    }
+    var lastRenderedStyleKey: RenderStyle?
+    var isProgrammaticUpdate = false
 
     private let placeholderLabel: UILabel = {
         let label = UILabel()
@@ -201,8 +294,62 @@ final class CodegComposerTextView: UITextView {
         ])
     }
 
+    func resetTypingAttributes() {
+        typingAttributes = [
+            .font: baseFont,
+            .foregroundColor: baseTextColor,
+        ]
+    }
+
     func updatePlaceholderVisibility() {
-        placeholderLabel.isHidden = !(text ?? "").isEmpty
+        placeholderLabel.isHidden = attributedText.length > 0
+    }
+
+    func serializedText() -> String {
+        MentionAttributedCodec.serialize(attributedText)
+    }
+
+    func serializedSelection() -> String? {
+        guard selectedRange.length > 0,
+              selectedRange.location + selectedRange.length <= attributedText.length else {
+            return nil
+        }
+        let slice = attributedText.attributedSubstring(from: selectedRange)
+        return MentionAttributedCodec.serialize(slice)
+    }
+
+    func maxMentionChipWidth() -> CGFloat {
+        let usable = bounds.width > 60
+            ? bounds.width - textContainerInset.left - textContainerInset.right - textContainer.lineFragmentPadding * 2 - 8
+            : 260
+        return max(110, usable)
+    }
+
+    override func copy(_ sender: Any?) {
+        if let raw = serializedSelection() {
+            UIPasteboard.general.string = raw
+            return
+        }
+        super.copy(sender)
+    }
+
+    override func cut(_ sender: Any?) {
+        guard let raw = serializedSelection() else {
+            super.cut(sender)
+            return
+        }
+        UIPasteboard.general.string = raw
+        if let textRange = selectedTextRange {
+            replace(textRange, withText: "")
+        } else {
+            let loc = selectedRange.location
+            let mutable = NSMutableAttributedString(attributedString: attributedText)
+            mutable.deleteCharacters(in: selectedRange)
+            attributedText = mutable
+            selectedRange = NSRange(location: loc, length: 0)
+            resetTypingAttributes()
+            delegate?.textViewDidChange?(self)
+        }
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {

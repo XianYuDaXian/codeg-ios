@@ -244,18 +244,16 @@ final class AppModel: ObservableObject {
     private let store = ServerStore()
     private let voice = VoiceController()
     private let keepAlive = BackgroundKeepAlive()
-    private var liveCount = 0
-    private var testingIsland = false
 
     func setLabActive(_ active: Bool) {
-        testingIsland = active
-        keepAlive.setActiveTaskCount(liveCount + (active ? 1 : 0))
+        keepAlive.setLabActive(active)
     }
     private let openRelay: ActivityOpenRelay
     private let activity: ActivityCoordinator
     private var client: CodegClient? {
         didSet {
             activeChatSession = nil
+            keepAlive.endTurn(reason: "client_reset")
             setWorkspaceSyncEnabled(workspaceSyncEnabled)
         }
     }
@@ -337,8 +335,7 @@ final class AppModel: ObservableObject {
         }
         activity.onActiveCountChanged = { [weak self] count in
             guard let self else { return }
-            self.liveCount = count
-            self.keepAlive.setActiveTaskCount(count + (self.testingIsland ? 1 : 0))
+            self.keepAlive.setActivityCount(count)
         }
         activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
             self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
@@ -803,6 +800,7 @@ final class AppModel: ObservableObject {
         if activeChatSession?.conversationId == id {
             activeChatSession?.stop()
             activeChatSession = nil
+            keepAlive.endTurn(reason: "conversation_deleted")
             if let activeServerId { activity.selectActivity(serverId: activeServerId, sessionId: nil) }
         }
     }
@@ -1181,8 +1179,27 @@ final class AppModel: ObservableObject {
             }
             self.activityUpdate(signal)
         }
-        session.onTurnStartedChanged = { [weak self] convId, ms in
-            self?.saveTurnStartedAtMs(ms, conversationId: convId)
+        session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
+            guard let self, let session, self.activeServerId == server.id else { return }
+            self.saveTurnStartedAtMs(ms, conversationId: convId)
+            guard self.activeChatSession === session else { return }
+            if ms != nil {
+                let key = "chat:\(ObjectIdentifier(session).hashValue):\(session.turnEpoch)"
+                self.keepAlive.beginTurn(key: key)
+            } else if self.activity.hasPendingUpdates {
+                self.keepAlive.endTurn { [weak self] in
+                    await self?.activity.flushPendingUpdates()
+                }
+            } else {
+                self.keepAlive.endTurn()
+            }
+        }
+        session.onStopped = { [weak self, weak session] in
+            guard let self, let session, self.activeChatSession === session else { return }
+            self.keepAlive.endTurn(reason: "session_stop")
+        }
+        if activeChatSession !== session {
+            keepAlive.endTurn(reason: "session_switched")
         }
         activeChatSession = session
         return session

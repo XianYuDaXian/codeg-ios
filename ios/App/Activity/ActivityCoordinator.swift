@@ -21,6 +21,7 @@ final class ActivityCoordinator {
     private var credentials: ServerCredentials?
     private var observers: [NSObjectProtocol] = []
     private var chain: Task<Void, Never>?
+    private var chainToken: UInt64 = 0
     private var generation = 0
     private var syncing = false
     private var askedNotificationAuth = false
@@ -126,8 +127,15 @@ final class ActivityCoordinator {
         }
     }
 
+    var hasPendingUpdates: Bool { chain != nil }
+
+    func flushPendingUpdates() async {
+        await chain?.value
+    }
+
     func reset() {
         generation += 1
+        chainToken &+= 1
         chain?.cancel()
         chain = nil
         credentials = nil
@@ -218,10 +226,15 @@ final class ActivityCoordinator {
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
         let previous = chain
         let captured = generation
+        chainToken &+= 1
+        let myToken = chainToken
         let next = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, self.generation == captured, !Task.isCancelled else { return }
             await operation()
+            if self.chainToken == myToken {
+                self.chain = nil
+            }
         }
         chain = next
     }
@@ -422,7 +435,11 @@ final class ActivityCoordinator {
             }
         }
 
-        notifyActiveCount()
+        defer {
+            if generation == gen {
+                notifyActiveCount()
+            }
+        }
         guard generation == gen, wantsAlert else {
             return
         }
@@ -495,8 +512,15 @@ final class ActivityCoordinator {
         )
     }
 
+    static func isActiveForKeepAlive(submitted: String?, observed: String) -> Bool {
+        // ActivityKit may keep reporting an older frame after a rejected background update.
+        !CodegActivityState.isTerminal(submitted ?? observed)
+    }
+
     private func notifyActiveCount() {
-        let active = activities.values.filter { !CodegActivityState.isTerminal($0.content.state.activityState) }.count
+        let active = activities.filter { key, activity in
+            Self.isActiveForKeepAlive(submitted: known[key]?.state, observed: activity.content.state.activityState)
+        }.count
         onActiveCountChanged?(active)
     }
 

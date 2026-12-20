@@ -1154,7 +1154,12 @@ private struct QueuedFollowupStrip: View {
                         if imgCount > 0 { return "[\(imgCount) 张图片]" }
                         return "[\(item.attachments.count) 个附件]"
                     }()
-                    Text(summary)
+                    MentionInlineText(
+                        text: summary,
+                        fontSize: 12,
+                        textColor: palette.text,
+                        isDark: palette.appearance != .paper
+                    )
                         .font(CodegTheme.caption)
                         .foregroundStyle(palette.text)
                         .lineLimit(1)

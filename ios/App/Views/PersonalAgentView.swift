@@ -1965,7 +1965,12 @@ private struct PATimelineRowView: View {
                 quoteHeaderPreview(quotedRow)
             }
             ZStack(alignment: .bottomLeading) {
-                Text(effectiveBody.isEmpty ? "[附件]" : effectiveBody)
+                MentionInlineText(
+                    text: effectiveBody.isEmpty ? "[附件]" : effectiveBody,
+                    fontSize: 15.5,
+                    textColor: palette.userBubbleText,
+                    isDark: palette.appearance != .paper
+                )
                     .font(CodegTheme.body)
                     .foregroundStyle(palette.userBubbleText)
                     .padding(.horizontal, 15)
@@ -2564,6 +2569,7 @@ private struct PersonalAgentComposerBar: View {
                     textColor: UIColor(palette.text),
                     placeholderColor: UIColor(palette.textTertiary),
                     tintColor: UIColor(palette.accent),
+                    isDark: palette.appearance != .paper,
                     dimmedSuffixCount: activeDimmedSuffixCount,
                     highlightCharIndex: morphHighlightIndex,
                     onPastePayloads: { payloads in

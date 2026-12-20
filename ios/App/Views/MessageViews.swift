@@ -1208,7 +1208,12 @@ struct UserBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 48)
-            Text(text)
+            MentionInlineText(
+                text: text,
+                fontSize: 15.5,
+                textColor: palette.userBubbleText,
+                isDark: palette.appearance != .paper
+            )
                 .font(CodegTheme.body)
                 .lineLimit(isCollapsible && !expanded ? 8 : nil)
                 .truncationMode(.tail)

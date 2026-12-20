@@ -158,6 +158,7 @@ final class ChatSession: ObservableObject {
     var onConversationStatusChanged: ((Int, String) -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
     var onTurnStartedChanged: ((Int?, Int64?) -> Void)?
+    var onStopped: (() -> Void)?
 
     private let client: CodegClient
     private let serverId: UUID
@@ -178,6 +179,7 @@ final class ChatSession: ObservableObject {
     private var workspaceSyncTask: Task<Void, Never>?
     private var reconcileTerminalSnapshot = false
     @Published private(set) var turnStartedAtMs: Int64?
+    private(set) var turnEpoch: UInt64 = 0
 
     var isConnected: Bool {
         if case .connected = phase { return true }
@@ -529,9 +531,26 @@ final class ChatSession: ObservableObject {
         optimisticUserText = optimistic
         isPrompting = true
         let startMs = Int64(Date().timeIntervalSince1970 * 1000)
+        turnEpoch &+= 1
+        let sendingEpoch = turnEpoch
         turnStartedAtMs = startMs
         onTurnStartedChanged?(conversationId, startMs)
         errorMessage = nil
+
+        var announced = false
+        func finishUnsentTurn(cancelled: Bool) {
+            guard turnEpoch == sendingEpoch, turnStartedAtMs != nil else { return }
+            if announced {
+                emitActivity(state: cancelled ? CodegActivityState.cancelled : CodegActivityState.failed,
+                             turnId: nil, phaseLabel: cancelled ? "已取消" : "发送失败", summaryText: "", forceRefresh: true)
+            }
+            isPrompting = false
+            pendingUserText = nil
+            pendingUserImages = []
+            optimisticUserText = nil
+            turnStartedAtMs = nil
+            onTurnStartedChanged?(conversationId, nil)
+        }
 
         do {
             if case .closed = phase {
@@ -550,6 +569,7 @@ final class ChatSession: ObservableObject {
                         if title == nil {
                             title = shown.isEmpty ? folderName : String(shown.prefix(36))
                         }
+                        onTurnStartedChanged?(conversationId, startMs)
                         onConversationChanged?()
                     } else {
                         let created = try await client.createChatConversation(agentType: agentType)
@@ -559,19 +579,18 @@ final class ChatSession: ObservableObject {
                         folderPath = Self.workingDirectory(created.folder.path)
                         workingDir = folderPath
                         if title == nil { title = created.folder.name }
+                        onTurnStartedChanged?(conversationId, startMs)
                         onConversationChanged?()
                     }
                 }
                 await connectIfNeeded()
             }
             guard let cid = connectionIdValue else {
-                isPrompting = false
-                pendingUserText = nil
-                pendingUserImages = []
-                optimisticUserText = nil
+                finishUnsentTurn(cancelled: false)
                 if errorMessage == nil { errorMessage = "尚未连接到代理" }
                 return
             }
+            announced = true
             emitActivity(
                 state: CodegActivityState.running,
                 turnId: nil,
@@ -588,12 +607,11 @@ final class ChatSession: ObservableObject {
                 clientMessageId: UUID().uuidString
             )
         } catch is CancellationError {
+            finishUnsentTurn(cancelled: true)
             return
         } catch {
-            isPrompting = false
-            pendingUserText = nil
-            pendingUserImages = []
-            optimisticUserText = nil
+            guard turnEpoch == sendingEpoch else { return }
+            finishUnsentTurn(cancelled: false)
             errorMessage = readable(error)
         }
     }
@@ -1165,6 +1183,7 @@ final class ChatSession: ObservableObject {
         }
         socket = nil
         phase = .idle
+        onStopped?()
     }
 
     // MARK: - Connect
@@ -1380,6 +1399,7 @@ final class ChatSession: ObservableObject {
         syncLiveSubagentsFromBlocks()
         if isPrompting {
             completedSummary = nil
+            let hadTurnStart = turnStartedAtMs != nil
             if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
                 turnStartedAtMs = TurnClock.resolve(previous: turnStartedAtMs, incoming: snapStart,
                                                     now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -1397,6 +1417,9 @@ final class ChatSession: ObservableObject {
                 if turnStartedAtMs == nil {
                     turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                 }
+            }
+            if !hadTurnStart && turnStartedAtMs != nil {
+                turnEpoch &+= 1
             }
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
             emitActivity(
@@ -1435,6 +1458,11 @@ final class ChatSession: ObservableObject {
             phase = .closed
             errorMessage = "连接已断开"
             isPrompting = false
+            if turnStartedAtMs != nil {
+                emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
+            }
+            turnStartedAtMs = nil
+            onTurnStartedChanged?(conversationId, nil)
             finalizeRunningInlineSubagents(status: "cancelled")
         case "lagged", "server_shutdown":
             if socket?.state == .open {
@@ -1651,19 +1679,32 @@ final class ChatSession: ObservableObject {
                 pendingUserImages = imgs
             }
         case .error(let message, let code):
-            if isCompacting { isPrompting = false }
+            let endedCompaction = isCompacting
+            if endedCompaction { isPrompting = false }
             errorMessage = message
             if code != nil {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "发生错误", summaryText: message, forceRefresh: true)
             }
+            if endedCompaction || code != nil, turnStartedAtMs != nil {
+                turnStartedAtMs = nil
+                onTurnStartedChanged?(conversationId, nil)
+            }
         case .statusChanged(let status):
-            if isCompacting && ["error", "idle", "closed", "ready"].contains(status) { isPrompting = false }
+            let endedCompaction = isCompacting && ["error", "idle", "closed", "ready"].contains(status)
+            if endedCompaction { isPrompting = false }
             if status == "prompting" {
                 if !isPrompting { promptSuggestion = nil; completedSummary = nil }
                 isPrompting = true
                 emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
             } else if status == "error" {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接出错", summaryText: errorMessage ?? "连接已中断", forceRefresh: true)
+                if turnStartedAtMs != nil {
+                    turnStartedAtMs = nil
+                    onTurnStartedChanged?(conversationId, nil)
+                }
+            } else if endedCompaction || status == "closed", turnStartedAtMs != nil {
+                turnStartedAtMs = nil
+                onTurnStartedChanged?(conversationId, nil)
             }
         case .planUpdate(let entries):
             replacePlan(entries)
@@ -2208,6 +2249,7 @@ final class ChatSession: ObservableObject {
             ?? folderName
             ?? "新对话"
         if !CodegActivityState.isTerminal(state), turnStartedAtMs == nil {
+            turnEpoch &+= 1
             turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
         }

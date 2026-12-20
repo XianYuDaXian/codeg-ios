@@ -2,73 +2,46 @@ import AVFoundation
 import Foundation
 import UIKit
 
-/// On-demand background keep-alive for sideloaded / TrollStore / jailbroken devices.
-///
-/// Activates a silent, non-interrupting audio keep-alive + `UIApplication.beginBackgroundTask`
-/// ONLY while an agent turn is actively running/waiting AND the user enabled keep-alive.
-/// Automatically releases as soon as all turns finish so battery stays low.
 @MainActor
-final class BackgroundKeepAlive {
-    static let storageKey = "codeg.ios.bgKeepAliveEnabled"
+protocol BackgroundTaskRuntime {
+    var backgroundTimeRemaining: TimeInterval { get }
+    func beginBackgroundTask(withName taskName: String?, expirationHandler handler: (() -> Void)?) -> UIBackgroundTaskIdentifier
+    func endBackgroundTask(_ identifier: UIBackgroundTaskIdentifier)
+}
 
-    var isEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(isEnabled, forKey: Self.storageKey)
-            reconcile()
-        }
+@MainActor
+struct UIKitBackgroundTaskRuntime: BackgroundTaskRuntime {
+    var backgroundTimeRemaining: TimeInterval {
+        UIApplication.shared.backgroundTimeRemaining
     }
 
-    private(set) var isRunning = false
-    private var activeTaskCount = 0
-    private var suspendedForAudio = false
-    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    func beginBackgroundTask(
+        withName taskName: String?,
+        expirationHandler handler: (() -> Void)?
+    ) -> UIBackgroundTaskIdentifier {
+        UIApplication.shared.beginBackgroundTask(withName: taskName, expirationHandler: handler)
+    }
+
+    func endBackgroundTask(_ identifier: UIBackgroundTaskIdentifier) {
+        UIApplication.shared.endBackgroundTask(identifier)
+    }
+}
+
+@MainActor
+protocol BackgroundAudioDriver: AnyObject {
+    func start(onFailure: @escaping @MainActor () -> Void)
+    func stop()
+}
+
+@MainActor
+final class SilentAVAudioDriver: BackgroundAudioDriver {
     private var player: AVAudioPlayer?
+    private var generation: UInt64 = 0
     private let audioQueue = CodegAudioHardwareQueue.shared
 
-    init() {
-        if UserDefaults.standard.object(forKey: Self.storageKey) == nil {
-            self.isEnabled = true
-        } else {
-            self.isEnabled = UserDefaults.standard.bool(forKey: Self.storageKey)
-        }
-    }
-
-    func setActiveTaskCount(_ count: Int) {
-        activeTaskCount = max(0, count)
-        reconcile()
-    }
-
-    /// Temporarily yield audio session while recording or playing TTS.
-    func setAudioSuspended(_ suspended: Bool) {
-        suspendedForAudio = suspended
-        reconcile()
-    }
-
-    func stop() {
-        activeTaskCount = 0
-        stopInternal()
-    }
-
-    private func reconcile() {
-        let shouldRun = isEnabled && activeTaskCount > 0 && !suspendedForAudio
-        ClientLog.shared.record("background", "keepAlive=\(shouldRun) tasks=\(activeTaskCount) audio=\(suspendedForAudio)")
-        if shouldRun {
-            startInternal()
-        } else {
-            stopInternal()
-        }
-    }
-
-    private func startInternal() {
-        if bgTaskId == .invalid {
-            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "CodegAgentKeepAlive") { [weak self] in
-                Task { @MainActor in
-                    self?.endBackgroundTaskOnly()
-                }
-            }
-        }
-        guard !isRunning else { return }
-        isRunning = true
+    func start(onFailure: @escaping @MainActor () -> Void) {
+        generation &+= 1
+        let captured = generation
         let wav = Self.silentWavData()
         audioQueue.async { [weak self] in
             do {
@@ -81,41 +54,30 @@ final class BackgroundKeepAlive {
                 audioPlayer.prepareToPlay()
                 let ok = audioPlayer.play()
                 DispatchQueue.main.async {
-                    guard let self else {
+                    guard let self, self.generation == captured, ok else {
                         audioPlayer.stop()
+                        if let self, self.generation == captured { onFailure() }
                         return
                     }
-                    if ok && self.isRunning {
-                        self.player = audioPlayer
-                    } else {
-                        audioPlayer.stop()
-                        self.isRunning = false
-                    }
+                    self.player = audioPlayer
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.isRunning = false
+                    guard let self, self.generation == captured else { return }
+                    onFailure()
                 }
             }
         }
     }
 
-    private func stopInternal() {
+    func stop() {
+        generation &+= 1
         let existing = player
         player = nil
-        isRunning = false
         if let existing {
             audioQueue.async {
                 existing.stop()
             }
-        }
-        endBackgroundTaskOnly()
-    }
-
-    private func endBackgroundTaskOnly() {
-        if bgTaskId != .invalid {
-            UIApplication.shared.endBackgroundTask(bgTaskId)
-            bgTaskId = .invalid
         }
     }
 
@@ -145,5 +107,318 @@ final class BackgroundKeepAlive {
         data.append(contentsOf: withUnsafeBytes(of: dataSize.littleEndian) { Array($0) })
         data.append(Data(count: Int(dataSize)))
         return data
+    }
+}
+
+/// On-demand background execution & keep-alive for sideloaded / TrollStore / jailbroken devices.
+///
+/// Decouples UIKit finite background execution time (`beginBackgroundTask`) from silent audio keep-alive:
+/// - Requests finite UIKit background time immediately when a turn or lab session starts, independent of
+///   audio suspension (recording/TTS) and independent of whether ActivityKit succeeds.
+/// - Deduplicates per turn / active period, never holds overlapping assertions, and stops re-requesting
+///   after system expiry until a genuinely new turn or active period begins.
+/// - Optionally holds the assertion across a bounded terminal-state publish drain before releasing.
+@MainActor
+final class BackgroundKeepAlive {
+    static let storageKey = "codeg.ios.bgKeepAliveEnabled"
+
+    private let defaults: UserDefaults
+    private let runtime: any BackgroundTaskRuntime
+    private let audio: any BackgroundAudioDriver
+    private let log: (String, String) -> Void
+    private let terminalGraceNanoseconds: UInt64
+
+    var isEnabled: Bool {
+        didSet {
+            defaults.set(isEnabled, forKey: Self.storageKey)
+            guard isEnabled != oldValue else { return }
+            reconcile(reason: isEnabled ? "enabled" : "disabled")
+        }
+    }
+
+    private(set) var isRunning = false
+    private var activeTurnKey: String?
+    private var activeActivityCount = 0
+    private var isLabActive = false
+    private var suspendedForAudio = false
+
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var activeAssertionToken: UInt64 = 0
+    private var nextAssertionToken: UInt64 = 0
+    private var inActivePeriod = false
+    private var expiredInCurrentPeriod = false
+    private var lastGrantedTurnKey: String?
+
+    private var pendingReleaseTask: Task<Void, Never>?
+    private var releaseGeneration: UInt64 = 0
+    private var isProtectingTerminalPublish = false
+
+    var hasActiveBackgroundTask: Bool { bgTaskId != .invalid }
+    var hasActiveWork: Bool { activeTurnKey != nil || activeActivityCount > 0 || isLabActive }
+
+    init(
+        defaults: UserDefaults = .standard,
+        runtime: (any BackgroundTaskRuntime)? = nil,
+        audio: (any BackgroundAudioDriver)? = nil,
+        terminalGraceNanoseconds: UInt64 = 2_000_000_000,
+        log: ((String, String) -> Void)? = nil
+    ) {
+        self.defaults = defaults
+        self.runtime = runtime ?? UIKitBackgroundTaskRuntime()
+        self.audio = audio ?? SilentAVAudioDriver()
+        self.terminalGraceNanoseconds = terminalGraceNanoseconds
+        self.log = log ?? { ClientLog.shared.record($0, $1) }
+        if defaults.object(forKey: Self.storageKey) == nil {
+            self.isEnabled = true
+        } else {
+            self.isEnabled = defaults.bool(forKey: Self.storageKey)
+        }
+    }
+
+    /// Formats `UIApplication.backgroundTimeRemaining` safely without trapping on foreground sentinel values.
+    static func formatRemaining(_ seconds: TimeInterval) -> String {
+        if seconds.isNaN { return "unknown" }
+        if !seconds.isFinite || seconds >= 86_400 { return "unlimited" }
+        return String(format: "%.1fs", max(0, seconds))
+    }
+
+    /// Starts or deduplicates background execution for an active chat turn (including drafts without a conversation ID).
+    func beginTurn(key: String, reason: String = "turn_start") {
+        if activeTurnKey == key { return }
+        cancelPendingRelease()
+        let isFreshTurn = key != lastGrantedTurnKey
+        activeTurnKey = key
+        if isFreshTurn {
+            expiredInCurrentPeriod = false
+        }
+        reconcile(reason: reason)
+    }
+
+    /// Ends the active chat turn. Pass `drain` when a terminal Live Activity / notification publish was just enqueued.
+    func endTurn(reason: String = "turn_end", drain: (@MainActor () async -> Void)? = nil) {
+        guard activeTurnKey != nil else { return }
+        activeTurnKey = nil
+        if !hasActiveWork, isEnabled, bgTaskId != .invalid, let drain {
+            reconcileAudio()
+            scheduleTerminalRelease(reason: reason, drain: drain)
+            return
+        }
+        reconcile(reason: reason)
+    }
+
+    /// Updates the count of non-terminal Live Activities tracked by `ActivityCoordinator`.
+    func setActivityCount(_ count: Int) {
+        let clamped = max(0, count)
+        guard clamped != activeActivityCount else { return }
+        let becameActive = !hasActiveWork && clamped > 0
+        activeActivityCount = clamped
+        if becameActive {
+            cancelPendingRelease()
+            expiredInCurrentPeriod = false
+        }
+        reconcile(reason: clamped > 0 ? "activity_active" : "activity_idle")
+    }
+
+    /// Updates whether Island Lab is actively running a verification session.
+    func setLabActive(_ active: Bool) {
+        guard active != isLabActive else { return }
+        isLabActive = active
+        if active {
+            cancelPendingRelease()
+            expiredInCurrentPeriod = false
+        }
+        reconcile(reason: active ? "lab_start" : "lab_stop")
+    }
+
+    /// Temporarily yield silent audio session while recording or playing TTS.
+    /// Never ends or re-requests the UIKit finite background execution task.
+    func setAudioSuspended(_ suspended: Bool) {
+        guard suspended != suspendedForAudio else { return }
+        suspendedForAudio = suspended
+        reconcileAudio()
+    }
+
+    func stop(reason: String = "stop") {
+        activeTurnKey = nil
+        activeActivityCount = 0
+        isLabActive = false
+        cancelPendingRelease()
+        stopAudioIfRunning()
+        inActivePeriod = false
+        expiredInCurrentPeriod = false
+        lastGrantedTurnKey = nil
+        endBackgroundTaskIfActive(reason: reason)
+    }
+
+    private func reconcile(reason: String) {
+        if !isEnabled {
+            cancelPendingRelease()
+            stopAudioIfRunning()
+            endBackgroundTaskIfActive(reason: reason)
+            if !hasActiveWork {
+                inActivePeriod = false
+                expiredInCurrentPeriod = false
+                lastGrantedTurnKey = nil
+            }
+            return
+        }
+
+        if hasActiveWork {
+            cancelPendingRelease()
+            if !inActivePeriod {
+                inActivePeriod = true
+                expiredInCurrentPeriod = false
+            }
+            if bgTaskId == .invalid && !expiredInCurrentPeriod {
+                beginBackgroundTask(reason: reason)
+            }
+            reconcileAudio()
+        } else {
+            reconcileAudio()
+            if !isProtectingTerminalPublish {
+                inActivePeriod = false
+                expiredInCurrentPeriod = false
+                lastGrantedTurnKey = nil
+                endBackgroundTaskIfActive(reason: reason)
+            }
+        }
+    }
+
+    private func beginBackgroundTask(reason: String) {
+        guard bgTaskId == .invalid else { return }
+        nextAssertionToken &+= 1
+        let token = nextAssertionToken
+        activeAssertionToken = token
+
+        let id = runtime.beginBackgroundTask(withName: "CodegAgentKeepAlive") { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleExpiration(token: token)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    Task { @MainActor [weak self] in
+                        self?.handleExpiration(token: token)
+                    }
+                }
+            }
+        }
+
+        let remaining = Self.formatRemaining(runtime.backgroundTimeRemaining)
+        if id == .invalid {
+            if activeAssertionToken == token {
+                activeAssertionToken = 0
+            }
+            expiredInCurrentPeriod = true
+            log("background", "bgTask denied token=\(token) reason=\(reason) remaining=\(remaining)")
+            return
+        }
+
+        if activeAssertionToken != token {
+            runtime.endBackgroundTask(id)
+            return
+        }
+
+        bgTaskId = id
+        if let activeTurnKey {
+            lastGrantedTurnKey = activeTurnKey
+        }
+        log("background", "bgTask begin token=\(token) reason=\(reason) remaining=\(remaining)")
+    }
+
+    private func handleExpiration(token: UInt64) {
+        guard activeAssertionToken == token else { return }
+        let id = bgTaskId
+        bgTaskId = .invalid
+        activeAssertionToken = 0
+        expiredInCurrentPeriod = true
+        cancelPendingRelease()
+        let remaining = Self.formatRemaining(runtime.backgroundTimeRemaining)
+        log("background", "bgTask expired token=\(token) remaining=\(remaining)")
+        if id != .invalid {
+            runtime.endBackgroundTask(id)
+        }
+    }
+
+    private func endBackgroundTaskIfActive(reason: String) {
+        guard bgTaskId != .invalid else { return }
+        let id = bgTaskId
+        let token = activeAssertionToken
+        bgTaskId = .invalid
+        activeAssertionToken = 0
+        let remaining = Self.formatRemaining(runtime.backgroundTimeRemaining)
+        log("background", "bgTask end token=\(token) reason=\(reason) remaining=\(remaining)")
+        runtime.endBackgroundTask(id)
+    }
+
+    private func scheduleTerminalRelease(reason: String, drain: @escaping @MainActor () async -> Void) {
+        cancelPendingRelease()
+        isProtectingTerminalPublish = true
+        releaseGeneration &+= 1
+        let gen = releaseGeneration
+        let timeoutNs = terminalGraceNanoseconds
+
+        pendingReleaseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let waiter = Task { @MainActor in
+                await drain()
+            }
+            let timer = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled, let self, self.releaseGeneration == gen else { return }
+                waiter.cancel()
+                self.finishTerminalRelease(generation: gen, reason: "\(reason)_timeout")
+            }
+            await waiter.value
+            timer.cancel()
+            guard !Task.isCancelled, self.releaseGeneration == gen else { return }
+            self.finishTerminalRelease(generation: gen, reason: "\(reason)_published")
+        }
+    }
+
+    private func finishTerminalRelease(generation: UInt64, reason: String) {
+        guard releaseGeneration == generation else { return }
+        releaseGeneration &+= 1
+        pendingReleaseTask = nil
+        isProtectingTerminalPublish = false
+        guard !hasActiveWork else { return }
+        inActivePeriod = false
+        expiredInCurrentPeriod = false
+        lastGrantedTurnKey = nil
+        endBackgroundTaskIfActive(reason: reason)
+    }
+
+    private func cancelPendingRelease() {
+        if pendingReleaseTask != nil || isProtectingTerminalPublish {
+            releaseGeneration &+= 1
+            pendingReleaseTask?.cancel()
+            pendingReleaseTask = nil
+            isProtectingTerminalPublish = false
+        }
+    }
+
+    private func reconcileAudio() {
+        let shouldRunAudio = isEnabled && hasActiveWork && !suspendedForAudio
+        if shouldRunAudio {
+            startAudioIfNeeded()
+        } else {
+            stopAudioIfRunning()
+        }
+    }
+
+    private func startAudioIfNeeded() {
+        guard !isRunning else { return }
+        isRunning = true
+        log("background", "audioKeepAlive=true activities=\(activeActivityCount) turn=\(activeTurnKey != nil) lab=\(isLabActive)")
+        audio.start { [weak self] in
+            self?.isRunning = false
+        }
+    }
+
+    private func stopAudioIfRunning() {
+        guard isRunning else { return }
+        isRunning = false
+        log("background", "audioKeepAlive=false suspended=\(suspendedForAudio)")
+        audio.stop()
     }
 }
