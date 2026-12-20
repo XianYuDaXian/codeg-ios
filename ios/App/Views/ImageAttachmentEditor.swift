@@ -630,7 +630,7 @@ struct ImageAnnotationEditorSheet: View {
     }
 }
 
-private extension UIImage {
+extension UIImage {
     func normalizedOrientation() -> UIImage {
         if imageOrientation == .up { return self }
         let format = UIGraphicsImageRendererFormat()
