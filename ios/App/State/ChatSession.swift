@@ -155,6 +155,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var isForking: Bool = false
 
     var onConversationChanged: (() -> Void)?
+    var onConversationStatusChanged: ((Int, String) -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
     var onTurnStartedChanged: ((Int?, Int64?) -> Void)?
 
@@ -1566,6 +1567,9 @@ final class ChatSession: ObservableObject {
             clearTurnState()
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)
+            if let id = conversationId {
+                onConversationStatusChanged?(id, stopReason == "cancelled" ? "cancelled" : (stopReason == "end_turn" ? "completed" : "error"))
+            }
             let state: String
             let label: String
             if stopReason == "cancelled" {

@@ -415,36 +415,29 @@ struct ComposerBar: View {
                 .disabled(!session.isDraft)
 
                 if let thinking = activeThinkingLabel, !thinking.isEmpty {
-                    Button(action: onOpenModelConfig) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "brain.head.profile")
-                                .font(.system(size: 11))
-                            Text("思考：\(thinking)")
-                                .font(CodegTheme.caption.weight(.medium))
-                                .lineLimit(1)
+                    Menu {
+                        if let option = thinkingOption {
+                            configMenuItems(option)
                         }
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.accentSoft, in: Capsule())
+                    } label: {
+                        parameterChip(icon: "brain.head.profile", text: "思考：\(thinking)", accent: true)
                     }
                     .buttonStyle(CodegButtonStyle())
                 }
 
                 if let mode = activeModeLabel, !mode.isEmpty {
-                    Button(action: onOpenModelConfig) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "shield")
-                                .font(.system(size: 11))
-                            Text(mode)
-                                .font(CodegTheme.caption.weight(.medium))
-                                .lineLimit(1)
+                    Menu {
+                        if let modes = session.modes {
+                            ForEach(modes.availableModes) { item in
+                                Button {
+                                    Task { await session.setMode(item.id) }
+                                } label: {
+                                    Label(item.name, systemImage: item.id == modes.currentModeId ? "checkmark" : "circle")
+                                }
+                            }
                         }
-                        .foregroundStyle(palette.textSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                    } label: {
+                        parameterChip(icon: "shield", text: mode, accent: false)
                     }
                     .buttonStyle(CodegButtonStyle())
                 }
@@ -686,6 +679,36 @@ struct ComposerBar: View {
 
     private var activeFolderIcon: String {
         activeFolderLabel == "聊天模式" ? "sparkles" : "folder"
+    }
+
+    private var thinkingOption: SessionConfigOptionInfo? {
+        session.configOptions.first(where: \.isThinkingOption)
+            ?? model.agentOptionsByType[session.agentType]?.configOptions.first(where: \.isThinkingOption)
+    }
+
+    @ViewBuilder
+    private func configMenuItems(_ option: SessionConfigOptionInfo) -> some View {
+        if case .select(let info) = option.kind {
+            ForEach(info.allOptions) { item in
+                Button {
+                    if session.isDraft { model.draftConfigValues[option.id] = item.value }
+                    Task { await session.setConfigOption(id: option.id, value: item.value) }
+                } label: {
+                    Label(item.name, systemImage: currentConfigValue(for: option, fallback: "") == item.value ? "checkmark" : "circle")
+                }
+            }
+        }
+    }
+
+    private func parameterChip(icon: String, text: String, accent: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 11))
+            Text(text).font(CodegTheme.caption.weight(.medium)).lineLimit(1)
+        }
+        .foregroundStyle(accent ? palette.accent : palette.textSecondary)
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(accent ? palette.accentSoft : palette.elevated, in: Capsule())
+        .overlay(Capsule().stroke(palette.border, lineWidth: accent ? 0 : 0.5))
     }
 
     private var activeThinkingLabel: String? {

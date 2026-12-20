@@ -1133,8 +1133,12 @@ final class AppModel: ObservableObject {
             )
         }
         session.onConversationChanged = { [weak self] in
-            Task { @MainActor in
-                await self?.refresh()
+            Task { @MainActor in await self?.refresh() }
+        }
+        session.onConversationStatusChanged = { [weak self] id, status in
+            guard let self else { return }
+            for index in self.conversationSummaries.indices where self.conversationSummaries[index].id == id {
+                self.conversationSummaries[index].status = status
             }
         }
         activity.selectActivity(serverId: server.id, sessionId: conversation.map { String($0.id) })

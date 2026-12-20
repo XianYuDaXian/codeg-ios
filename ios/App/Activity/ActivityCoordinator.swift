@@ -249,25 +249,11 @@ final class ActivityCoordinator {
     }
 
     private func adoptExisting() {
+        // End activities created by the previous widget schema. The current session
+        // will recreate one with the mapped desktop agent icon on its next update.
         for activity in Activity<CodegActivityAttributes>.activities {
-            let key = Self.activityKey(
-                serverId: activity.attributes.serverId,
-                sessionId: activity.attributes.sessionId
-            )
-            activities[key] = activity
-            let state = activity.content.state
-            let existingStarted = Int64(state.startedAt > 0 ? state.startedAt : state.updatedAt)
-            known[key] = KnownActivity(
-                turnId: state.turnId,
-                state: state.activityState,
-                startedAt: existingStarted,
-                updatedAt: Int64(state.updatedAt),
-                sessionTitle: state.sessionTitle,
-                agentName: state.agentName,
-                connectionId: state.connectionId
-            )
+            Task { await activity.end(nil, dismissalPolicy: .immediate) }
         }
-        notifyActiveCount()
     }
 
     private func apply(_ update: ActivityUpdate, source: UpdateSource) async {
@@ -365,6 +351,8 @@ final class ActivityCoordinator {
         var deliveredViaLiveActivity = false
         if CodegActivityState.isTerminal(enriched.state) {
             if let activity = activities[key] {
+                // Write terminal content immediately so the timer and old summary stop.
+                await activity.update(content, alertConfiguration: alertConfig)
                 // Keep the activity interactive for a late suggestion even when the turn ended in-app.
                 await activity.update(content, alertConfiguration: alertConfig)
                 deliveredViaLiveActivity = true
@@ -431,7 +419,7 @@ final class ActivityCoordinator {
         // Prefer Dynamic Island / Live Activity alert when unlocked; only post a system
         // notification banner when the device is locked or no Live Activity could be shown.
         let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
-        if locked || !deliveredViaLiveActivity {
+        if locked || (!isAppForeground && CodegActivityState.isTerminal(enriched.state)) || !deliveredViaLiveActivity {
             await notify(enriched)
         }
     }
