@@ -694,7 +694,7 @@ struct ComposerBar: View {
                     if session.isDraft { model.draftConfigValues[option.id] = item.value }
                     Task { await session.setConfigOption(id: option.id, value: item.value) }
                 } label: {
-                    Label(item.name, systemImage: currentConfigValue(for: option, fallback: "") == item.value ? "checkmark" : "circle")
+                    Label(item.name, systemImage: selectedConfigValue(option) == item.value ? "checkmark" : "circle")
                 }
             }
         }
@@ -709,6 +709,12 @@ struct ComposerBar: View {
         .padding(.horizontal, 10).frame(height: 30)
         .background(accent ? palette.accentSoft : palette.elevated, in: Capsule())
         .overlay(Capsule().stroke(palette.border, lineWidth: accent ? 0 : 0.5))
+    }
+
+    private func selectedConfigValue(_ option: SessionConfigOptionInfo) -> String {
+        if session.isDraft, let value = model.draftConfigValues[option.id] { return value }
+        if case .select(let info) = option.kind { return info.currentValue }
+        return ""
     }
 
     private var activeThinkingLabel: String? {
