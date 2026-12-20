@@ -22,6 +22,7 @@ enum RootSheet: Identifiable {
     case settings
     case folderPicker(startBrowsing: Bool)
     case newPersonalBot
+    case agentPicker(folderId: Int?)
 
     var id: String {
         switch self {
@@ -31,6 +32,7 @@ enum RootSheet: Identifiable {
         case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
         case .folderPicker(let browsing): return "folder-\(browsing)"
         case .newPersonalBot: return "new-personal-bot"
+        case .agentPicker(let folderId): return "agent-picker-\(folderId.map(String.init) ?? "none")"
         }
     }
 }
@@ -90,14 +92,14 @@ struct RootView: View {
                     onNewChatMode: {
                         isViewingPersonalAgent = false
                         model.draftFolderId = nil
-                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: nil)
                         setDrawer(false)
+                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: nil)
                     },
                     onNewConversationInFolder: { folderId in
                         isViewingPersonalAgent = false
                         model.draftFolderId = folderId
-                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: folderId)
                         setDrawer(false)
+                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: folderId)
                     },
                     onOpenFolderPicker: { startBrowsing in
                         setDrawer(false)
@@ -114,7 +116,7 @@ struct RootView: View {
                         setDrawer(false)
                     },
                     onMentionConversation: { conv in
-                        let clean = (conv.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "会话 #\(conv.id)"
+                        let clean = (conv.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "浼氳瘽 #\(conv.id)"
                         model.queueComposerInsert("[\(clean)](codeg://session/\(conv.id)) ")
                         setDrawer(false)
                     },
@@ -359,6 +361,386 @@ struct RootView: View {
                     activePersonalBotId = createdBotId
                     isViewingPersonalAgent = true
                 }
+            case .agentPicker(let folderId):
+                AgentPickerSheet { agent in
+                    isViewingPersonalAgent = false
+                    model.draftAgentType = agent
+                    model.draftModeId = nil
+                    model.draftConfigValues = [:]
+                    model.draftFolderId = folderId
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: agent,
+                        folderId: folderId
+                    )
+                    sheet = nil
+                    Task { await model.loadAgentOptions(agentType: agent, force: false) }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mainStage: some View {
+        if model.servers.isEmpty {
+            NavigationStack {
+                WelcomeView { sheet = .editor(nil) }
+                    .navigationTitle("Codeg")
+            }
+        } else if model.activeServer != nil && !model.hasToken {
+            NavigationStack {
+                TokenPromptView { sheet = .editor(model.activeServerId) }
+                    .navigationTitle("Codeg")
+                    .toolbar {
+                        ToolbarItem(placement: .principal) {
+                            ServerMenuButton { sheet = .switcher }
+                        }
+                    }
+            }
+        } else if isViewingPersonalAgent {
+            PersonalAgentView(
+                botId: activePersonalBotId,
+                auxBridge: auxBridge,
+                onOpenDrawer: { setDrawer(true) },
+                onSwitchBot: { nextId in
+                    activePersonalBotId = nextId
+                    isViewingPersonalAgent = true
+                },
+                onCreateBot: {
+                    sheet = .newPersonalBot
+                },
+                onOpenUnderlyingConversation: { convId in
+                    isViewingPersonalAgent = false
+                    let conv = model.conversations.first { $0.id == convId }
+                    activeRoute = ChatRoute(
+                        conversationId: convId,
+                        agentType: conv?.agentType ?? model.draftAgentType,
+                        folderId: conv?.folderId
+                    )
+                }
+            )
+        } else {
+            ChatView(
+                route: activeRoute,
+                auxBridge: auxBridge,
+                onOpenDrawer: { setDrawer(true) },
+                onNewChat: { startNewDraftChat() },
+                onSwitchDraftConfig: { agent, folderId in
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: agent,
+                        folderId: folderId
+                    )
+                },
+                onOpenPersonalAgent: { botId in
+                    activePersonalBotId = botId
+                    isViewingPersonalAgent = true
+                },
+                onOpenConversation: { convId in
+                    isViewingPersonalAgent = false
+                    let conv = model.conversations.first { $0.id == convId }
+                    activeRoute = ChatRoute(
+                        conversationId: convId,
+                        agentType: conv?.agentType ?? model.draftAgentType,
+                        folderId: conv?.folderId
+                    )
+                }
+            )
+        }
+    }
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+            drawerOpen = open
+        }
+    }
+
+    private func startNewDraftChat() {
+        activeRoute = ChatRoute(
+            conversationId: nil,
+            agentType: model.draftAgentType,
+            folderId: model.draftFolderId
+        )
+    }
+
+    @discardableResult
+    private func openPendingPersonalAgent() -> Bool {
+        guard let botNum = model.pendingOpenPersonalBotId else { return false }
+        let targetId: Int? = botNum > 0 ? botNum : nil
+        activePersonalBotId = targetId
+        isViewingPersonalAgent = true
+        setDrawer(false)
+        model.clearPendingOpen()
+        return true
+    }
+
+    private func openSessionFromToast(_ sessionId: String) {
+        if sessionId.hasPrefix("pa:") {
+            let num = Int(sessionId.dropFirst(3)) ?? 0
+            activePersonalBotId = num > 0 ? num : nil
+            isViewingPersonalAgent = true
+            setDrawer(false)
+        } else if let cid = Int(sessionId), cid > 0 {
+            isViewingPersonalAgent = false
+            let conv = model.conversations.first { $0.id == cid }
+            activeRoute = ChatRoute(
+                conversationId: cid,
+                agentType: conv?.agentType ?? model.draftAgentType,
+                folderId: conv?.folderId
+            )
+            setDrawer(false)
+        }
+    }
+
+    @discardableResult
+    private func openPending() -> Bool {
+        if openPendingPersonalAgent() { return true }
+        guard let id = model.pendingOpenConversationId else { return false }
+        isViewingPersonalAgent = false
+        if activeRoute.conversationId == id {
+            setDrawer(false)
+            model.clearPendingOpen()
+            return true
+        }
+        let conv = model.conversations.first { $0.id == id }
+        activeRoute = ChatRoute(
+            conversationId: id,
+            agentType: conv?.agentType ?? model.draftAgentType,
+            folderId: conv?.folderId
+        )
+        setDrawer(false)
+        model.clearPendingOpen()
+        return true
+    }
+}
+
+/// Isolated GPU-composited drawer host so drag updates never re-evaluate ChatView or SidebarDrawerView.
+private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
+    @Binding var isOpen: Bool
+    let isEnabled: Bool
+    let isAuxOpen: () -> Bool
+    let drawerWidth: CGFloat
+    let main: Main
+    let drawer: Drawer
+
+    @State private var dragTranslation: CGFloat = 0
+
+    init(
+        isOpen: Binding<Bool>,
+        isEnabled: Bool,
+        isAuxOpen: @escaping () -> Bool,
+        drawerWidth: CGFloat,
+        @ViewBuilder main: () -> Main,
+        @ViewBuilder drawer: () -> Drawer
+    ) {
+        self._isOpen = isOpen
+        self.isEnabled = isEnabled
+        self.isAuxOpen = isAuxOpen
+        self.drawerWidth = drawerWidth
+        self.main = main()
+        self.drawer = drawer()
+    }
+
+    private var progress: CGFloat {
+        let base: CGFloat = isOpen ? 1 : 0
+        return min(1, max(0, base + dragTranslation / drawerWidth))
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            main
+                .offset(x: progress * 72)
+                .allowsHitTesting(!isOpen && dragTranslation == 0)
+
+            // Dimmed scrim 鈥?always mounted to avoid view-tree insert/remove hitch on drag start
+            Color.black
+                .opacity(0.46 * Double(progress))
+                .ignoresSafeArea()
+                .allowsHitTesting(isOpen)
+                .onTapGesture {
+                    withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                        isOpen = false
+                        dragTranslation = 0
+                    }
+                }
+
+            if isEnabled {
+                HStack(spacing: 0) {
+                    drawer
+                        .frame(width: drawerWidth)
+                    // Zero-cost GPU gradient edge shadow (replaces expensive dynamic CoreAnimation radius blur)
+                    LinearGradient(
+                        colors: [.black.opacity(0.28 * Double(progress)), .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 14)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+                .offset(x: (progress - 1) * drawerWidth)
+                .allowsHitTesting(isOpen || progress > 0.01)
+            }
+        }
+        .background(
+            DrawerHorizontalPanInstaller(
+                isEnabled: isEnabled,
+                isOpen: isOpen,
+                isAuxOpen: isAuxOpen,
+                drawerWidth: drawerWidth,
+                onChanged: { translation in
+                    dragTranslation = translation
+                },
+                onEnded: { translation, velocityX in
+                    let nextOpen: Bool
+                    if !isOpen {
+                        nextOpen = translation > drawerWidth * 0.24 || velocityX > 420
+                    } else {
+                        nextOpen = !(translation < -drawerWidth * 0.22 || velocityX < -420)
+                    }
+                    withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                        isOpen = nextOpen
+                        dragTranslation = 0
+                    }
+                }
+            )
+        )
+    }
+}
+
+/// Attaches a native `UIPanGestureRecognizer` (`cancelsTouchesInView = true`) to the root hosting view
+/// so horizontal drawer swipes ALWAYS take top priority over taps (images, conversation rows, buttons)
+/// without ever interfering with vertical scrolling or clean taps.
+private struct DrawerHorizontalPanInstaller: UIViewRepresentable {
+    let isEnabled: Bool
+    let isOpen: Bool
+    let isAuxOpen: () -> Bool
+    let drawerWidth: CGFloat
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> HostAnchorView {
+        let view = HostAnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onAttach = { [weak coordinator = context.coordinator] hostView in
+            coordinator?.install(on: hostView)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: HostAnchorView, context: Context) {
+        let c = context.coordinator
+        c.isEnabled = isEnabled
+        c.isOpen = isOpen
+        c.isAuxOpen = isAuxOpen
+        c.drawerWidth = drawerWidth
+        c.onChanged = onChanged
+        c.onEnded = onEnded
+        if let target = uiView.findHostingSuperview() {
+            c.install(on: target)
+        }
+    }
+
+    final class HostAnchorView: UIView {
+        var onAttach: ((UIView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil, let target = findHostingSuperview() else { return }
+            onAttach?(target)
+        }
+
+        func findHostingSuperview() -> UIView? {
+            var cur = superview
+            var best: UIView? = superview
+            while let next = cur {
+                best = next
+                if next.superview is UIWindow {
+                    return next
+                }
+                cur = next.superview
+            }
+            return best
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = false
+        var isOpen = false
+        var isAuxOpen: () -> Bool = { false }
+        var drawerWidth: CGFloat = 316
+        var onChanged: (CGFloat) -> Void = { _ in }
+        var onEnded: (CGFloat, CGFloat) -> Void = { _, _ in }
+
+        private weak var attachedView: UIView?
+        private var pan: UIPanGestureRecognizer?
+
+        func install(on view: UIView) {
+            guard attachedView !== view else { return }
+            if let existing = pan, let prev = attachedView {
+                prev.removeGestureRecognizer(existing)
+            }
+            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.delegate = self
+            recognizer.cancelsTouchesInView = true
+            recognizer.delaysTouchesBegan = false
+            recognizer.maximumNumberOfTouches = 1
+            view.addGestureRecognizer(recognizer)
+            attachedView = view
+            pan = recognizer
+        }
+
+        deinit {
+            if let existing = pan, let prev = attachedView {
+                prev.removeGestureRecognizer(existing)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled, !isAuxOpen(), let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+                return false
+            }
+            let velocity = pan.velocity(in: view)
+            // Require clear horizontal intent so vertical scrolling & taps are untouched
+            guard abs(velocity.x) > abs(velocity.y) * 1.45 else { return false }
+            let loc = pan.location(in: view)
+            // Avoid hijacking horizontal chip/tab strips near the very top/bottom chrome
+            if !isOpen {
+                guard velocity.x > 0, loc.x <= view.bounds.width * 0.72 else { return false }
+                if loc.y > view.bounds.height - 150 { return false }
+                return true
+            } else {
+                guard velocity.x < 0 else { return false }
+                return true
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Never allow simultaneous tap/button or horizontal-scroll firing once the drawer swipe begins
+            false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Yield to horizontal ScrollViews (e.g., parameter strip / code horizontal scroll / sidebar tabs)
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               scrollView.contentSize.width > scrollView.bounds.width + 4 {
+                return true
+            }
+            return false
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let rawX = recognizer.translation(in: view).x
+            let clamped: CGFloat = isOpen ? min(0, max(-drawerWidth, rawX)) : max(0, min(drawerWidth, rawX))
+            switch recognizer.state {
             case .began, .changed:
                 onChanged(clamped)
             case .ended, .cancelled, .failed:
@@ -383,7 +765,7 @@ struct ServerMenuButton: View {
                     .fill(CodegTheme.phaseColor(model.phase))
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text(model.activeServer?.name ?? "选择服务器")
+                Text(model.activeServer?.name ?? "閫夋嫨鏈嶅姟鍣?)
                     .font(CodegTheme.secondary.weight(.semibold))
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
@@ -419,18 +801,18 @@ struct BannerBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if banner.retry {
-                    Button("重试") {
+                    Button("閲嶈瘯") {
                         model.banner = nil
                         Task { await model.refresh() }
                     }
                     .frame(minHeight: 44)
                 }
                 if banner.edit {
-                    Button("编辑", action: onEdit)
+                    Button("缂栬緫", action: onEdit)
                         .frame(minHeight: 44)
                 }
                 if banner.back {
-                    Button("返回") { model.banner = nil }
+                    Button("杩斿洖") { model.banner = nil }
                         .frame(minHeight: 44)
                 }
                 Button {
@@ -492,7 +874,7 @@ struct ForegroundToastBannerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
-                Text("查看")
+                Text("鏌ョ湅")
                     .font(CodegTheme.micro.weight(.semibold))
                     .foregroundStyle(palette.accent)
                     .padding(.horizontal, 9)
