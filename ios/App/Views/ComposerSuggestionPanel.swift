@@ -1,11 +1,77 @@
 import SwiftUI
 
+// MARK: - Dynamic Layout Budget for Suggestion Panels ("@" / "/")
+
+/// Computes non-crushing heights for the suggestion panel and composer input under
+/// keyboard + long text + attachments so the suggestion list always stays usable and scrollable.
+struct ComposerSuggestionLayout: Equatable {
+    static let defaultMaxInputHeight: CGFloat = 132
+    static let minInputHeight: CGFloat = 34
+    static let mentionHeaderHeight: CGFloat = 42
+
+    let panelListMinHeight: CGFloat
+    let panelListMaxHeight: CGFloat
+    let maxInputHeight: CGFloat
+    let compactAttachments: Bool
+
+    static func compute(
+        viewportHeight: CGFloat,
+        suggestionActive: Bool,
+        hasAttachments: Bool,
+        hasQuote: Bool,
+        hasBackgroundTasks: Bool,
+        hasAuxiliaryBanners: Bool = false
+    ) -> ComposerSuggestionLayout {
+        guard suggestionActive else {
+            return ComposerSuggestionLayout(
+                panelListMinHeight: 0,
+                panelListMaxHeight: 200,
+                maxInputHeight: defaultMaxInputHeight,
+                compactAttachments: false
+            )
+        }
+
+        // Fallback if viewport hasn't been measured yet
+        let usableViewport = viewportHeight > 120 ? viewportHeight : 380
+
+        // Non-input chrome: bottomBar padding + parameterStrip + inputCard padding + action row + context usage bar
+        var fixedChrome: CGFloat = 136
+        if hasQuote { fixedChrome += 48 }
+        if hasBackgroundTasks { fixedChrome += 34 }
+        if hasAuxiliaryBanners { fixedChrome += 28 }
+
+        // Check whether normal attachments + full input still leave comfortable room (>= 156pt list)
+        let normalAttachHeight: CGFloat = hasAttachments ? 72 : 0
+        let compactAttachHeight: CGFloat = hasAttachments ? 34 : 0
+        let spaceWithNormalChrome = usableViewport - fixedChrome - normalAttachHeight - mentionHeaderHeight - 10
+        let compactAttachments = hasAttachments && (spaceWithNormalChrome - defaultMaxInputHeight < 156)
+        let attachHeight = compactAttachments ? compactAttachHeight : normalAttachHeight
+
+        let availableForInputAndList = max(120, usableViewport - fixedChrome - attachHeight - mentionHeaderHeight - 10)
+
+        // Guarantee at least ~3 rows of scrollable suggestion list (120pt when possible, >= 84pt on very small screens)
+        let desiredMinList: CGFloat = availableForInputAndList >= 176 ? 128 : max(84, floor(availableForInputAndList * 0.62))
+        let maxInputBudget = max(minInputHeight, min(defaultMaxInputHeight, availableForInputAndList - desiredMinList))
+        let listMax = max(desiredMinList, min(220, availableForInputAndList - maxInputBudget))
+        let listMin = min(desiredMinList, listMax)
+
+        return ComposerSuggestionLayout(
+            panelListMinHeight: listMin,
+            panelListMaxHeight: listMax,
+            maxInputHeight: maxInputBudget,
+            compactAttachments: compactAttachments
+        )
+    }
+}
+
 // MARK: - Slash Command Panel ("/")
 
 struct SlashCommandPanel: View {
     @Environment(\.codegPalette) private var palette
     let commands: [AvailableCommandInfo]
     let query: String
+    var listMinHeight: CGFloat = 0
+    var listMaxHeight: CGFloat = 220
     var onSelect: (AvailableCommandInfo) -> Void
 
     private var filtered: [AvailableCommandInfo] {
@@ -54,7 +120,8 @@ struct SlashCommandPanel: View {
                     }
                 }
             }
-            .frame(maxHeight: 220)
+            .frame(minHeight: listMinHeight, maxHeight: max(listMinHeight, listMaxHeight))
+            .layoutPriority(1)
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -85,6 +152,145 @@ enum MentionCategory: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Canonical markdown escaping for inline reference mentions (mirrors Web `composer/reference-text.ts`).
+enum MentionMarkdown {
+    private static let escapableChars = CharacterSet(charactersIn: "\\`*_~[]()<>")
+
+    static func collapseNewlines(_ text: String) -> String {
+        text.replacingOccurrences(of: "\\s*[\\r\\n]+\\s*", with: " ", options: .regularExpression)
+    }
+
+    static func escapeLabel(_ text: String) -> String {
+        let flat = collapseNewlines(text)
+        var out = ""
+        out.reserveCapacity(flat.count)
+        for scalar in flat.unicodeScalars {
+            if escapableChars.contains(scalar) {
+                out.append("\\")
+            }
+            out.unicodeScalars.append(scalar)
+        }
+        return out
+    }
+
+    static func escapeLinkDestination(_ uri: String) -> String {
+        let cleaned = uri.replacingOccurrences(of: "[\\r\\n]+", with: "", options: .regularExpression)
+        let needsAngles = cleaned.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()<>\\"))) != nil
+        guard needsAngles else { return cleaned }
+        var out = "<"
+        for ch in cleaned {
+            if ch == "\\" || ch == "<" || ch == ">" {
+                out.append("\\")
+            }
+            out.append(ch)
+        }
+        out.append(">")
+        return out
+    }
+
+    static func referenceLink(label: String, uri: String, prefixAt: Bool) -> String {
+        let escapedLabel = escapeLabel(label)
+        let escapedURI = escapeLinkDestination(uri)
+        return prefixAt ? "[@\(escapedLabel)](\(escapedURI))" : "[\(escapedLabel)](\(escapedURI))"
+    }
+}
+
+/// Adapted personal assistant row for the `@` mention panel (mirrors Web `use-reference-search.ts:167-199` & `adapters.ts:88-112`).
+struct MentionAssistantSuggestion: Identifiable, Equatable {
+    let uid: String
+    let botId: Int
+    let isPrimary: Bool
+    let label: String
+    let subtitle: String
+    let uri: String
+    let workAgentType: String
+    let searchableKeywords: String
+
+    var id: String { uid }
+
+    var markdownInsertion: String {
+        "\(MentionMarkdown.referenceLink(label: label, uri: uri, prefixAt: true)) "
+    }
+}
+
+/// Pure resolver for mentionable personal assistants: filters by `uid`, `!roster.hidden`,
+/// `excludeAssistantUid`, and enabled `work_agent_type`, sorts primary first then `roster.sortOrder` then `id`,
+/// and emits `codeg://bot/<uid>` routing URIs.
+enum MentionAssistantResolver {
+    static func resolve(
+        roster: [PersonalAgentRosterEntry],
+        agents: [AcpAgentInfo],
+        query: String,
+        excludeAssistantUid: String? = nil,
+        primaryFallbackName: String = "个人助手",
+        agentDisplayName: (String) -> String
+    ) -> [MentionAssistantSuggestion] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let enabledAgents = Set(agents.filter(\.enabled).map(\.agentType))
+
+        let eligible = roster.filter { entry in
+            guard let uid = entry.uid?.trimmingCharacters(in: .whitespacesAndNewlines), !uid.isEmpty else {
+                return false
+            }
+            if let exclude = excludeAssistantUid, !exclude.isEmpty, uid == exclude {
+                return false
+            }
+            guard !entry.roster.hidden else { return false }
+            guard let workAgent = entry.workAgentType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !workAgent.isEmpty else {
+                return false
+            }
+            return enabledAgents.contains(workAgent)
+        }
+
+        let sorted = eligible.sorted { lhs, rhs in
+            if lhs.isPrimary != rhs.isPrimary {
+                return lhs.isPrimary && !rhs.isPrimary
+            }
+            if lhs.roster.sortOrder != rhs.roster.sortOrder {
+                return lhs.roster.sortOrder < rhs.roster.sortOrder
+            }
+            return lhs.id < rhs.id
+        }
+
+        let adapted: [MentionAssistantSuggestion] = sorted.compactMap { entry in
+            guard let uid = entry.uid?.trimmingCharacters(in: .whitespacesAndNewlines), !uid.isEmpty,
+                  let workAgent = entry.workAgentType?.trimmingCharacters(in: .whitespacesAndNewlines), !workAgent.isEmpty else {
+                return nil
+            }
+            let trimmedName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = trimmedName.isEmpty ? (entry.isPrimary ? primaryFallbackName : "#\(entry.id)") : trimmedName
+            let agentLabel = agentDisplayName(workAgent)
+            let cleanedPersona: String = {
+                guard !entry.personaUnwritten else { return "" }
+                return entry.persona
+                    .replacingOccurrences(of: "^\\s*#+\\s*", with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+            let subtitle = cleanedPersona.isEmpty ? agentLabel : cleanedPersona
+            let keywords = "\(agentLabel) \(workAgent)"
+            return MentionAssistantSuggestion(
+                uid: uid,
+                botId: entry.id,
+                isPrimary: entry.isPrimary,
+                label: label,
+                subtitle: subtitle,
+                uri: "codeg://bot/\(uid)",
+                workAgentType: workAgent,
+                searchableKeywords: keywords
+            )
+        }
+
+        guard !needle.isEmpty else { return Array(adapted.prefix(50)) }
+        return Array(adapted.filter { item in
+            item.label.lowercased().contains(needle)
+                || item.uid.lowercased().contains(needle)
+                || item.subtitle.lowercased().contains(needle)
+                || item.searchableKeywords.lowercased().contains(needle)
+        }.prefix(50))
+    }
+}
+
 struct MentionSuggestionPanel: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
@@ -93,6 +299,9 @@ struct MentionSuggestionPanel: View {
     let workspaceRoot: String?
     let workspaceFiles: [WorkspaceFileEntry]
     let gitCommits: [GitLogEntry]
+    var excludeAssistantUid: String? = nil
+    var listMaxHeight: CGFloat = 200
+    var listMinHeight: CGFloat = 0
     @Binding var selectedCategory: MentionCategory
     var onInsert: (String) -> Void
 
@@ -108,12 +317,14 @@ struct MentionSuggestionPanel: View {
         }
     }
 
-    private var filteredAssistants: [AssistantInfo] {
-        let enabled = model.assistants.filter(\.enabled)
-        guard !needle.isEmpty else { return enabled }
-        return enabled.filter {
-            $0.name.lowercased().contains(needle) || $0.description.lowercased().contains(needle)
-        }
+    private var filteredAssistants: [MentionAssistantSuggestion] {
+        MentionAssistantResolver.resolve(
+            roster: model.personalBots,
+            agents: model.agents,
+            query: query,
+            excludeAssistantUid: excludeAssistantUid,
+            agentDisplayName: { model.agentDisplayName($0) }
+        )
     }
 
     private var filteredFiles: [WorkspaceFileEntry] {
@@ -195,21 +406,26 @@ struct MentionSuggestionPanel: View {
                                     title: label,
                                     subtitle: agent.description ?? agent.agentType
                                 ) {
-                                    onInsert("[@\(label)](codeg://agent/\(agent.agentType)) ")
+                                    let md = MentionMarkdown.referenceLink(
+                                        label: label,
+                                        uri: "codeg://agent/\(agent.agentType)",
+                                        prefixAt: true
+                                    )
+                                    onInsert("\(md) ")
                                 }
                             }
                         }
                     case .assistants:
                         if filteredAssistants.isEmpty {
-                            emptyRow("暂无已启用的助手")
+                            emptyRow(needle.isEmpty ? "暂无已启用的助手" : "无匹配的助手")
                         } else {
                             ForEach(filteredAssistants) { bot in
                                 mentionRow(
-                                    icon: "person.crop.circle",
-                                    title: bot.name,
-                                    subtitle: bot.description.isEmpty ? model.agentDisplayName(bot.agentType) : bot.description
+                                    icon: bot.isPrimary ? "person.crop.circle.badge.checkmark" : "person.crop.circle",
+                                    title: bot.label,
+                                    subtitle: bot.subtitle
                                 ) {
-                                    onInsert("[@\(bot.name)](codeg://bot/\(bot.uid)) ")
+                                    onInsert(bot.markdownInsertion)
                                 }
                             }
                         }
@@ -266,7 +482,8 @@ struct MentionSuggestionPanel: View {
                     }
                 }
             }
-            .frame(maxHeight: 200)
+            .frame(minHeight: listMinHeight, maxHeight: max(listMinHeight, listMaxHeight))
+            .layoutPriority(1)
         }
         .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -274,6 +491,14 @@ struct MentionSuggestionPanel: View {
                 .stroke(palette.borderStrong, lineWidth: 0.7)
         )
         .shadow(color: .black.opacity(0.25), radius: 12, y: -4)
+        .task {
+            await model.refreshPersonalBots()
+        }
+        .onChange(of: selectedCategory) { _, next in
+            if next == .assistants {
+                Task { await model.refreshPersonalBots() }
+            }
+        }
     }
 
     private func agentMentionRow(agentType: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
@@ -341,58 +566,91 @@ struct MentionSuggestionPanel: View {
 struct KeysmithRewritePreviewCard: View {
     @Environment(\.codegPalette) private var palette
     let hits: [KsRewriteHit]
-    let skipped: Set<String>
+    let selected: Set<String>
     var onToggleHit: (String) -> Void
+    var onInspectHit: (KsRewriteHit) -> Void
+
+    private var candidates: [KsRewriteCandidate] {
+        KeysmithRewriteEngine.candidates(from: hits)
+    }
+
+    private var selectedCount: Int {
+        candidates.filter { selected.contains($0.from) }.count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "wand.and.stars")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                Text("KS 替换命中 \(hits.count - skipped.intersection(Set(hits.map(\.from))).count)/\(hits.count)")
+                    .foregroundStyle(selectedCount > 0 ? palette.accent : palette.textSecondary)
+                Text(selectedCount > 0
+                     ? "KS 替换已启用 \(selectedCount)/\(candidates.count)"
+                     : "KS 命中 \(candidates.count) 项 · 点选启用替换")
                     .font(CodegTheme.micro.weight(.semibold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(selectedCount > 0 ? palette.accent : palette.textSecondary)
                 Spacer()
-                Text("点击单项可临时跳过")
+                Text("未选保持原文")
                     .font(.system(size: 10.5))
                     .foregroundStyle(palette.textTertiary)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(hits) { hit in
-                        let isSkipped = skipped.contains(hit.from)
-                        Button {
-                            onToggleHit(hit.from)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isSkipped ? "circle" : "checkmark.circle.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(isSkipped ? palette.textTertiary : palette.accent)
-                                Text(hit.from)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .strikethrough(isSkipped)
-                                    .foregroundStyle(isSkipped ? palette.textTertiary : palette.textSecondary)
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(palette.textTertiary)
-                                Text(hit.to)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(isSkipped ? palette.textTertiary : palette.text)
-                                    .lineLimit(1)
+                    ForEach(candidates) { item in
+                        let isSelected = selected.contains(item.from)
+                        HStack(spacing: 0) {
+                            Button {
+                                onToggleHit(item.from)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(isSelected ? palette.accent : palette.textTertiary)
+                                    Text(item.from)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .underline(isSelected, pattern: .dash, color: palette.accent)
+                                        .foregroundStyle(isSelected ? palette.text : palette.textSecondary)
+                                    if item.count > 1 {
+                                        Text("×\(item.count)")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(palette.textTertiary)
+                                    }
+                                    Image(systemName: "arrow.right")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(palette.textTertiary)
+                                    Text(isSelected ? item.to : "保持原文")
+                                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? palette.text : palette.textTertiary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                }
+                                .padding(.leading, 9)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                isSkipped ? palette.elevated : palette.accentSoft,
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().stroke(isSkipped ? palette.border : palette.accent.opacity(0.35), lineWidth: 0.5)
-                            )
+                            .buttonStyle(CodegButtonStyle())
+
+                            Button {
+                                onInspectHit(item.firstHit)
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(isSelected ? palette.accent : palette.textTertiary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                            .accessibilityLabel("查看 \(item.from) 的替换内容")
                         }
-                        .buttonStyle(CodegButtonStyle())
+                        .background(
+                            isSelected ? palette.accentSoft : palette.elevated,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(isSelected ? palette.accent.opacity(0.45) : palette.border, lineWidth: 0.6)
+                        )
                     }
                 }
             }
@@ -402,7 +660,7 @@ struct KeysmithRewritePreviewCard: View {
         .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(palette.accent.opacity(0.3), lineWidth: 0.6)
+                .stroke((selectedCount > 0 ? palette.accent.opacity(0.35) : palette.border), lineWidth: 0.6)
         )
     }
 }

@@ -840,6 +840,7 @@ struct ForegroundCompletionToast: Identifiable, Equatable {
     let title: String
     let subtitle: String
     let isError: Bool
+    var isWaiting: Bool = false
     let isPersonalAgent: Bool
 }
 
@@ -849,15 +850,27 @@ struct ForegroundToastBannerView: View {
     var onTap: () -> Void
     var onDismiss: () -> Void
 
+    private var iconName: String {
+        if toast.isError { return "exclamationmark.triangle.fill" }
+        if toast.isWaiting { return "bell.badge.fill" }
+        return toast.isPersonalAgent ? "face.smiling.inverse" : "checkmark.circle.fill"
+    }
+
+    private var toneColor: Color {
+        if toast.isError { return palette.destructive }
+        if toast.isWaiting { return palette.warning }
+        return palette.accent
+    }
+
     var body: some View {
         HStack(spacing: 11) {
             ZStack {
                 Circle()
-                    .fill((toast.isError ? palette.destructive : palette.accent).opacity(0.16))
+                    .fill(toneColor.opacity(0.16))
                     .frame(width: 34, height: 34)
-                Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : (toast.isPersonalAgent ? "face.smiling.inverse" : "checkmark.circle.fill"))
+                Image(systemName: iconName)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(toast.isError ? palette.destructive : palette.accent)
+                    .foregroundStyle(toneColor)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -873,12 +886,12 @@ struct ForegroundToastBannerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
-                Text("查看")
+                Text(toast.isWaiting ? "处理" : "查看")
                     .font(CodegTheme.micro.weight(.semibold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(toneColor)
                     .padding(.horizontal, 9)
                     .frame(height: 26)
-                    .background(palette.accentSoft, in: Capsule())
+                    .background(toneColor.opacity(0.14), in: Capsule())
 
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")

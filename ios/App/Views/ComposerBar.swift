@@ -10,6 +10,7 @@ struct ComposerBar: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    var availableViewportHeight: CGFloat = 0
     var onOpenFolderPicker: () -> Void
     var onOpenModelConfig: () -> Void
     var onOpenAsyncTasks: () -> Void
@@ -37,7 +38,8 @@ struct ComposerBar: View {
     @State private var previewAttachment: PromptAttachment?
     @State private var showBtwSheet = false
     @State private var showGoalSheet = false
-    @State private var skippedKsTerms: Set<String> = []
+    @State private var selectedKsTerms: Set<String> = []
+    @State private var inspectedKsSpan: KsRewriteSpan? = nil
     @State private var mentionCategory: MentionCategory = .agents
     @State private var cachedMentionFiles: [WorkspaceFileEntry] = []
     @State private var cachedMentionCommits: [GitLogEntry] = []
@@ -46,9 +48,23 @@ struct ComposerBar: View {
     @State private var desiredCursorUTF16: Int? = nil
     @State private var desiredCursorNonce = 0
 
+    private var suggestionLayout: ComposerSuggestionLayout {
+        let isSuggestionOpen = activeSlashQuery != nil || activeMentionQuery != nil
+        let hasAux = voiceUI.isRecording || voiceUI.isStoppingSpeech || uploadCount > 0 || (voiceUI.speechError?.isEmpty == false)
+        return ComposerSuggestionLayout.compute(
+            viewportHeight: availableViewportHeight,
+            suggestionActive: isSuggestionOpen,
+            hasAttachments: !attachments.isEmpty,
+            hasQuote: quotedText?.isEmpty == false,
+            hasBackgroundTasks: !session.backgroundTasks.isEmpty,
+            hasAuxiliaryBanners: hasAux
+        )
+    }
+
     private var inputCard: some View {
+        let layout = suggestionLayout
         // Floating Island Input Card
-        VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
             if let quoted = quotedText, !quoted.isEmpty {
                 quotedReplyBanner(quoted)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -58,10 +74,14 @@ struct ComposerBar: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(attachments) { item in
-                            attachmentCard(item)
+                            if layout.compactAttachments {
+                                compactAttachmentPill(item)
+                            } else {
+                                attachmentCard(item)
+                            }
                         }
                     }
-                    .padding(.top, 2)
+                    .padding(.top, layout.compactAttachments ? 0 : 2)
                 }
             }
 
@@ -89,6 +109,7 @@ struct ComposerBar: View {
                 }),
                 isFocused: $isInputFocused,
                 measuredHeight: $inputHeight,
+                maxHeight: layout.maxInputHeight,
                 placeholder: fieldPrompt,
                 textColor: UIColor(palette.text),
                 placeholderColor: UIColor(palette.textTertiary),
@@ -98,6 +119,10 @@ struct ComposerBar: View {
                 highlightCharIndex: morphHighlightIndex,
                 desiredCursorUTF16: desiredCursorUTF16,
                 desiredCursorNonce: desiredCursorNonce,
+                keysmithSpans: selectedKsSpans,
+                onTapKeysmithSpan: { span in
+                    inspectedKsSpan = span
+                },
                 onCursorChange: { offset in
                     cursorUTF16 = offset
                 },
@@ -105,8 +130,20 @@ struct ComposerBar: View {
                     uploadPastedPayloads(payloads)
                 }
             )
-            .frame(height: inputHeight)
+            .frame(height: min(inputHeight, layout.maxInputHeight))
             .padding(.horizontal, 2)
+            .popover(item: $inspectedKsSpan) { span in
+                KeysmithSpanPopoverView(
+                    span: span,
+                    onCancelReplacement: (span.original.map { selectedKsTerms.contains($0) } == true) ? {
+                        if let term = span.original {
+                            toggleKsTerm(term)
+                        }
+                        inspectedKsSpan = nil
+                    } : nil
+                )
+                .presentationCompactAdaptation(.popover)
+            }
 
             HStack(spacing: 8) {
                 Button {
@@ -147,13 +184,16 @@ struct ComposerBar: View {
             }
 
             // Slash ("/") command panel or Mention ("@") panel floating right above composer
+            let layout = suggestionLayout
             if let slashQuery = activeSlashQuery {
                 let cmds = session.availableCommands.isEmpty
                     ? (model.agentOptionsByType[session.agentType]?.availableCommands ?? [])
                     : session.availableCommands
                 SlashCommandPanel(
                     commands: cmds,
-                    query: slashQuery
+                    query: slashQuery,
+                    listMinHeight: layout.panelListMinHeight,
+                    listMaxHeight: layout.panelListMaxHeight
                 ) { cmd in
                     let name = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
                     text = "\(name) "
@@ -164,27 +204,27 @@ struct ComposerBar: View {
                     workspaceRoot: session.folderPath ?? model.draftFolder?.path,
                     workspaceFiles: cachedMentionFiles,
                     gitCommits: cachedMentionCommits,
+                    listMaxHeight: layout.panelListMaxHeight,
+                    listMinHeight: layout.panelListMinHeight,
                     selectedCategory: $mentionCategory
                 ) { insertion in
                     replaceTrailingMention(with: insertion)
                 }
             }
 
-            // Keysmith rewrite hit preview panel
+            // Keysmith rewrite hit preview panel (hidden while "/" or "@" panel is open)
             let ksHits = activeKsHits
-            if !ksHits.isEmpty {
+            if activeSlashQuery == nil, activeMentionQuery == nil, !ksHits.isEmpty {
                 KeysmithRewritePreviewCard(
                     hits: ksHits,
-                    skipped: skippedKsTerms
-                ) { term in
-                    if skippedKsTerms.contains(term) {
-                        skippedKsTerms.remove(term)
-                    } else {
-                        skippedKsTerms.insert(term)
+                    selected: selectedKsTerms,
+                    onToggleHit: { term in
+                        toggleKsTerm(term)
+                    },
+                    onInspectHit: { hit in
+                        inspectedKsSpan = hit.asSpan
                     }
-                    let skippedArray = Array(skippedKsTerms)
-                    Task { await session.syncKeysmithSkipped(skippedArray) }
-                }
+                )
             }
 
             parameterStrip
@@ -346,6 +386,26 @@ struct ComposerBar: View {
             if activeMentionQuery != nil {
                 Task { await loadMentionResourcesIfNeeded() }
             }
+            syncKsSelectionAfterEdit()
+        }
+        .onChange(of: session.keysmithStatus?.rewrite ?? false) { _, enabled in
+            if enabled {
+                Task {
+                    await model.loadKsRules(for: session.agentType)
+                    syncKsSelectionAfterEdit(forceSyncWhenEmptyHits: true)
+                }
+            } else {
+                selectedKsTerms.removeAll()
+                inspectedKsSpan = nil
+                session.resetKeysmithSyncCache()
+            }
+        }
+        .onChange(of: session.connectionId) { _, cid in
+            guard cid != nil, session.isKeysmithEligible, session.keysmithStatus?.rewrite == true else { return }
+            syncKsSelectionAfterEdit(forceSyncWhenEmptyHits: !activeKsHits.isEmpty)
+        }
+        .onChange(of: model.ksRulesByAgent[session.agentType]) { _, _ in
+            syncKsSelectionAfterEdit()
         }
         .onChange(of: quotedText) { _, _ in
             persistCurrentDraft()
@@ -562,11 +622,49 @@ struct ComposerBar: View {
         MentionParser.activeMention(in: text, cursorUTF16: cursorUTF16)?.query
     }
 
+    private var activePreviewRules: [KsPreviewRule] {
+        guard session.isKeysmithEligible else { return [] }
+        return model.ksPreviewRules(for: session.agentType)
+    }
+
     private var activeKsHits: [KsRewriteHit] {
         guard session.isKeysmithEligible else { return [] }
         let rewriteOn = session.keysmithStatus?.rewrite ?? false
         guard rewriteOn, !text.isEmpty else { return [] }
-        return model.matchingKsHits(for: text, agentType: session.agentType)
+        return KeysmithRewriteEngine.findRewriteHits(in: text, rules: activePreviewRules)
+    }
+
+    private var selectedKsSpans: [KsRewriteSpan] {
+        KeysmithRewriteEngine.selectedSpans(from: activeKsHits, selected: selectedKsTerms)
+    }
+
+    private func toggleKsTerm(_ term: String) {
+        if selectedKsTerms.contains(term) {
+            selectedKsTerms.remove(term)
+        } else {
+            selectedKsTerms.insert(term)
+        }
+        let next = selectedKsTerms
+        let rules = activePreviewRules
+        Task { await session.syncKeysmithSelection(selected: next, rules: rules) }
+    }
+
+    private func syncKsSelectionAfterEdit(forceSyncWhenEmptyHits: Bool = false) {
+        guard session.isKeysmithEligible, session.keysmithStatus?.rewrite == true else {
+            if !selectedKsTerms.isEmpty { selectedKsTerms.removeAll() }
+            return
+        }
+        let rules = activePreviewRules
+        let hits = KeysmithRewriteEngine.findRewriteHits(in: text, rules: rules)
+        let next = KeysmithRewriteEngine.syncSelection(current: selectedKsTerms, hits: hits)
+        if next != selectedKsTerms {
+            selectedKsTerms = next
+        }
+        // Mirror Web message-input.tsx:1120: only touch backend skips when hits exist (or explicitly toggled on)
+        // so an in-flight previous prompt's rules aren't wiped prematurely.
+        if !hits.isEmpty || forceSyncWhenEmptyHits {
+            Task { await session.syncKeysmithSelection(selected: next, rules: rules) }
+        }
     }
 
     private func replaceTrailingMention(with insertion: String) {
@@ -658,6 +756,9 @@ struct ComposerBar: View {
     }
 
     private func loadMentionResourcesIfNeeded() async {
+        if model.personalBots.isEmpty {
+            await model.refreshPersonalBots()
+        }
         guard let root = session.folderPath ?? model.draftFolder?.path,
               !root.isEmpty,
               loadedMentionWorkspace != root,
@@ -817,6 +918,51 @@ struct ComposerBar: View {
             .disabled(!canSend)
             .accessibilityLabel("发送")
         }
+    }
+
+    @ViewBuilder
+    private func compactAttachmentPill(_ item: PromptAttachment) -> some View {
+        HStack(spacing: 5) {
+            if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
+                Button {
+                    previewAttachment = item
+                } label: {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 24, height: 24)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(CodegButtonStyle())
+            } else {
+                Image(systemName: item.isImage ? "photo" : "doc.text")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.accent)
+            }
+            Text(item.name)
+                .font(CodegTheme.micro.weight(.medium))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: 72, alignment: .leading)
+            Button {
+                attachments.removeAll { $0.id == item.id }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(palette.textTertiary)
+                    .frame(width: 18, height: 18)
+                    .background(palette.surfaceHover, in: Circle())
+            }
+            .buttonStyle(CodegButtonStyle())
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 5)
+        .frame(height: 30)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.5)
+        )
     }
 
     @ViewBuilder
@@ -1085,14 +1231,30 @@ struct ComposerBar: View {
         model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
+        let ksRewriteOn = session.isKeysmithEligible && (session.keysmithStatus?.rewrite ?? false)
+        let ksSelected = ksRewriteOn ? selectedKsTerms : []
+        let ksRules = ksRewriteOn ? activePreviewRules : []
+        let ksSpans = ksRewriteOn
+            ? KeysmithRewriteEngine.spansForSentText(body, rules: ksRules, selected: ksSelected)
+            : nil
         text = ""
+        selectedKsTerms.removeAll()
+        inspectedKsSpan = nil
         cursorUTF16 = nil
         quotedText = nil
         attachments = []
         speechBase = ""
         isInputFocused = false
         model.clearDraft(forKey: draftKey)
-        Task { await session.send(text: body, attachments: files) }
+        Task {
+            await session.send(
+                text: body,
+                attachments: files,
+                ksSelectedTerms: ksSelected,
+                ksRules: ksRules,
+                ksOptimisticSpans: ksSpans
+            )
+        }
     }
 
     private func sendInterjection() {
@@ -1104,7 +1266,15 @@ struct ComposerBar: View {
         model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
+        let ksRewriteOn = session.isKeysmithEligible && (session.keysmithStatus?.rewrite ?? false)
+        let ksSelected = ksRewriteOn ? selectedKsTerms : []
+        let ksRules = ksRewriteOn ? activePreviewRules : []
+        let ksSpans = ksRewriteOn
+            ? KeysmithRewriteEngine.spansForSentText(body, rules: ksRules, selected: ksSelected)
+            : nil
         text = ""
+        selectedKsTerms.removeAll()
+        inspectedKsSpan = nil
         cursorUTF16 = nil
         quotedText = nil
         attachments = []
@@ -1113,10 +1283,17 @@ struct ComposerBar: View {
         let key = draftKey
         model.clearDraft(forKey: key)
         Task {
-            let accepted = await session.sendFeedback(text: body, attachments: files)
+            let accepted = await session.sendFeedback(
+                text: body,
+                attachments: files,
+                ksSelectedTerms: ksSelected,
+                ksRules: ksRules,
+                ksOptimisticSpans: ksSpans
+            )
             guard !accepted, draftKey == key, text.isEmpty, attachments.isEmpty, quotedText == nil else { return }
             text = body
             attachments = files
+            selectedKsTerms = ksSelected
             persistCurrentDraft()
         }
     }

@@ -477,6 +477,10 @@ final class MentionTextAttachment: NSTextAttachment {
     }
 }
 
+extension NSAttributedString.Key {
+    static let codegKeysmithSpan = NSAttributedString.Key("app.codeg.keysmithSpan")
+}
+
 /// Converts between raw markdown strings and `UITextView` attributed strings with `MentionTextAttachment`s.
 enum MentionAttributedCodec {
     static let objectReplacementScalar = "\u{FFFC}"
@@ -489,7 +493,8 @@ enum MentionAttributedCodec {
         maxAttachmentWidth: CGFloat = 280,
         dimmedSuffixCount: Int = 0,
         highlightCharIndex: Int? = nil,
-        tintColor: UIColor = .systemBlue
+        tintColor: UIColor = .systemBlue,
+        keysmithSpans: [KsRewriteSpan] = []
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseAttrs: [NSAttributedString.Key: Any] = [
@@ -502,6 +507,9 @@ enum MentionAttributedCodec {
         let clampedDim = min(max(0, dimmedSuffixCount), totalChars)
         let committedCharEnd = max(0, totalChars - clampedDim)
         var runningCharOffset = 0
+        var runningUTF16Offset = 0
+        let dashStyle = NSUnderlineStyle([.single, .patternDash]).rawValue
+        let underlineColor = textColor.withAlphaComponent(isDark ? 0.85 : 0.78)
 
         for segment in MentionParser.parse(raw) {
             switch segment {
@@ -517,9 +525,13 @@ enum MentionAttributedCodec {
                 piece.addAttribute(.font, value: font, range: NSRange(location: 0, length: piece.length))
                 result.append(piece)
                 runningCharOffset += token.rawMarkdown.count
+                runningUTF16Offset += token.rawMarkdown.utf16.count
 
             case .text(let plain):
                 let segCount = plain.count
+                let segUTF16Len = plain.utf16.count
+                let segUTF16Start = runningUTF16Offset
+                let segUTF16End = segUTF16Start + segUTF16Len
                 let piece = NSMutableAttributedString(string: plain, attributes: baseAttrs)
                 if clampedDim > 0 {
                     let dimStart = max(0, committedCharEnd - runningCharOffset)
@@ -543,8 +555,22 @@ enum MentionAttributedCodec {
                         }
                     }
                 }
+                if !keysmithSpans.isEmpty && segUTF16Len > 0 {
+                    for span in keysmithSpans {
+                        let overlapStart = max(segUTF16Start, span.start)
+                        let overlapEnd = min(segUTF16End, span.end)
+                        guard overlapEnd > overlapStart else { continue }
+                        let localRange = NSRange(location: overlapStart - segUTF16Start, length: overlapEnd - overlapStart)
+                        piece.addAttributes([
+                            .underlineStyle: dashStyle,
+                            .underlineColor: underlineColor,
+                            .codegKeysmithSpan: span,
+                        ], range: localRange)
+                    }
+                }
                 result.append(piece)
                 runningCharOffset += segCount
+                runningUTF16Offset = segUTF16End
             }
         }
         return result
@@ -626,24 +652,63 @@ enum MentionAttributedCodec {
     }
 }
 
-/// SwiftUI inline rich text that styles agent/file/bot/session mentions while preserving native wrapping and truncation.
+/// SwiftUI inline rich text that styles agent/file/bot/session mentions and optional Keysmith dashed-underlined spans
+/// while preserving native wrapping, truncation, and per-span tap targets.
 struct MentionInlineText: View {
+    static let ksSpanURLScheme = "codeg-ks"
+
     let text: String
     var fontSize: CGFloat = 15.5
     var textColor: Color
     var isDark: Bool
+    var rewriteSpans: [KsRewriteSpan] = []
 
     var body: some View {
-        renderedText
+        if rewriteSpans.isEmpty {
+            Self.renderMentionText(text, fontSize: fontSize, textColor: textColor, isDark: isDark)
+        } else {
+            renderWithKeysmithSpans
+        }
     }
 
-    private var renderedText: Text {
-        guard MentionParser.containsCandidate(text) else {
-            return Text(text)
+    private var renderWithKeysmithSpans: Text {
+        let slices = KeysmithRewriteEngine.slice(text, spans: rewriteSpans)
+        guard !slices.isEmpty else { return Text(text) }
+        return slices.reduce(Text("")) { partial, slice in
+            switch slice {
+            case .plain(let plain):
+                return partial + Self.renderMentionText(plain, fontSize: fontSize, textColor: textColor, isDark: isDark)
+            case .rewrite(let matched, _, let index):
+                var attr = AttributedString(matched)
+                attr.swiftUI.foregroundColor = textColor
+                attr.swiftUI.underlineStyle = Text.LineStyle(pattern: .dash, color: textColor.opacity(0.85))
+                attr.link = URL(string: "\(Self.ksSpanURLScheme)://span/\(index)")
+                return partial + Text(attr)
+            }
         }
-        let segments = MentionParser.parse(text)
+    }
+
+    static func parseKeysmithSpanIndex(from url: URL) -> Int? {
+        guard url.scheme?.lowercased() == ksSpanURLScheme,
+              url.host?.lowercased() == "span" else {
+            return nil
+        }
+        let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return Int(raw)
+    }
+
+    static func renderMentionText(
+        _ raw: String,
+        fontSize: CGFloat,
+        textColor: Color,
+        isDark: Bool
+    ) -> Text {
+        guard MentionParser.containsCandidate(raw) else {
+            return Text(raw)
+        }
+        let segments = MentionParser.parse(raw)
         guard segments.contains(where: { if case .mention = $0 { return true }; return false }) else {
-            return Text(text)
+            return Text(raw)
         }
 
         let iconSize = round(fontSize * 0.92)
@@ -669,5 +734,76 @@ struct MentionInlineText: View {
                 return partial + iconText + Text("\u{2060}") + labelText
             }
         }
+    }
+}
+
+/// Popover content displaying the exact Keysmith replacement text for an underlined trigger span.
+struct KeysmithSpanPopoverView: View {
+    @Environment(\.codegPalette) private var palette
+    let span: KsRewriteSpan
+    var triggerText: String? = nil
+    var onCancelReplacement: (() -> Void)? = nil
+    @State private var copied = false
+
+    private var headingTrigger: String {
+        if let original = span.original, !original.isEmpty { return original }
+        if let triggerText, !triggerText.isEmpty { return triggerText }
+        return "KS 替换内容"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text(headingTrigger)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Button {
+                    UIPasteboard.general.string = span.replacement
+                    copied = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(copied ? "已复制" : "复制")
+                            .font(CodegTheme.micro.weight(.medium))
+                    }
+                    .foregroundStyle(copied ? palette.success : palette.textSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(palette.elevated, in: Capsule())
+                }
+                .buttonStyle(CodegButtonStyle())
+            }
+
+            Divider().overlay(palette.border)
+
+            ScrollView {
+                Text(span.replacement)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxHeight: 220)
+
+            if let onCancelReplacement {
+                Divider().overlay(palette.border)
+                Button(role: .destructive, action: onCancelReplacement) {
+                    Label("取消此项替换（保持原文）", systemImage: "arrow.uturn.backward")
+                        .font(CodegTheme.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                }
+                .buttonStyle(CodegButtonStyle())
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 240, maxWidth: 320)
     }
 }

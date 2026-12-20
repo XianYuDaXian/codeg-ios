@@ -160,6 +160,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published var liveActivityEnabled: Bool {
+        didSet {
+            activity.isLiveActivityEnabled = liveActivityEnabled
+        }
+    }
+
     @Published private(set) var servers: [CodegServer] = []
     @Published private(set) var activeServerId: UUID?
     @Published private(set) var phase: ShellPhase = .idle
@@ -260,6 +266,7 @@ final class AppModel: ObservableObject {
     private var workspaceSyncEnabled = true
     private var workspaceSocket: CodegEventSocket?
     private var workspaceReload: Task<Void, Never>?
+    private var personalBotsReload: Task<Void, Never>?
     private var workspaceRevision = 0
     private weak var activeChatSession: ChatSession?
     private var refreshTask: Task<Void, Never>?
@@ -330,15 +337,23 @@ final class AppModel: ObservableObject {
 
         let relay = ActivityOpenRelay()
         openRelay = relay
-        activity = ActivityCoordinator { type, _, payload in
+        let coordinator = ActivityCoordinator { type, _, payload in
             relay.open?(type, payload)
         }
+        activity = coordinator
+        self.liveActivityEnabled = coordinator.isLiveActivityEnabled
         activity.onActiveCountChanged = { [weak self] count in
             guard let self else { return }
             self.keepAlive.setActivityCount(count)
         }
-        activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
-            self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
+        activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError, isWaiting in
+            self?.presentForegroundToast(
+                sessionId: sessionId,
+                title: title,
+                subtitle: subtitle,
+                isError: isError,
+                isWaiting: isWaiting
+            )
         }
         activity.onTurnClock = { [weak self] server, session, start in
             guard let self, self.activeServerId == UUID(uuidString: server), let id = Int(session) else { return }
@@ -563,6 +578,7 @@ final class AppModel: ObservableObject {
         activeServerId = store.activeId
         configureForActiveServer()
         syncServerDirectoryForShare()
+        Task { await activity.requestNotificationAuthorizationIfNeeded() }
     }
 
     func select(_ id: UUID) {
@@ -593,21 +609,38 @@ final class AppModel: ObservableObject {
         workspaceSyncEnabled = enabled
         workspaceRevision += 1
         workspaceReload?.cancel()
+        personalBotsReload?.cancel()
         workspaceSocket?.disconnect()
         workspaceSocket = nil
         guard enabled, let client else { return }
         let socket = CodegEventSocket(baseURL: client.baseURL, token: client.token)
         workspaceSocket = socket
         socket.onFrame = { [weak self, weak socket] frame in
-            guard let self, self.workspaceSocket === socket, let change = ConversationChange(frame: frame) else { return }
+            guard let self, self.workspaceSocket === socket else { return }
+            let channel = (frame["channel"] as? String) ?? (frame["event"] as? String) ?? ""
+            if channel == "personal-agent://bots" || channel == "personal-agent://changed" {
+                self.schedulePersonalBotsReload()
+                return
+            }
+            guard let change = ConversationChange(frame: frame) else { return }
             self.receiveWorkspaceChange(change)
         }
         socket.onState = { [weak self, weak socket] state in
             guard let self, self.workspaceSocket === socket, state == .open else { return }
             // The global channel has no replay. Reconcile after subscribing, including first open.
             self.scheduleWorkspaceReload()
+            self.schedulePersonalBotsReload()
         }
         socket.connect()
+    }
+
+    private func schedulePersonalBotsReload() {
+        personalBotsReload?.cancel()
+        personalBotsReload = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshPersonalBots()
+        }
     }
 
     private func receiveWorkspaceChange(_ change: ConversationChange) {
@@ -858,33 +891,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func matchingKsHits(for text: String, agentType: String) -> [KsRewriteHit] {
-        guard !text.isEmpty, let rules = ksRulesByAgent[agentType] else { return [] }
-        let lowerText = text.lowercased()
-        var hits: [KsRewriteHit] = []
-        var seen = Set<String>()
+    func ksPreviewRules(for agentType: String) -> [KsPreviewRule] {
+        guard let rules = ksRulesByAgent[agentType] else { return [] }
+        return KeysmithRewriteEngine.buildPreviewRules(from: rules)
+    }
 
-        for entry in rules.entries where entry.enabled {
-            let target = entry.effectiveTarget
-            guard !target.isEmpty else { continue }
-            for variant in entry.variants {
-                let needle = variant.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !needle.isEmpty, !seen.contains(needle.lowercased()) else { continue }
-                if lowerText.contains(needle.lowercased()) {
-                    seen.insert(needle.lowercased())
-                    hits.append(KsRewriteHit(from: needle, to: target))
-                }
-            }
-        }
-        for rule in rules.official {
-            let needle = rule.from.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !needle.isEmpty, !rule.to.isEmpty, !seen.contains(needle.lowercased()) else { continue }
-            if lowerText.contains(needle.lowercased()) {
-                seen.insert(needle.lowercased())
-                hits.append(KsRewriteHit(from: needle, to: rule.to))
-            }
-        }
-        return hits
+    func matchingKsHits(for text: String, agentType: String) -> [KsRewriteHit] {
+        KeysmithRewriteEngine.findRewriteHits(in: text, rules: ksPreviewRules(for: agentType))
     }
 
     func queueComposerInsert(_ snippet: String) {
@@ -933,16 +946,36 @@ final class AppModel: ObservableObject {
     }
 
     func emitPersonalAgentActivity(_ signal: ActivitySignal) {
+        if signal.state == CodegActivityState.running {
+            keepAlive.beginTurn(key: "pa:\(signal.sessionId)", reason: "pa_turn_start")
+            Task { await activity.requestNotificationAuthorizationIfNeeded() }
+        }
         activityUpdate(signal)
+        if CodegActivityState.isTerminal(signal.state) {
+            if activity.hasPendingUpdates {
+                keepAlive.endTurn(reason: "pa_turn_end") { [weak self] in
+                    await self?.activity.flushPendingUpdates()
+                }
+            } else {
+                keepAlive.endTurn(reason: "pa_turn_end")
+            }
+        }
     }
 
-    func presentForegroundToast(sessionId: String, title: String, subtitle: String, isError: Bool) {
+    func presentForegroundToast(
+        sessionId: String,
+        title: String,
+        subtitle: String,
+        isError: Bool,
+        isWaiting: Bool = false
+    ) {
         foregroundToastDismissTask?.cancel()
         foregroundToast = ForegroundCompletionToast(
             sessionId: sessionId,
             title: title,
             subtitle: subtitle,
             isError: isError,
+            isWaiting: isWaiting,
             isPersonalAgent: sessionId.hasPrefix("pa:")
         )
         foregroundToastDismissTask = Task { @MainActor [weak self] in
@@ -1186,6 +1219,7 @@ final class AppModel: ObservableObject {
             if ms != nil {
                 let key = "chat:\(ObjectIdentifier(session).hashValue):\(session.turnEpoch)"
                 self.keepAlive.beginTurn(key: key)
+                Task { await self.activity.requestNotificationAuthorizationIfNeeded() }
             } else if self.activity.hasPendingUpdates {
                 self.keepAlive.endTurn { [weak self] in
                     await self?.activity.flushPendingUpdates()

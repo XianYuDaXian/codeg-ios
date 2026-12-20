@@ -91,14 +91,29 @@ struct SettingsView: View {
                     NavigationLink {
                         DiagnosticsView()
                     } label: {
-                        settingsRow(icon: "waveform.path.ecg", title: "调试日志", detail: "灵动岛实验室")
+                        settingsRow(
+                            icon: "waveform.path.ecg",
+                            title: "调试日志",
+                            detail: model.liveActivityEnabled ? "灵动岛实验室" : "本机日志"
+                        )
                     }
+                    Toggle(isOn: $model.liveActivityEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("灵动岛 / 实时活动")
+                                .font(.system(size: 15))
+                                .foregroundStyle(palette.text)
+                            Text("默认关闭。关闭后将立即结束存量灵动岛活动并禁用实验室，继续保留后台保活与 App 内/系统通知。")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
+                    .tint(palette.accent)
                     Toggle(isOn: $model.bgKeepAliveEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("任务期后台按需保活")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("仅在有 Agent 运行时保持连接，实时更新灵动岛与通知；结束后自动释放。")
+                            Text("仅在有 Agent 运行时保持连接，实时送达系统通知（开启灵动岛时同步刷新）；结束后自动释放。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }

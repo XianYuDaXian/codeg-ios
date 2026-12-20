@@ -13,6 +13,7 @@ struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var measuredHeight: CGFloat
+    var maxHeight: CGFloat = 132
     var placeholder: String
     var textColor: UIColor
     var placeholderColor: UIColor
@@ -22,6 +23,8 @@ struct PasteableTextView: UIViewRepresentable {
     var highlightCharIndex: Int? = nil
     var desiredCursorUTF16: Int? = nil
     var desiredCursorNonce: Int = 0
+    var keysmithSpans: [KsRewriteSpan] = []
+    var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)? = nil
     var onCursorChange: ((Int) -> Void)? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
@@ -47,6 +50,9 @@ struct PasteableTextView: UIViewRepresentable {
         tv.onPastePayloads = { payloads in
             context.coordinator.parent.onPastePayloads(payloads)
         }
+        tv.onTapKeysmithSpan = { span in
+            context.coordinator.parent.onTapKeysmithSpan?(span)
+        }
         tv.placeholderText = placeholder
         tv.placeholderColor = placeholderColor
         tv.resetTypingAttributes()
@@ -67,8 +73,14 @@ struct PasteableTextView: UIViewRepresentable {
 
         if uiView.markedTextRange == nil {
             let currentRaw = uiView.serializedText()
-            let styleKey = CodegComposerTextView.RenderStyle(dark: isDark, text: textColor, tint: tintColor,
-                dimmed: dimmedSuffixCount, highlight: highlightCharIndex)
+            let styleKey = CodegComposerTextView.RenderStyle(
+                dark: isDark,
+                text: textColor,
+                tint: tintColor,
+                dimmed: dimmedSuffixCount,
+                highlight: highlightCharIndex,
+                keysmithSpans: keysmithSpans
+            )
             let hasExplicitCursor = desiredCursorNonce != uiView.lastAppliedCursorNonce
             let needsRebuild = currentRaw != text
                 || styleKey != uiView.lastRenderedStyleKey
@@ -101,7 +113,8 @@ struct PasteableTextView: UIViewRepresentable {
                     maxAttachmentWidth: uiView.maxMentionChipWidth(),
                     dimmedSuffixCount: dimmedSuffixCount,
                     highlightCharIndex: highlightCharIndex,
-                    tintColor: tintColor
+                    tintColor: tintColor,
+                    keysmithSpans: keysmithSpans
                 )
                 let newDisplayCursor = min(
                     MentionAttributedCodec.displayOffset(forRawUTF16Offset: targetRawCursor, in: text),
@@ -128,6 +141,18 @@ struct PasteableTextView: UIViewRepresentable {
                 uiView.resetTypingAttributes()
                 uiView.isProgrammaticUpdate = false
                 context.coordinator.lastReportedCursor = requested
+            }
+        }
+
+        if abs(uiView.lastAppliedMaxHeight - maxHeight) > 0.5 {
+            uiView.lastAppliedMaxHeight = maxHeight
+            context.coordinator.recalcHeight(uiView)
+            if isFocused {
+                let targetRange = uiView.selectedRange
+                DispatchQueue.main.async {
+                    guard targetRange.location <= uiView.attributedText.length else { return }
+                    uiView.scrollRangeToVisible(targetRange)
+                }
             }
         }
 
@@ -183,7 +208,8 @@ struct PasteableTextView: UIViewRepresentable {
                     maxAttachmentWidth: tv.maxMentionChipWidth(),
                     dimmedSuffixCount: parent.dimmedSuffixCount,
                     highlightCharIndex: parent.highlightCharIndex,
-                    tintColor: tv.tintColor
+                    tintColor: tv.tintColor,
+                    keysmithSpans: parent.keysmithSpans
                 )
                 let displayCursor = min(
                     MentionAttributedCodec.displayOffset(forRawUTF16Offset: rawCursor, in: raw),
@@ -228,7 +254,7 @@ struct PasteableTextView: UIViewRepresentable {
             let width = textView.bounds.width > 20 ? textView.bounds.width : 260
             let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
             let minH: CGFloat = 34
-            let maxH: CGFloat = 132
+            let maxH: CGFloat = max(minH, parent.maxHeight)
             let clamped = min(maxH, max(minH, fitting.height))
             textView.isScrollEnabled = true
             if abs(parent.measuredHeight - clamped) > 0.5 {
@@ -240,18 +266,21 @@ struct PasteableTextView: UIViewRepresentable {
     }
 }
 
-final class CodegComposerTextView: UITextView {
+final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
     var onPastePayloads: (([PastedPayload]) -> Void)?
+    var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)?
     var baseFont: UIFont = UIFont.systemFont(ofSize: 15.5)
     var baseTextColor: UIColor = .label
     var isDarkTheme: Bool = true
     var lastAppliedCursorNonce: Int = 0
+    var lastAppliedMaxHeight: CGFloat = 132
     struct RenderStyle: Equatable {
         let dark: Bool
         let text: UIColor
         let tint: UIColor
         let dimmed: Int
         let highlight: Int?
+        let keysmithSpans: [KsRewriteSpan]
     }
     var lastRenderedStyleKey: RenderStyle?
     var isProgrammaticUpdate = false
@@ -292,6 +321,47 @@ final class CodegComposerTextView: UITextView {
             placeholderLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
         ])
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleKeysmithTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        addGestureRecognizer(tap)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    @objc private func handleKeysmithTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              let onTapKeysmithSpan,
+              attributedText.length > 0 else { return }
+        let point = recognizer.location(in: self)
+        guard let span = keysmithSpan(at: point) else { return }
+        onTapKeysmithSpan(span)
+    }
+
+    func keysmithSpan(at point: CGPoint) -> KsRewriteSpan? {
+        guard attributedText.length > 0 else { return nil }
+        guard let textPosition = closestPosition(to: point) else { return nil }
+        let offset = offset(from: beginningOfDocument, to: textPosition)
+        let candidateIndices = [offset, offset - 1].filter { $0 >= 0 && $0 < attributedText.length }
+        for idx in candidateIndices {
+            guard let span = attributedText.attribute(.codegKeysmithSpan, at: idx, effectiveRange: nil) as? KsRewriteSpan else {
+                continue
+            }
+            if let startPos = position(from: beginningOfDocument, offset: idx),
+               let endPos = position(from: startPos, offset: 1),
+               let range = textRange(from: startPos, to: endPos) {
+                let rect = firstRect(for: range).insetBy(dx: -8, dy: -8)
+                if rect.contains(point) {
+                    return span
+                }
+            }
+        }
+        return nil
     }
 
     func resetTypingAttributes() {

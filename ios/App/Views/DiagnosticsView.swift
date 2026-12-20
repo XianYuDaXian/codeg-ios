@@ -25,13 +25,18 @@ struct DiagnosticsView: View {
             } footer: {
                 Text(log.testing ? "测试期间持续记录，停止后恢复原设置。" : "日志保存在本机，最多约 4 MB。导出前可查看记录。")
             }
-            Section("灵动岛实验室") {
+            Section {
+                if !model.liveActivityEnabled {
+                    Text("灵动岛 / 实时活动总开关已关闭，请先在「设置中心 → 本机 iOS 客户端」开启后再运行实验室。")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
                 Picker("脚本来源", selection: $folderID) {
                     Text("内置演示").tag(Int?.none)
                     ForEach(model.folders) { folder in
                         Text(folder.alias ?? folder.name).tag(Optional(folder.id))
                     }
-                }.disabled(lab.running)
+                }.disabled(lab.running || !model.liveActivityEnabled)
                 if workspace != nil {
                     Text("ios/IslandLab/scenario.json").font(.caption.monospaced()).textSelection(.enabled)
                 }
@@ -44,8 +49,10 @@ struct DiagnosticsView: View {
                 } else {
                     Button { lab.start(model: model, folder: workspace) } label: {
                         Label(workspace == nil ? "运行演示" : "开始热加载", systemImage: "play.fill")
-                    }.disabled(folderID != nil && workspace == nil)
+                    }.disabled(!model.liveActivityEnabled || (folderID != nil && workspace == nil))
                 }
+            } header: {
+                Text("灵动岛实验室")
             }
             Section("最近记录") {
                 if preview.isEmpty { Text("暂无记录").foregroundStyle(.secondary) }

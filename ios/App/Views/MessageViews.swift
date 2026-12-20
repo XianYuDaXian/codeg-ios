@@ -266,6 +266,56 @@ enum UserMessageSanitizer {
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Cleans user text while shifting UTF-16 `KsRewriteSpan` offsets when only leading/trailing
+    /// whitespace is trimmed, or re-anchoring spans safely when wrapper tags are stripped.
+    static func cleanWithSpans(_ raw: String, spans: [KsRewriteSpan]?) -> (text: String, spans: [KsRewriteSpan]) {
+        guard let spans, !spans.isEmpty else {
+            return (clean(raw), [])
+        }
+        if !raw.contains("<") {
+            let leadingCount = raw.prefix(while: \.isWhitespace).utf16.count
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedLen = cleaned.utf16.count
+            let shifted: [KsRewriteSpan] = spans.compactMap { span in
+                let start = span.start - leadingCount
+                let end = span.end - leadingCount
+                guard start >= 0, end <= cleanedLen, start < end else { return nil }
+                return KsRewriteSpan(start: start, end: end, replacement: span.replacement, original: span.original)
+            }
+            return (cleaned, shifted)
+        }
+        let cleaned = clean(raw)
+        let cleanedLen = cleaned.utf16.count
+        if cleaned == raw {
+            let valid = spans.filter { $0.start >= 0 && $0.end <= cleanedLen && $0.start < $0.end }
+            return (cleaned, valid)
+        }
+        // Fallback when wrapper tags were stripped: relocate spans in order by `original` if available.
+        let ns = cleaned as NSString
+        var cursor = 0
+        var relocated: [KsRewriteSpan] = []
+        for span in spans {
+            if let orig = span.original, !orig.isEmpty, cursor < cleanedLen {
+                let found = ns.range(of: orig, options: [], range: NSRange(location: cursor, length: cleanedLen - cursor))
+                if found.location != NSNotFound && found.length > 0 {
+                    relocated.append(KsRewriteSpan(
+                        start: found.location,
+                        end: found.location + found.length,
+                        replacement: span.replacement,
+                        original: orig
+                    ))
+                    cursor = found.location + found.length
+                    continue
+                }
+            }
+            if span.start >= cursor && span.end <= cleanedLen && span.start < span.end {
+                relocated.append(span)
+                cursor = span.end
+            }
+        }
+        return (cleaned, relocated)
+    }
 }
 
 func assistantPlainText(_ blocks: [ContentBlock]) -> String {
@@ -317,18 +367,19 @@ struct TurnView: View {
     @ViewBuilder
     private var userBody: some View {
         let pieces = turnPieces(turn.blocks)
+        let textSpanMap = Self.keysmithSpansByPieceId(blocks: turn.blocks, allSpans: turn.keysmithSpans)
         if pieces.isEmpty, let fallback = joinedText, !fallback.isEmpty {
-            let cleaned = UserMessageSanitizer.clean(fallback)
-            if !cleaned.isEmpty {
-                UserBubble(text: cleaned)
+            let resolved = UserMessageSanitizer.cleanWithSpans(fallback, spans: turn.keysmithSpans?.first)
+            if !resolved.text.isEmpty {
+                UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
             }
         }
         ForEach(pieces) { piece in
             switch piece.body {
             case .text(let text):
-                let cleaned = UserMessageSanitizer.clean(text)
-                if !cleaned.isEmpty {
-                    UserBubble(text: cleaned)
+                let resolved = UserMessageSanitizer.cleanWithSpans(text, spans: textSpanMap[piece.id])
+                if !resolved.text.isEmpty {
+                    UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
                 }
             case .image(let data, let mime, let uri):
                 BlockImage(data: data, mimeType: mime, uri: uri)
@@ -338,6 +389,26 @@ struct TurnView: View {
                 pieceView(piece)
             }
         }
+    }
+
+    /// Maps 2D `keysmith_spans` (indexed by `.text` block ordinal, mirroring Web `content-parts-renderer.tsx:419`)
+    /// onto `TurnPiece.id` (`"text-\(blockIndex)"`).
+    static func keysmithSpansByPieceId(
+        blocks: [ContentBlock],
+        allSpans: [[KsRewriteSpan]]?
+    ) -> [String: [KsRewriteSpan]] {
+        guard let allSpans, !allSpans.isEmpty else { return [:] }
+        var map: [String: [KsRewriteSpan]] = [:]
+        var textIndex = 0
+        for (blockIndex, block) in blocks.enumerated() {
+            if case .text = block {
+                if textIndex < allSpans.count, !allSpans[textIndex].isEmpty {
+                    map["text-\(blockIndex)"] = allSpans[textIndex]
+                }
+                textIndex += 1
+            }
+        }
+        return map
     }
 
     private var assistantBody: some View {
@@ -1194,13 +1265,22 @@ struct UserBubble: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.messageActions) private var messageActions
+    @Environment(\.openURL) private var parentOpenURL
     let text: String
+    var rewriteSpans: [KsRewriteSpan] = []
     var isCollapsible: Bool = false
     @Binding var expanded: Bool
     @State private var shareItem: ShareTextItem?
+    @State private var inspectedKsSpan: KsRewriteSpan?
 
-    init(text: String, isCollapsible: Bool = false, expanded: Binding<Bool> = .constant(false)) {
+    init(
+        text: String,
+        rewriteSpans: [KsRewriteSpan] = [],
+        isCollapsible: Bool = false,
+        expanded: Binding<Bool> = .constant(false)
+    ) {
         self.text = text
+        self.rewriteSpans = rewriteSpans
         self.isCollapsible = isCollapsible
         _expanded = expanded
     }
@@ -1212,8 +1292,25 @@ struct UserBubble: View {
                 text: text,
                 fontSize: 15.5,
                 textColor: palette.userBubbleText,
-                isDark: palette.appearance != .paper
+                isDark: palette.appearance != .paper,
+                rewriteSpans: rewriteSpans
             )
+                .environment(\.openURL, OpenURLAction { url in
+                    if let idx = MentionInlineText.parseKeysmithSpanIndex(from: url),
+                       rewriteSpans.indices.contains(idx) {
+                        inspectedKsSpan = rewriteSpans[idx]
+                        return .handled
+                    }
+                    parentOpenURL(url)
+                    return .handled
+                })
+                .popover(item: $inspectedKsSpan) { span in
+                    KeysmithSpanPopoverView(
+                        span: span,
+                        triggerText: sliceText(for: span)
+                    )
+                    .presentationCompactAdaptation(.popover)
+                }
                 .font(CodegTheme.body)
                 .lineLimit(isCollapsible && !expanded ? 8 : nil)
                 .truncationMode(.tail)
@@ -1296,6 +1393,12 @@ struct UserBubble: View {
                     .padding(6)
             }
         }
+    }
+
+    private func sliceText(for span: KsRewriteSpan) -> String? {
+        let ns = text as NSString
+        guard span.start >= 0, span.end <= ns.length, span.start < span.end else { return nil }
+        return ns.substring(with: NSRange(location: span.start, length: span.end - span.start))
     }
 }
 

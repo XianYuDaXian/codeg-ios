@@ -152,6 +152,7 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     let completedAt: String?
     let sourceTurnId: String?
     let usage: TurnUsage?
+    let keysmithSpans: [[KsRewriteSpan]]?
 
     var actionTurnId: String {
         if let s = sourceTurnId, !s.isEmpty { return s }
@@ -159,7 +160,7 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, blocks, timestamp, model, durationMs, completedAt, sourceTurnId, usage
+        case id, role, blocks, timestamp, model, durationMs, completedAt, sourceTurnId, usage, keysmithSpans
     }
 
     init(from decoder: Decoder) throws {
@@ -173,6 +174,7 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
         completedAt = try container.decodeIfPresent(String.self, forKey: .completedAt)
         sourceTurnId = try container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         usage = try container.decodeIfPresent(TurnUsage.self, forKey: .usage)
+        keysmithSpans = try container.decodeIfPresent([[KsRewriteSpan]].self, forKey: .keysmithSpans)
     }
 }
 
@@ -291,6 +293,22 @@ struct AcpAgentInfo: Decodable, Equatable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case agentType, name, description, available, enabled, sortOrder
+    }
+
+    init(
+        agentType: String,
+        name: String,
+        description: String? = nil,
+        available: Bool = true,
+        enabled: Bool = true,
+        sortOrder: Int = 0
+    ) {
+        self.agentType = agentType
+        self.name = name
+        self.description = description
+        self.available = available
+        self.enabled = enabled
+        self.sortOrder = sortOrder
     }
 
     init(from decoder: Decoder) throws {
@@ -1257,6 +1275,12 @@ struct KsOfficialRule: Decodable, Equatable {
         case packId, from, to
     }
 
+    init(packId: String = "", from: String, to: String) {
+        self.packId = packId
+        self.from = from
+        self.to = to
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         packId = try c.decodeIfPresent(String.self, forKey: .packId) ?? ""
@@ -1284,6 +1308,24 @@ struct KsUserRule: Decodable, Equatable {
         case id, anchorFrom, to, toSnapshot, officialTo, variants, enabled
     }
 
+    init(
+        id: String = "",
+        anchorFrom: String = "",
+        to: String? = nil,
+        toSnapshot: String = "",
+        officialTo: String? = nil,
+        variants: [String] = [],
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.anchorFrom = anchorFrom
+        self.to = to
+        self.toSnapshot = toSnapshot
+        self.officialTo = officialTo
+        self.variants = variants
+        self.enabled = enabled
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
@@ -1304,15 +1346,14 @@ struct KsRulesResponse: Decodable, Equatable {
         case entries, official
     }
 
+    init(entries: [KsUserRule] = [], official: [KsOfficialRule] = []) {
+        self.entries = entries
+        self.official = official
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         entries = try c.decodeIfPresent([KsUserRule].self, forKey: .entries) ?? []
         official = try c.decodeIfPresent([KsOfficialRule].self, forKey: .official) ?? []
     }
-}
-
-struct KsRewriteHit: Identifiable, Equatable {
-    let from: String
-    let to: String
-    var id: String { from }
 }

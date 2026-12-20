@@ -324,6 +324,7 @@ struct ChatContent: View {
     @State private var rewindRequest: RewindTurnRequest?
     @State private var forkConfirmTurnId: String?
     @State private var previewProcessRequest: PASessionPreviewRequest?
+    @State private var viewportHeight: CGFloat = 0
 
     private var hasPrimaryPersonalBot: Bool {
         model.personalBots.contains(where: \.isPrimary)
@@ -502,7 +503,12 @@ struct ChatContent: View {
                                                 BlockImage(rawData: only.data, mimeType: only.mimeType)
                                             }
                                             if let pending = session.pendingUserText, !pending.isEmpty {
-                                                UserBubble(text: pending, isCollapsible: true, expanded: $expandedPendingUser)
+                                                UserBubble(
+                                                    text: pending,
+                                                    rewriteSpans: session.pendingUserKeysmithSpans?.first ?? [],
+                                                    isCollapsible: true,
+                                                    expanded: $expandedPendingUser
+                                                )
                                             }
                                         }
                                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -700,6 +706,17 @@ struct ChatContent: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { viewportHeight = geo.size.height }
+                    .onChange(of: geo.size.height) { _, next in
+                        if abs(viewportHeight - next) > 1 {
+                            viewportHeight = next
+                        }
+                    }
+            }
+        )
         .overlay {
             if session.isCompacting {
                 ZStack {
@@ -1026,6 +1043,7 @@ struct ChatContent: View {
             ComposerBar(
                 session: session,
                 voiceUI: model.voiceUI,
+                availableViewportHeight: viewportHeight,
                 onOpenFolderPicker: onOpenFolderPicker,
                 onOpenModelConfig: onOpenModelConfig,
                 onOpenAsyncTasks: onOpenAsyncTasks

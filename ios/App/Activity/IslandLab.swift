@@ -67,6 +67,11 @@ final class IslandLab: ObservableObject {
 
     func start(model: AppModel, folder: FolderDetail?) {
         guard !running else { return }
+        guard model.liveActivityEnabled else {
+            issue = "请先在设置中开启「灵动岛 / 实时活动」后再启动实验室"
+            status = "灵动岛已关闭"
+            return
+        }
         self.model = model
         CodegLiveActivityActionBridge.onLabAction = { [weak self] stop in
             ClientLog.shared.record("lab", stop ? "stop tapped" : "replay tapped")

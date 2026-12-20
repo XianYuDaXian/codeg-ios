@@ -5,18 +5,120 @@ import UIKit
 import UserNotifications
 import WidgetKit
 
+/// Pure routing decision for foreground in-app banners vs background system notifications.
+enum ActivityNotificationRoute: Equatable {
+    case none
+    case inAppBanner
+    case systemNotification
+}
+
+enum ActivityNotificationRouter {
+    static func route(
+        state: String,
+        isAppForeground: Bool,
+        isDeviceLocked: Bool,
+        liveActivityEnabled: Bool,
+        deliveredViaLiveActivity: Bool
+    ) -> ActivityNotificationRoute {
+        let isWaiting = state == CodegActivityState.waiting
+        let isTerminal = CodegActivityState.isTerminal(state)
+        guard isWaiting || isTerminal else { return .none }
+        if isAppForeground && !isDeviceLocked {
+            // Foreground (including currently viewed chat): always use in-app banner, never system notification.
+            return .inAppBanner
+        }
+        // Background or locked: always deliver system notification when Live Activity is off,
+        // locked, waiting for user input/approval, terminal, or Live Activity failed to show.
+        if !liveActivityEnabled || isDeviceLocked || isTerminal || isWaiting || !deliveredViaLiveActivity {
+            return .systemNotification
+        }
+        return .none
+    }
+}
+
+/// Deduplicates notification events across live updates, late prompt suggestions, and server reconciles.
+struct ActivityNotificationDeduplicator {
+    private var announcedKeys: Set<String> = []
+    private var announcedOrder: [String] = []
+    private var lastAnnouncedStateBySession: [String: (state: String, pendingRequestId: String?)] = [:]
+    private let maxHistory = 128
+
+    mutating func shouldAnnounce(
+        sessionKey: String,
+        turnId: String,
+        state: String,
+        pendingRequestId: String?,
+        isReconcile: Bool,
+        hadPreviousKnown: Bool,
+        previousTurnId: String?,
+        previousState: String?,
+        previousPendingRequestId: String?
+    ) -> Bool {
+        guard state == CodegActivityState.waiting || CodegActivityState.isTerminal(state) else {
+            return false
+        }
+        let normalizedReq = pendingRequestId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eventKey = "\(sessionKey)|\(turnId)|\(state)|\(normalizedReq)"
+        if announcedKeys.contains(eventKey) {
+            return false
+        }
+
+        if isReconcile {
+            if !hadPreviousKnown {
+                // Cold-start / first reconcile: only alert if actively waiting for user action.
+                guard state == CodegActivityState.waiting else { return false }
+            } else if previousState == state && (previousPendingRequestId ?? "") == normalizedReq {
+                return false
+            }
+            if let last = lastAnnouncedStateBySession[sessionKey],
+               last.state == state,
+               (last.pendingRequestId ?? "") == normalizedReq {
+                return false
+            }
+        } else {
+            let changed = previousTurnId != turnId
+                || previousState != state
+                || (previousPendingRequestId ?? "") != normalizedReq
+            guard changed else { return false }
+        }
+
+        announcedKeys.insert(eventKey)
+        announcedOrder.append(eventKey)
+        if announcedOrder.count > maxHistory {
+            let evicted = announcedOrder.removeFirst()
+            announcedKeys.remove(evicted)
+        }
+        lastAnnouncedStateBySession[sessionKey] = (state, normalizedReq.isEmpty ? nil : normalizedReq)
+        return true
+    }
+
+    mutating func noteRunning(sessionKey: String) {
+        lastAnnouncedStateBySession.removeValue(forKey: sessionKey)
+    }
+
+    mutating func reset() {
+        announcedKeys.removeAll()
+        announcedOrder.removeAll()
+        lastAnnouncedStateBySession.removeAll()
+    }
+}
+
 /// Local Live Activities and local notifications for Codeg.
 ///
 /// Works in real time in the background when paired with `BackgroundKeepAlive`,
-/// displays rich thinking/tool summaries + interactive buttons in Dynamic Island,
-/// and reconciles against `/api/ios/activities` on foreground resume.
+/// optionally displays Dynamic Island / Live Activity when enabled by the user (default OFF),
+/// and routes foreground in-app banners + background system notifications without duplicates.
 @MainActor
 final class ActivityCoordinator {
+    static let liveActivityEnabledKey = "codeg.ios.liveActivityEnabled"
+
+    private let defaults: UserDefaults
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay()
     private let session: URLSession
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
+    private var deduplicator = ActivityNotificationDeduplicator()
     private var notificationIds: [String: String] = [:]
     private var credentials: ServerCredentials?
     private var observers: [NSObjectProtocol] = []
@@ -37,9 +139,23 @@ final class ActivityCoordinator {
     private var observation: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
 
+    /// Master switch for Live Activity / Dynamic Island (persisted; defaults to OFF).
+    var isLiveActivityEnabled: Bool {
+        didSet {
+            defaults.set(isLiveActivityEnabled, forKey: Self.liveActivityEnabledKey)
+            guard isLiveActivityEnabled != oldValue else { return }
+            ClientLog.shared.record("activity", "liveActivityEnabled=\(isLiveActivityEnabled)")
+            if !isLiveActivityEnabled {
+                disableLiveActivitiesImmediately()
+            } else {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+        }
+    }
+
     var onTurnClock: ((String, String, Int64) -> Void)?
     var onActiveCountChanged: ((Int) -> Void)?
-    var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool) -> Void)?
+    var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool, _ isWaiting: Bool) -> Void)?
     var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
 
     // ActivityAttributes (including the deep-link target) are immutable. Retire the old
@@ -67,8 +183,14 @@ final class ActivityCoordinator {
         relay.visibleSessionId = sessionId
     }
 
-    init(emit: @escaping NativeEmit, session: URLSession? = nil) {
+    init(emit: @escaping NativeEmit, session: URLSession? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.emit = emit
+        if defaults.object(forKey: Self.liveActivityEnabledKey) == nil {
+            self.isLiveActivityEnabled = false
+        } else {
+            self.isLiveActivityEnabled = defaults.bool(forKey: Self.liveActivityEnabledKey)
+        }
         if let session {
             self.session = session
         } else {
@@ -77,13 +199,44 @@ final class ActivityCoordinator {
             configuration.waitsForConnectivity = false
             self.session = URLSession(configuration: configuration)
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        if isLiveActivityEnabled {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         relay.onOpen = { [weak self] url in
             self?.open(url)
         }
         claimNotificationDelegateIfVacant()
         adoptExisting()
         observeLifecycle()
+    }
+
+    func disableLiveActivitiesImmediately() {
+        IslandLab.shared.stop("灵动岛总开关已关闭")
+        for task in deferredEndTasks.values { task.cancel() }
+        deferredEndTasks.removeAll()
+        for task in observation.values { task.cancel() }
+        observation.removeAll()
+        lastExpansion.removeAll()
+        let tracked = activities
+        activities.removeAll()
+        onActiveCountChanged?(0)
+        for activity in tracked.values {
+            Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+        for systemActivity in Activity<CodegActivityAttributes>.activities {
+            Task { await systemActivity.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    /// Requests system notification permission proactively while in foreground so background alerts work.
+    func requestNotificationAuthorizationIfNeeded() async {
+        claimNotificationDelegateIfVacant()
+        guard UIApplication.shared.applicationState == .active else { return }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .notDetermined, !askedNotificationAuth else { return }
+        askedNotificationAuth = true
+        _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
     }
 
     deinit {
@@ -140,6 +293,7 @@ final class ActivityCoordinator {
         chain = nil
         credentials = nil
         known.removeAll()
+        deduplicator.reset()
         focus = ActivityFocus()
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
@@ -175,8 +329,9 @@ final class ActivityCoordinator {
     }
 
     func updateVoiceOverlay(serverId: String, sessionId: String, isRecording: Bool, transcript: String) {
+        guard isLiveActivityEnabled else { return }
         enqueue { [weak self] in
-            guard let self else { return }
+            guard let self, self.isLiveActivityEnabled else { return }
             let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
             guard let activity = self.activities[key] else { return }
             var next = activity.content.state
@@ -284,7 +439,8 @@ final class ActivityCoordinator {
     private func apply(_ update: ActivityUpdate, source: UpdateSource) async {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         let previous = known[key]
-        if !focus.accepts(key), !CodegActivityState.isTerminal(update.state) {
+        let isWaitingOrTerminal = update.state == CodegActivityState.waiting || CodegActivityState.isTerminal(update.state)
+        if !focus.accepts(key), !isWaitingOrTerminal {
             ClientLog.shared.record("activity", "skip unfocused")
             return
         }
@@ -296,7 +452,12 @@ final class ActivityCoordinator {
         if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
             return
         }
-        let stateChanged = previous?.turnId != update.turnId || previous?.state != update.state
+        if update.state == CodegActivityState.running {
+            deduplicator.noteRunning(sessionKey: key)
+        }
+        let stateChanged = previous?.turnId != update.turnId
+            || previous?.state != update.state
+            || previous?.pendingRequestId != update.pendingRequestId
         let now = Date()
         let current = activities[key]?.content.state
         if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
@@ -359,23 +520,25 @@ final class ActivityCoordinator {
             sessionTitle: resolvedTitle,
             agentName: resolvedAgent,
             connectionId: resolvedConnId,
-            serverTurnId: source == .reconcile ? update.turnId : (update.newTurn ? nil : previous?.serverTurnId)
+            serverTurnId: source == .reconcile ? update.turnId : (update.newTurn ? nil : previous?.serverTurnId),
+            pendingRequestId: enriched.pendingRequestId
         )
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
         let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
-        let isViewingThisInForeground = isAppForeground
-            && (visibleSessionId?.isEmpty == false)
-            && visibleSessionId == enriched.sessionId
-        let wantsAlert = stateChanged && shouldAnnounce(source, previous: previous, update: enriched) && !isViewingThisInForeground
-        let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
-        let progressAlert = focus.accepts(key) && source == .live && !isDeviceLocked && !isAppForeground &&
-            ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
-                                         newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
-                                         elapsed: elapsed)
-        let alertConfig = (progressAlert || (wantsAlert && !isAppForeground)) ? Self.alertConfiguration(for: enriched) : nil
-        if alertConfig != nil { lastExpansion[key] = now }
+        let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
+        let wantsAlert = deduplicator.shouldAnnounce(
+            sessionKey: key,
+            turnId: enriched.turnId,
+            state: enriched.state,
+            pendingRequestId: enriched.pendingRequestId,
+            isReconcile: source == .reconcile,
+            hadPreviousKnown: previous != nil,
+            previousTurnId: previous?.turnId,
+            previousState: previous?.state,
+            previousPendingRequestId: previous?.pendingRequestId
+        )
 
         // Cancel any pending terminal auto-dismiss if the same session resumes running
         if !CodegActivityState.isTerminal(enriched.state) {
@@ -383,56 +546,80 @@ final class ActivityCoordinator {
         }
 
         var deliveredViaLiveActivity = false
-        if CodegActivityState.isTerminal(enriched.state) {
-            if let activity = activities[key] {
-                // Keep the activity interactive for a late suggestion even when the turn ended in-app.
-                await publish(content, to: activity, alert: alertConfig)
-                deliveredViaLiveActivity = true
-                deferredEndTasks[key]?.cancel()
-                deferredEndTasks[key] = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 300_000_000_000)
-                    guard !Task.isCancelled, let self, self.generation == gen else { return }
-                    guard let current = self.activities[key],
-                          CodegActivityState.isTerminal(current.content.state.activityState) else { return }
-                    self.activities.removeValue(forKey: key)
-                    self.observation.removeValue(forKey: key)?.cancel()
-                    await current.end(current.content, dismissalPolicy: .immediate)
-                }
-            }
-        } else if let activity = activities[key] {
-            await publish(content, to: activity, alert: alertConfig)
-            deliveredViaLiveActivity = true
-            guard generation == gen else { return }
-        } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
-            let attributes = CodegActivityAttributes(
-                sessionId: enriched.sessionId,
-                serverId: enriched.serverId
-            )
-            do {
-                let activity = try Activity.request(
-                attributes: attributes,
-                content: content,
-                pushType: nil
+        if isLiveActivityEnabled {
+            let preliminaryRoute = wantsAlert
+                ? ActivityNotificationRouter.route(
+                    state: enriched.state,
+                    isAppForeground: isAppForeground,
+                    isDeviceLocked: locked,
+                    liveActivityEnabled: true,
+                    deliveredViaLiveActivity: true
                 )
-                guard generation == gen else {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                    return
-                }
-                activities[key] = activity
-                ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
-                observation[key] = Task { @MainActor in
-                    for await observed in activity.contentUpdates {
-                        guard !Task.isCancelled else { break }
-                        ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
+                : .none
+            let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
+            let progressAlert = focus.accepts(key) && source == .live && !locked && !isAppForeground &&
+                ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
+                                             newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
+                                             elapsed: elapsed)
+            // Avoid double alert chime when a system notification will be posted for the same event.
+            let alertConfig = (preliminaryRoute != .systemNotification && progressAlert) ? Self.alertConfiguration(for: enriched) : nil
+            if alertConfig != nil { lastExpansion[key] = now }
+
+            if CodegActivityState.isTerminal(enriched.state) {
+                if let activity = activities[key] {
+                    // Keep the activity interactive for a late suggestion even when the turn ended in-app.
+                    await publish(content, to: activity, alert: alertConfig)
+                    deliveredViaLiveActivity = true
+                    deferredEndTasks[key]?.cancel()
+                    deferredEndTasks[key] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 300_000_000_000)
+                        guard !Task.isCancelled, let self, self.generation == gen else { return }
+                        guard let current = self.activities[key],
+                              CodegActivityState.isTerminal(current.content.state.activityState) else { return }
+                        self.activities.removeValue(forKey: key)
+                        self.observation.removeValue(forKey: key)?.cancel()
+                        await current.end(current.content, dismissalPolicy: .immediate)
                     }
                 }
+            } else if let activity = activities[key] {
+                await publish(content, to: activity, alert: alertConfig)
                 deliveredViaLiveActivity = true
-                if let alertConfig {
-                    await activity.update(content, alertConfiguration: alertConfig)
+                guard generation == gen else { return }
+            } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
+                let attributes = CodegActivityAttributes(
+                    sessionId: enriched.sessionId,
+                    serverId: enriched.serverId
+                )
+                do {
+                    let activity = try Activity.request(
+                        attributes: attributes,
+                        content: content,
+                        pushType: nil
+                    )
+                    guard generation == gen else {
+                        await activity.end(nil, dismissalPolicy: .immediate)
+                        return
+                    }
+                    activities[key] = activity
+                    ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
+                    observation[key] = Task { @MainActor in
+                        for await observed in activity.contentUpdates {
+                            guard !Task.isCancelled else { break }
+                            ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
+                        }
+                    }
+                    deliveredViaLiveActivity = true
+                    if let alertConfig {
+                        await activity.update(content, alertConfiguration: alertConfig)
+                    }
+                } catch {
+                    ClientLog.shared.record("activity", "request failed code=\((error as NSError).code)")
                 }
-            } catch {
-                ClientLog.shared.record("activity", "request failed code=\((error as NSError).code)")
             }
+        } else if let stale = activities.removeValue(forKey: key) {
+            observation.removeValue(forKey: key)?.cancel()
+            deferredEndTasks.removeValue(forKey: key)?.cancel()
+            Task { await stale.end(nil, dismissalPolicy: .immediate) }
         }
 
         defer {
@@ -443,32 +630,43 @@ final class ActivityCoordinator {
         guard generation == gen, wantsAlert else {
             return
         }
-        if isAppForeground {
+        let route = ActivityNotificationRouter.route(
+            state: enriched.state,
+            isAppForeground: isAppForeground,
+            isDeviceLocked: locked,
+            liveActivityEnabled: isLiveActivityEnabled,
+            deliveredViaLiveActivity: deliveredViaLiveActivity
+        )
+        switch route {
+        case .none:
+            return
+        case .inAppBanner:
             let bannerTitle = enriched.sessionTitle.isEmpty || enriched.sessionTitle == "Codeg"
                 ? (enriched.agentName.isEmpty ? "Codeg" : enriched.agentName)
                 : enriched.sessionTitle
-            let bannerBody: String
-            if let pending = enriched.pendingActionTitle, !pending.isEmpty {
-                bannerBody = "等待确认：\(CodegPlainText.cleanSummary(pending, maxChars: 90))"
-            } else if !enriched.summaryText.isEmpty {
-                bannerBody = "\(CodegActivityState.title(for: enriched.state)) · \(CodegPlainText.cleanSummary(enriched.summaryText, maxChars: 90))"
-            } else {
-                bannerBody = CodegActivityState.title(for: enriched.state)
-            }
+            let bannerBody = Self.alertBody(for: enriched, maxChars: 90)
             onForegroundBanner?(
                 enriched.sessionId,
                 bannerTitle,
                 bannerBody,
-                enriched.state == CodegActivityState.failed
+                enriched.state == CodegActivityState.failed,
+                enriched.state == CodegActivityState.waiting
             )
-            return
-        }
-        // Prefer Dynamic Island / Live Activity alert when unlocked; only post a system
-        // notification banner when the device is locked or no Live Activity could be shown.
-        let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
-        if locked || (!isAppForeground && CodegActivityState.isTerminal(enriched.state)) || !deliveredViaLiveActivity {
+        case .systemNotification:
             await notify(enriched)
         }
+    }
+
+    private static func alertBody(for update: ActivityUpdate, maxChars: Int) -> String {
+        if let pending = update.pendingActionTitle, !pending.isEmpty {
+            let prefix = update.phaseLabel.isEmpty ? "等待确认" : update.phaseLabel
+            return "\(prefix)：\(CodegPlainText.cleanSummary(pending, maxChars: maxChars))"
+        }
+        let heading = !update.phaseLabel.isEmpty ? update.phaseLabel : CodegActivityState.title(for: update.state)
+        if !update.summaryText.isEmpty {
+            return "\(heading) · \(CodegPlainText.cleanSummary(update.summaryText, maxChars: maxChars))"
+        }
+        return heading
     }
 
     private func publish(_ content: ActivityContent<CodegActivityAttributes.ContentState>,
@@ -524,21 +722,8 @@ final class ActivityCoordinator {
         onActiveCountChanged?(active)
     }
 
-    private func shouldAnnounce(
-        _ source: UpdateSource,
-        previous: KnownActivity?,
-        update: ActivityUpdate
-    ) -> Bool {
-        // Avoid noisy notification on prompt start; notify on waiting, completed, failed, cancelled.
-        if update.state == CodegActivityState.running { return false }
-        if source == .live { return true }
-        if previous == nil { return update.state == CodegActivityState.waiting }
-        if previous?.state == update.state { return false }
-        return update.state == CodegActivityState.waiting
-            || CodegActivityState.isTerminal(update.state)
-    }
-
     private func markStale() async {
+        guard isLiveActivityEnabled else { return }
         let now = Date()
         for activity in activities.values {
             let state = activity.content.state
@@ -606,11 +791,8 @@ final class ActivityCoordinator {
 
     private func notify(_ update: ActivityUpdate) async {
         ClientLog.shared.record("activity", "notification state=\(update.state)")
-        // Suppress local notification banner/sound if user is actively viewing this exact conversation in foreground.
-        if UIApplication.shared.applicationState == .active,
-           let visible = visibleSessionId,
-           !visible.isEmpty,
-           visible == update.sessionId {
+        // Foreground notifications are handled by in-app banners; never post a duplicate system banner while active & unlocked.
+        if UIApplication.shared.applicationState == .active && !isDeviceLocked {
             return
         }
         guard let link = CodegActivityLink.url(
@@ -630,13 +812,7 @@ final class ActivityCoordinator {
         let content = UNMutableNotificationContent()
         let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
         content.title = "Codeg\(titlePart)"
-        if let pending = update.pendingActionTitle, !pending.isEmpty {
-            content.body = "等待你的确认：\(CodegPlainText.cleanSummary(pending, maxChars: 100))"
-        } else if !update.summaryText.isEmpty {
-            content.body = "\(CodegActivityState.title(for: update.state))：\(CodegPlainText.cleanSummary(update.summaryText, maxChars: 120))"
-        } else {
-            content.body = CodegActivityState.title(for: update.state)
-        }
+        content.body = Self.alertBody(for: update, maxChars: 120)
         content.sound = .default
         content.threadIdentifier = update.serverId
         content.userInfo = [
@@ -658,9 +834,10 @@ final class ActivityCoordinator {
         case .denied:
             return false
         case .notDetermined:
-            guard !askedNotificationAuth else { return false }
+            // Only prompt while app is active; iOS cannot show the authorization sheet in background.
+            guard UIApplication.shared.applicationState == .active, !askedNotificationAuth else { return false }
             askedNotificationAuth = true
-            return (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+            return (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         @unknown default:
             return false
         }
@@ -752,6 +929,7 @@ private struct KnownActivity {
     var agentName: String
     var connectionId: String? = nil
     var serverTurnId: String? = nil
+    var pendingRequestId: String? = nil
 }
 
 private enum UpdateSource {
@@ -881,13 +1059,11 @@ private final class ActivityNotificationRelay: NSObject, UNUserNotificationCente
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         _ = center
-        let sid = notification.request.content.userInfo["sessionId"] as? String
-        let suppress = await MainActor.run {
+        // Foreground alerts use the in-app banner; suppress duplicate system banners while active.
+        let isActive = await MainActor.run {
             UIApplication.shared.applicationState == .active
-                && sid != nil
-                && visibleSessionId == sid
         }
-        if suppress {
+        if isActive {
             return []
         }
         return [.banner, .sound]

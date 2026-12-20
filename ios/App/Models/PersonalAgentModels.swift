@@ -152,6 +152,24 @@ struct PARosterFlags: Decodable, Equatable {
         case notify
     }
 
+    init(
+        sortOrder: Int = 0,
+        pinnedAt: String? = nil,
+        section: String? = nil,
+        hidden: Bool = false,
+        muted: Bool = false,
+        unreadMark: Bool = false,
+        notify: Bool = true
+    ) {
+        self.sortOrder = sortOrder
+        self.pinnedAt = pinnedAt
+        self.section = section
+        self.hidden = hidden
+        self.muted = muted
+        self.unreadMark = unreadMark
+        self.notify = notify
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sortOrder = (try? c.decode(Int.self, forKey: .sortOrder)) ?? 0
@@ -265,6 +283,26 @@ struct PABotLive: Decodable, Equatable {
         case activity
     }
 
+    init(
+        botId: Int = 0,
+        work: String = "idle",
+        unread: Int = 0,
+        connected: Bool = false,
+        expiresAt: String? = nil,
+        lastLine: PABotLastLine? = nil,
+        lastActivityAt: String? = nil,
+        activity: PABotActivity? = nil
+    ) {
+        self.botId = botId
+        self.work = work
+        self.unread = unread
+        self.connected = connected
+        self.expiresAt = expiresAt
+        self.lastLine = lastLine
+        self.lastActivityAt = lastActivityAt
+        self.activity = activity
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         botId = (try? c.decode(Int.self, forKey: .botId)) ?? 0
@@ -291,6 +329,7 @@ struct PersonalAgentRosterEntry: Decodable, Identifiable, Equatable {
     let roster: PARosterFlags
     let live: PABotLive
     let persona: String
+    let personaUnwritten: Bool
 
     var isPrimary: Bool { kind == "primary" }
 
@@ -308,6 +347,37 @@ struct PersonalAgentRosterEntry: Decodable, Identifiable, Equatable {
         case workAgentType = "work_agent_type"
         case createdAt = "created_at"
         case roster, live, persona
+        case personaUnwritten = "persona_unwritten"
+    }
+
+    init(
+        id: Int,
+        kind: String,
+        uid: String?,
+        name: String,
+        avatar: PABotAvatar = PABotAvatar(),
+        hidden: Bool = false,
+        hasBrain: Bool = true,
+        workAgentType: String?,
+        createdAt: String = "",
+        roster: PARosterFlags,
+        live: PABotLive,
+        persona: String = "",
+        personaUnwritten: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.uid = uid
+        self.name = name
+        self.avatar = avatar
+        self.hidden = hidden
+        self.hasBrain = hasBrain
+        self.workAgentType = workAgentType
+        self.createdAt = createdAt
+        self.roster = roster
+        self.live = live
+        self.persona = persona
+        self.personaUnwritten = personaUnwritten
     }
 
     init(from decoder: Decoder) throws {
@@ -324,6 +394,7 @@ struct PersonalAgentRosterEntry: Decodable, Identifiable, Equatable {
         roster = try c.decode(PARosterFlags.self, forKey: .roster)
         live = try c.decode(PABotLive.self, forKey: .live)
         persona = (try? c.decode(String.self, forKey: .persona)) ?? ""
+        personaUnwritten = (try? c.decode(Bool.self, forKey: .personaUnwritten)) ?? false
     }
 }
 

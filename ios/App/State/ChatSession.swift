@@ -60,12 +60,26 @@ struct QueuedFollowupMessage: Identifiable, Equatable {
     let id: UUID
     let text: String
     let attachments: [PromptAttachment]
+    let ksSelectedTerms: Set<String>
+    let ksRules: [KsPreviewRule]
+    let ksOptimisticSpans: [[KsRewriteSpan]]?
     let createdAt: Date
 
-    init(id: UUID = UUID(), text: String, attachments: [PromptAttachment], createdAt: Date = Date()) {
+    init(
+        id: UUID = UUID(),
+        text: String,
+        attachments: [PromptAttachment],
+        ksSelectedTerms: Set<String> = [],
+        ksRules: [KsPreviewRule] = [],
+        ksOptimisticSpans: [[KsRewriteSpan]]? = nil,
+        createdAt: Date = Date()
+    ) {
         self.id = id
         self.text = text
         self.attachments = attachments
+        self.ksSelectedTerms = ksSelectedTerms
+        self.ksRules = ksRules
+        self.ksOptimisticSpans = ksOptimisticSpans
         self.createdAt = createdAt
     }
 }
@@ -115,6 +129,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingQuestion: PendingQuestion?
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
     @Published private(set) var pendingUserText: String?
+    @Published private(set) var pendingUserKeysmithSpans: [[KsRewriteSpan]]?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
     private(set) var promptMessageId: String?
     private(set) var inFlightUserTurnId: String?
@@ -175,6 +190,8 @@ final class ChatSession: ObservableObject {
     private var connecting = false
     private var stopped = false
     private var optimisticUserText: String?
+    private var ksSyncTask: Task<Void, Never>?
+    private var lastSyncedKsSignature: String = ""
     private var checkPollTask: Task<Void, Never>?
     private var workspaceSyncTask: Task<Void, Never>?
     private var reconcileTerminalSnapshot = false
@@ -343,6 +360,7 @@ final class ChatSession: ObservableObject {
         socket?.disconnect()
         socket = nil
         connectionIdValue = nil
+        lastSyncedKsSignature = ""
         hasOpened = false
         lastAppliedSeq = 0
         contextUsage.live = nil
@@ -511,7 +529,13 @@ final class ChatSession: ObservableObject {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func send(text: String, attachments: [PromptAttachment]) async {
+    func send(
+        text: String,
+        attachments: [PromptAttachment],
+        ksSelectedTerms: Set<String> = [],
+        ksRules: [KsPreviewRule] = [],
+        ksOptimisticSpans: [[KsRewriteSpan]]? = nil
+    ) async {
         ClientLog.shared.record("chat", "send id=\(conversationId ?? 0) chars=\(text.count) files=\(attachments.count)")
         guard !isCompacting else { return }
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
@@ -527,6 +551,7 @@ final class ChatSession: ObservableObject {
         }
         let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
         pendingUserText = optimistic
+        pendingUserKeysmithSpans = ksOptimisticSpans
         pendingUserImages = optimisticImages
         optimisticUserText = optimistic
         isPrompting = true
@@ -546,6 +571,7 @@ final class ChatSession: ObservableObject {
             }
             isPrompting = false
             pendingUserText = nil
+            pendingUserKeysmithSpans = nil
             pendingUserImages = []
             optimisticUserText = nil
             turnStartedAtMs = nil
@@ -590,6 +616,13 @@ final class ChatSession: ObservableObject {
                 if errorMessage == nil { errorMessage = "尚未连接到代理" }
                 return
             }
+            // Synchronize Keysmith skipped terms AFTER obtaining connectionId and BEFORE prompt
+            // so brand-new draft sessions and in-flight toggles never race with backend rewriting.
+            await syncKeysmithBeforePrompt(
+                connectionId: cid,
+                selected: ksSelectedTerms,
+                rules: ksRules
+            )
             announced = true
             emitActivity(
                 state: CodegActivityState.running,
@@ -624,14 +657,27 @@ final class ChatSession: ObservableObject {
     /// Mid-turn interjection ("插话") while the agent is actively prompting.
     /// Negotiate attachments through the active connection; only queue a definite refusal.
     @discardableResult
-    func sendFeedback(text: String, attachments: [PromptAttachment]) async -> Bool {
+    func sendFeedback(
+        text: String,
+        attachments: [PromptAttachment],
+        ksSelectedTerms: Set<String> = [],
+        ksRules: [KsPreviewRule] = [],
+        ksOptimisticSpans: [[KsRewriteSpan]]? = nil
+    ) async -> Bool {
         guard !isCompacting else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         guard isPrompting, let cid = connectionIdValue else {
-            await send(text: text, attachments: attachments)
+            await send(
+                text: text,
+                attachments: attachments,
+                ksSelectedTerms: ksSelectedTerms,
+                ksRules: ksRules,
+                ksOptimisticSpans: ksOptimisticSpans
+            )
             return true
         }
+        await syncKeysmithBeforePrompt(connectionId: cid, selected: ksSelectedTerms, rules: ksRules)
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
         let feedbackImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
@@ -657,10 +703,23 @@ final class ChatSession: ObservableObject {
             let outcome = try await client.submitSessionFeedback(connectionId: cid, text: apiText, blocks: blocks)
             if outcome.kind == "rerouted" {
                 if isPrompting {
-                    enqueueFollowup(text: trimmed, attachments: attachments, reason: "当前回合无法接收插话，已排队")
+                    enqueueFollowup(
+                        text: trimmed,
+                        attachments: attachments,
+                        ksSelectedTerms: ksSelectedTerms,
+                        ksRules: ksRules,
+                        ksOptimisticSpans: ksOptimisticSpans,
+                        reason: "当前回合无法接收插话，已排队"
+                    )
                     return true
                 }
-                await send(text: text, attachments: attachments)
+                await send(
+                    text: text,
+                    attachments: attachments,
+                    ksSelectedTerms: ksSelectedTerms,
+                    ksRules: ksRules,
+                    ksOptimisticSpans: ksOptimisticSpans
+                )
                 return true
             }
             guard outcome.kind == "submitted" else {
@@ -677,11 +736,20 @@ final class ChatSession: ObservableObject {
             showTransientNotice("已提交插话")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
             if !isPrompting {
-                await send(text: text, attachments: attachments)
+                await send(
+                    text: text,
+                    attachments: attachments,
+                    ksSelectedTerms: ksSelectedTerms,
+                    ksRules: ksRules,
+                    ksOptimisticSpans: ksOptimisticSpans
+                )
             } else if !attachments.isEmpty {
                 enqueueFollowup(
                     text: trimmed,
                     attachments: attachments,
+                    ksSelectedTerms: ksSelectedTerms,
+                    ksRules: ksRules,
+                    ksOptimisticSpans: ksOptimisticSpans,
                     reason: "当前智能体不支持带附件插话，已自动转为排队发送"
                 )
             } else {
@@ -695,8 +763,21 @@ final class ChatSession: ObservableObject {
         return true
     }
 
-    func enqueueFollowup(text: String, attachments: [PromptAttachment], reason: String? = nil) {
-        queuedMessages.append(QueuedFollowupMessage(text: text, attachments: attachments))
+    func enqueueFollowup(
+        text: String,
+        attachments: [PromptAttachment],
+        ksSelectedTerms: Set<String> = [],
+        ksRules: [KsPreviewRule] = [],
+        ksOptimisticSpans: [[KsRewriteSpan]]? = nil,
+        reason: String? = nil
+    ) {
+        queuedMessages.append(QueuedFollowupMessage(
+            text: text,
+            attachments: attachments,
+            ksSelectedTerms: ksSelectedTerms,
+            ksRules: ksRules,
+            ksOptimisticSpans: ksOptimisticSpans
+        ))
         if let reason, !reason.isEmpty {
             showTransientNotice(reason)
         }
@@ -726,7 +807,13 @@ final class ChatSession: ObservableObject {
     private func flushNextQueuedMessageIfNeeded() async {
         guard !stopped, !isPrompting, !queuedMessages.isEmpty else { return }
         let next = queuedMessages.removeFirst()
-        await send(text: next.text, attachments: next.attachments)
+        await send(
+            text: next.text,
+            attachments: next.attachments,
+            ksSelectedTerms: next.ksSelectedTerms,
+            ksRules: next.ksRules,
+            ksOptimisticSpans: next.ksOptimisticSpans
+        )
     }
 
     private func showTransientNotice(_ message: String) {
@@ -776,6 +863,7 @@ final class ChatSession: ObservableObject {
                 // Reconnect so the new session picks up the updated KS prompt injection policy.
                 try? await client.disconnect(connectionId: cid)
                 connectionIdValue = nil
+                lastSyncedKsSignature = ""
                 socket?.detach(subscriptionId: subscriptionId)
                 socket?.disconnect()
                 socket = nil
@@ -798,6 +886,7 @@ final class ChatSession: ObservableObject {
         keysmithBusy = true
         defer { keysmithBusy = false }
         preferredConfigValues["codeg.keysmith.rewrite"] = enabled ? "true" : "false"
+        lastSyncedKsSignature = ""
         guard let cid = connectionIdValue else {
             keysmithStatus = KeysmithSessionStatus(inject: keysmithStatus?.inject ?? false, rewrite: enabled)
             return
@@ -810,9 +899,67 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    func syncKeysmithSkipped(_ skipped: [String]) async {
-        guard let cid = connectionIdValue, isKeysmithEligible else { return }
-        try? await client.ksPreviewSelect(connectionId: cid, skipped: skipped)
+    func resetKeysmithSyncCache() {
+        lastSyncedKsSignature = ""
+    }
+
+    /// Serialized sync of unselected rule triggers to backend `ks_preview_select`.
+    /// Prevents out-of-order HTTP requests and allows retries after failures.
+    func syncKeysmithSelection(
+        selected: Set<String>,
+        rules: [KsPreviewRule],
+        force: Bool = false
+    ) async {
+        guard isKeysmithEligible,
+              keysmithStatus?.rewrite == true,
+              let cid = connectionIdValue else { return }
+        await enqueueKeysmithSelect(connectionId: cid, selected: selected, rules: rules, force: force)
+    }
+
+    private func syncKeysmithBeforePrompt(
+        connectionId cid: String,
+        selected: Set<String>,
+        rules: [KsPreviewRule]
+    ) async {
+        guard isKeysmithEligible else { return }
+        if keysmithStatus == nil {
+            await refreshKeysmithStatus(connectionId: cid)
+        }
+        guard keysmithStatus?.rewrite == true else { return }
+        var effectiveRules = rules
+        if effectiveRules.isEmpty, let loaded = try? await client.ksRulesList(agentType: agentType) {
+            effectiveRules = KeysmithRewriteEngine.buildPreviewRules(from: loaded)
+        }
+        await enqueueKeysmithSelect(connectionId: cid, selected: selected, rules: effectiveRules, force: true)
+    }
+
+    private func enqueueKeysmithSelect(
+        connectionId cid: String,
+        selected: Set<String>,
+        rules: [KsPreviewRule],
+        force: Bool
+    ) async {
+        let skipped = KeysmithRewriteEngine.skippedTerms(allRules: rules, selected: selected)
+        let signature = ([cid] + skipped).joined(separator: "\u{0000}")
+        if !force, signature == lastSyncedKsSignature {
+            await ksSyncTask?.value
+            return
+        }
+        lastSyncedKsSignature = signature
+        let previous = ksSyncTask
+        let client = self.client
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            do {
+                try await client.ksPreviewSelect(connectionId: cid, skipped: skipped)
+            } catch {
+                if self?.lastSyncedKsSignature == signature {
+                    self?.lastSyncedKsSignature = ""
+                }
+            }
+        }
+        ksSyncTask = next
+        await next.value
     }
 
     /// Side question ("旁问" / `/btw`) without interrupting the active conversation stream.
@@ -1240,6 +1387,7 @@ final class ChatSession: ObservableObject {
             }
             guard !stopped, !Task.isCancelled else { return }
             connectionIdValue = cid
+            lastSyncedKsSignature = ""
             openSocket()
             if isKeysmithEligible {
                 Task { [weak self] in
@@ -1347,6 +1495,7 @@ final class ChatSession: ObservableObject {
         pendingQuestion = nil
         pendingPlanApproval = nil
         pendingUserText = nil
+        pendingUserKeysmithSpans = nil
         pendingUserImages = []
         promptMessageId = nil
         optimisticUserText = nil
@@ -1422,13 +1571,51 @@ final class ChatSession: ObservableObject {
                 turnEpoch &+= 1
             }
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
-            emitActivity(
-                state: CodegActivityState.running,
-                turnId: nil,
-                phaseLabel: currentPhaseLabel(),
-                summaryText: currentSummaryExcerpt(),
-                forceRefresh: true
-            )
+            if let perm = pendingPermission {
+                let allowOpt = perm.options.first(where: { !isRejectOption($0.kind) })?.optionId
+                let denyOpt = perm.options.first(where: { isRejectOption($0.kind) })?.optionId
+                emitActivity(
+                    state: CodegActivityState.waiting,
+                    turnId: perm.requestId,
+                    phaseLabel: "等待权限审批",
+                    summaryText: perm.toolCallTitle ?? "需要你的确认才能继续",
+                    pendingActionTitle: perm.toolCallTitle,
+                    pendingRequestId: perm.requestId,
+                    pendingAllowOptionId: allowOpt,
+                    pendingDenyOptionId: denyOpt,
+                    forceRefresh: true
+                )
+            } else if let q = pendingQuestion {
+                let firstQ = q.questions.first?.question ?? "智能体提出了一个问题"
+                emitActivity(
+                    state: CodegActivityState.waiting,
+                    turnId: q.questionId,
+                    phaseLabel: "智能体询问",
+                    summaryText: firstQ,
+                    pendingActionTitle: firstQ,
+                    pendingRequestId: q.questionId,
+                    forceRefresh: true
+                )
+            } else if let plan = pendingPlanApproval {
+                let preview = String(plan.planMarkdown.prefix(120))
+                emitActivity(
+                    state: CodegActivityState.waiting,
+                    turnId: plan.approvalId,
+                    phaseLabel: "计划待批准",
+                    summaryText: preview,
+                    pendingActionTitle: preview.isEmpty ? "请确认执行计划" : preview,
+                    pendingRequestId: plan.approvalId,
+                    forceRefresh: true
+                )
+            } else {
+                emitActivity(
+                    state: CodegActivityState.running,
+                    turnId: nil,
+                    phaseLabel: currentPhaseLabel(),
+                    summaryText: currentSummaryExcerpt(),
+                    forceRefresh: true
+                )
+            }
         } else {
             turnStartedAtMs = nil
             onTurnStartedChanged?(conversationId, nil)
@@ -1453,6 +1640,7 @@ final class ChatSession: ObservableObject {
             socket?.disconnect()
             socket = nil
             connectionIdValue = nil
+            lastSyncedKsSignature = ""
             hasOpened = false
             lastAppliedSeq = 0
             phase = .closed
@@ -1549,9 +1737,9 @@ final class ChatSession: ObservableObject {
             emitActivity(
                 state: CodegActivityState.waiting,
                 turnId: pending.requestId,
-                phaseLabel: "等待权限确认",
+                phaseLabel: "等待权限审批",
                 summaryText: pending.toolCallTitle ?? "需要你的确认才能继续",
-                pendingActionTitle: pending.toolCallTitle,
+                pendingActionTitle: pending.toolCallTitle ?? "需要你的确认才能继续",
                 pendingRequestId: pending.requestId,
                 pendingAllowOptionId: allowOpt,
                 pendingDenyOptionId: denyOpt,
@@ -1572,8 +1760,10 @@ final class ChatSession: ObservableObject {
             emitActivity(
                 state: CodegActivityState.waiting,
                 turnId: pending.questionId,
-                phaseLabel: "等待你的回答",
+                phaseLabel: "智能体询问",
                 summaryText: firstQ,
+                pendingActionTitle: firstQ,
+                pendingRequestId: pending.questionId,
                 forceRefresh: true
             )
         case .questionResolved(let questionId):
@@ -1581,11 +1771,14 @@ final class ChatSession: ObservableObject {
             emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在处理", summaryText: currentSummaryExcerpt(), forceRefresh: true)
         case .planApprovalRequest(let pending):
             pendingPlanApproval = pending
+            let preview = String(pending.planMarkdown.prefix(120))
             emitActivity(
                 state: CodegActivityState.waiting,
                 turnId: pending.approvalId,
                 phaseLabel: "计划待批准",
-                summaryText: String(pending.planMarkdown.prefix(120)),
+                summaryText: preview,
+                pendingActionTitle: preview.isEmpty ? "请确认执行计划" : preview,
+                pendingRequestId: pending.approvalId,
                 forceRefresh: true
             )
         case .planApprovalResolved(let approvalId):
@@ -2241,7 +2434,7 @@ final class ChatSession: ObservableObject {
         forceRefresh: Bool = false
     ) {
         let session = conversationId.map(String.init) ?? agentSessionId ?? connectionIdValue ?? "0"
-        let turn = turnId ?? connectionIdValue ?? "turn"
+        let turn = turnId ?? "turn-\(turnEpoch)"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
             return
         }

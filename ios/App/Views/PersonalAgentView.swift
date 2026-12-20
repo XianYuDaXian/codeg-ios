@@ -131,6 +131,8 @@ final class PersonalAgentSession: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var stopped = false
     private var wasTurnActive = false
+    private var wasWaitingPermission = false
+    private var wasWaitingQuestion = false
     private var activeTurnStartedAtMs: Int64?
     private var lastLiveSummaryText: String = ""
 
@@ -356,8 +358,11 @@ final class PersonalAgentSession: ObservableObject {
 
     private func handleSocketFrame(_ frame: [String: Any]) {
         guard !stopped else { return }
-        // WebSocket frames on /ws/events carry { event: "personal-agent://changed", payload: { ... } }
-        let eventName = (frame["event"] as? String) ?? (frame["type"] as? String) ?? ""
+        // WebSocket frames on /ws/events carry { channel: "personal-agent://changed", payload: { ... } }
+        let eventName = (frame["channel"] as? String)
+            ?? (frame["event"] as? String)
+            ?? (frame["type"] as? String)
+            ?? ""
         if eventName == "personal-agent://bots" {
             onBotsChanged?()
             return
@@ -478,7 +483,54 @@ final class PersonalAgentSession: ObservableObject {
         }
 
         let nowActive = snap.status.turn != nil
+        let nowPerm = snap.status.pendingPermission
+        let nowQuest = snap.status.pendingQuestion
+        let prevPerm = wasWaitingPermission
+        let prevQuest = wasWaitingQuestion
         wasTurnActive = nowActive
+        wasWaitingPermission = nowPerm
+        wasWaitingQuestion = nowQuest
+        if nowPerm && !prevPerm {
+            let latestPerm = rows.last(where: { $0.kind == "permission" })
+            let reqId = latestPerm?.refId ?? "pa-perm-\(latestPerm?.id ?? 0)"
+            let bodyText = CodegPlainText.cleanSummary(latestPerm?.body ?? "", maxChars: 96)
+            onActivity?(ActivitySignal(
+                sessionId: activitySessionId,
+                turnId: reqId,
+                state: CodegActivityState.waiting,
+                sessionTitle: displayName,
+                agentName: "个人助手",
+                phaseLabel: "等待权限审批",
+                summaryText: bodyText.isEmpty ? "\(displayName) 请求权限确认" : bodyText,
+                pendingActionTitle: bodyText.isEmpty ? "\(displayName) 请求权限确认" : bodyText,
+                pendingRequestId: reqId,
+                pendingAllowOptionId: nil,
+                pendingDenyOptionId: nil,
+                connectionId: activitySessionId,
+                startedAtMs: activeTurnStartedAtMs,
+                forceRefresh: true
+            ))
+        } else if nowQuest && !prevQuest {
+            let latestQuest = rows.last(where: { $0.kind == "question" })
+            let reqId = latestQuest?.refId ?? "pa-q-\(latestQuest?.id ?? 0)"
+            let bodyText = CodegPlainText.cleanSummary(latestQuest?.body ?? "", maxChars: 96)
+            onActivity?(ActivitySignal(
+                sessionId: activitySessionId,
+                turnId: reqId,
+                state: CodegActivityState.waiting,
+                sessionTitle: displayName,
+                agentName: "个人助手",
+                phaseLabel: "助手询问",
+                summaryText: bodyText.isEmpty ? "\(displayName) 正在等待你的回复" : bodyText,
+                pendingActionTitle: bodyText.isEmpty ? "\(displayName) 正在等待你的回复" : bodyText,
+                pendingRequestId: reqId,
+                pendingAllowOptionId: nil,
+                pendingDenyOptionId: nil,
+                connectionId: activitySessionId,
+                startedAtMs: activeTurnStartedAtMs,
+                forceRefresh: true
+            ))
+        }
         if nowActive {
             if !prevActive {
                 turnSteps = []
@@ -489,7 +541,9 @@ final class PersonalAgentSession: ObservableObject {
                 activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             }
             Task { await refreshTurnSteps() }
-            emitRunningActivity(force: !prevActive)
+            if !nowPerm && !nowQuest {
+                emitRunningActivity(force: !prevActive)
+            }
         } else if prevActive {
             let lastReply = rows.last(where: { $0.kind == "reply" && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.body ?? lastLiveSummaryText
             let summary = CodegPlainText.cleanSummary(lastReply, maxChars: 96)
