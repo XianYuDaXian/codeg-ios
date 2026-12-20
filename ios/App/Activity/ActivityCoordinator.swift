@@ -2,6 +2,7 @@ import ActivityKit
 import Foundation
 import UIKit
 import UserNotifications
+import WidgetKit
 
 /// Local Live Activities and local notifications for Codeg.
 ///
@@ -29,6 +30,7 @@ final class ActivityCoordinator {
 
     var onActiveCountChanged: ((Int) -> Void)?
     var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool) -> Void)?
+    var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
 
     func setVisibleSessionId(_ sessionId: String?) {
         visibleSessionId = sessionId
@@ -45,6 +47,7 @@ final class ActivityCoordinator {
             configuration.waitsForConnectivity = false
             self.session = URLSession(configuration: configuration)
         }
+        WidgetCenter.shared.reloadAllTimelines()
         relay.onOpen = { [weak self] url in
             self?.open(url)
         }
@@ -211,7 +214,8 @@ final class ActivityCoordinator {
                 startedAt: existingStarted,
                 updatedAt: Int64(state.updatedAt),
                 sessionTitle: state.sessionTitle,
-                agentName: state.agentName
+                agentName: state.agentName,
+                connectionId: state.connectionId
             )
         }
         notifyActiveCount()
@@ -236,8 +240,23 @@ final class ActivityCoordinator {
         }
         lastSummaryPushAt[key] = now
 
-        let resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
-        let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
+        var resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
+        var resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
+        var resolvedConnId = (update.connectionId?.isEmpty == false) ? update.connectionId : previous?.connectionId
+
+        if (resolvedTitle.isEmpty || resolvedTitle == "Codeg" || resolvedAgent.isEmpty || resolvedConnId == nil),
+           let enricher = onEnrichActivity,
+           let extra = await enricher(update.sessionId) {
+            if (resolvedTitle.isEmpty || resolvedTitle == "Codeg"), let t = extra.title, !t.isEmpty {
+                resolvedTitle = t
+            }
+            if resolvedAgent.isEmpty, let a = extra.agentName, !a.isEmpty {
+                resolvedAgent = a
+            }
+            if resolvedConnId == nil, let c = extra.connectionId, !c.isEmpty {
+                resolvedConnId = c
+            }
+        }
 
         // Keep Dynamic Island timer 100% locked to the authoritative live turn start time:
         // - Live updates from ChatSession always sync their authoritative `startedAt` immediately.
@@ -260,6 +279,7 @@ final class ActivityCoordinator {
         var enriched = update
         enriched.sessionTitle = resolvedTitle
         enriched.agentName = resolvedAgent
+        enriched.connectionId = resolvedConnId
         enriched.startedAt = resolvedStartedAt
 
         known[key] = KnownActivity(
@@ -268,7 +288,8 @@ final class ActivityCoordinator {
             startedAt: resolvedStartedAt,
             updatedAt: enriched.updatedAt,
             sessionTitle: resolvedTitle,
-            agentName: resolvedAgent
+            agentName: resolvedAgent,
+            connectionId: resolvedConnId
         )
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
@@ -601,6 +622,7 @@ private struct KnownActivity {
     var updatedAt: Int64
     var sessionTitle: String
     var agentName: String
+    var connectionId: String? = nil
 }
 
 private enum UpdateSource {

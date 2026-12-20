@@ -2436,6 +2436,7 @@ private struct PersonalAgentComposerBar: View {
     @State private var isFocused = false
     @State private var inputHeight: CGFloat = 34
     @State private var attachments: [PromptAttachment] = []
+    @State private var loadedDraftKey: String?
     @State private var showAttachSheet = false
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
@@ -2657,9 +2658,25 @@ private struct PersonalAgentComposerBar: View {
             isFocused = true
         }
         .onAppear {
+            syncDraftForCurrentKey()
             handlePendingPAAction()
         }
+        .onDisappear {
+            persistCurrentDraft()
+        }
+        .onChange(of: paDraftKey) { _, _ in
+            syncDraftForCurrentKey()
+        }
+        .onChange(of: text) { _, _ in
+            persistCurrentDraft()
+        }
+        .onChange(of: attachments) { _, _ in
+            persistCurrentDraft()
+        }
         .onChange(of: model.pendingComposerAction) { _, _ in
+            handlePendingPAAction()
+        }
+        .onChange(of: model.pendingComposerActionNonce) { _, _ in
             handlePendingPAAction()
         }
         .sheet(isPresented: $showAttachSheet) {
@@ -2735,6 +2752,7 @@ private struct PersonalAgentComposerBar: View {
         replyToRow = nil
         speechBase = ""
         isFocused = false
+        model.clearDraft(forKey: paDraftKey)
         Task { await session.send(text: body, attachments: files, replyTo: targetReply) }
     }
 
@@ -2779,15 +2797,50 @@ private struct PersonalAgentComposerBar: View {
         }
     }
 
+    private var paDraftKey: String {
+        let sid = model.activeServerId?.uuidString ?? "none"
+        let bid = session.isPrimary ? 0 : (session.resolvedBotId ?? session.botId ?? 0)
+        return "pa:\(sid):\(bid)"
+    }
+
+    private func syncDraftForCurrentKey() {
+        let targetKey = paDraftKey
+        if let prev = loadedDraftKey, prev != targetKey {
+            model.saveDraft(
+                ComposerWindowDraft(text: text, quotedText: nil, attachments: attachments),
+                forKey: prev
+            )
+        }
+        if loadedDraftKey != targetKey {
+            loadedDraftKey = targetKey
+            let restored = model.loadDraft(forKey: targetKey)
+            text = restored.text
+            attachments = restored.attachments
+        }
+    }
+
+    private func persistCurrentDraft() {
+        guard let key = loadedDraftKey, key == paDraftKey else { return }
+        model.saveDraft(
+            ComposerWindowDraft(text: text, quotedText: nil, attachments: attachments),
+            forKey: key
+        )
+    }
+
     private func handlePendingPAAction() {
         guard let action = model.consumePendingComposerAction() else { return }
         if action == "compose" {
             isFocused = true
         } else if action == "voice" {
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 180_000_000)
-                if model.isSpeechInputAvailable && !voiceUI.isRecording {
-                    toggleSpeech()
+                for attempt in 0..<8 {
+                    let delay: UInt64 = attempt == 0 ? 180_000_000 : 150_000_000
+                    try? await Task.sleep(nanoseconds: delay)
+                    if voiceUI.isRecording { return }
+                    if model.isSpeechInputAvailable {
+                        toggleSpeech()
+                        return
+                    }
                 }
             }
         }

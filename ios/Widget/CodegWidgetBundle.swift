@@ -152,6 +152,9 @@ struct CodegLiveActivityWidget: Widget {
     private func expandedActionBar(context: ActivityViewContext<CodegActivityAttributes>) -> some View {
         let state = context.state
         let attrs = context.attributes
+        let isPersonalAgent = attrs.sessionId.hasPrefix("pa:")
+            || state.agentName == "个人助手"
+            || state.agentName == "助手"
 
         HStack(spacing: 10) {
             if state.activityState == CodegActivityState.waiting,
@@ -200,23 +203,29 @@ struct CodegLiveActivityWidget: Widget {
                     .buttonStyle(.plain)
                 }
             } else if state.activityState == CodegActivityState.running {
-                let cancelToken = (state.connectionId?.isEmpty == false) ? state.connectionId! : attrs.sessionId
-                Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cancelToken)) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("停止")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
+                if isPersonalAgent {
+                    // Personal Agent: progress text above + single clean Voice button (no Stop button).
+                    voiceJumpLink(context: context, label: "语音")
+                } else {
+                    // All Agents (Grok, Codex, AGY, Claude, etc.): symmetric Stop + Voice capsules.
+                    let cancelToken = (state.connectionId?.isEmpty == false) ? state.connectionId! : attrs.sessionId
+                    Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cancelToken)) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("停止")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
+                        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                        .background(Color.red.opacity(0.22), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
-                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                    .background(Color.red.opacity(0.22), in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                voiceJumpLink(context: context, label: "语音")
+                    voiceJumpLink(context: context, label: "语音")
+                }
             } else {
                 voiceJumpLink(context: context, label: "语音回复")
             }

@@ -19,6 +19,7 @@ struct ComposerBar: View {
     @State private var text = ""
     @State private var quotedText: String?
     @State private var attachments: [PromptAttachment] = []
+    @State private var loadedDraftKey: String?
     @State private var showAttachSheet = false
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
@@ -250,6 +251,7 @@ struct ComposerBar: View {
             runCharacterMorph(from: oldDraft, to: target, prefix: speechBase)
         }
         .onAppear {
+            syncDraftForCurrentKey()
             absorbPendingAttachments()
             handlePendingComposerAction()
             absorbPendingInsertText()
@@ -258,10 +260,19 @@ struct ComposerBar: View {
                 Task { await model.loadKsRules(for: session.agentType) }
             }
         }
+        .onDisappear {
+            persistCurrentDraft()
+        }
+        .onChange(of: draftKey) { _, _ in
+            syncDraftForCurrentKey()
+        }
         .onChange(of: model.pendingAttachments.count) { _, _ in
             absorbPendingAttachments()
         }
         .onChange(of: model.pendingComposerAction) { _, _ in
+            handlePendingComposerAction()
+        }
+        .onChange(of: model.pendingComposerActionNonce) { _, _ in
             handlePendingComposerAction()
         }
         .onChange(of: model.pendingInsertText) { _, _ in
@@ -271,9 +282,16 @@ struct ComposerBar: View {
             absorbPendingQuoteText()
         }
         .onChange(of: text) { _, _ in
+            persistCurrentDraft()
             if activeMentionQuery != nil {
                 Task { await loadMentionResourcesIfNeeded() }
             }
+        }
+        .onChange(of: quotedText) { _, _ in
+            persistCurrentDraft()
+        }
+        .onChange(of: attachments) { _, _ in
+            persistCurrentDraft()
         }
         .sheet(isPresented: $showBtwSheet) {
             SideQuestionSheet { question in
@@ -839,16 +857,54 @@ struct ComposerBar: View {
         }
     }
 
+    private var draftKey: String {
+        let sid = model.activeServerId?.uuidString ?? "none"
+        if let cid = session.conversationId {
+            return "conv:\(sid):\(cid)"
+        }
+        return "draft:\(sid):\(session.agentType):\(session.folderId ?? 0)"
+    }
+
+    private func syncDraftForCurrentKey() {
+        let targetKey = draftKey
+        if let prev = loadedDraftKey, prev != targetKey {
+            model.saveDraft(
+                ComposerWindowDraft(text: text, quotedText: quotedText, attachments: attachments),
+                forKey: prev
+            )
+        }
+        if loadedDraftKey != targetKey {
+            loadedDraftKey = targetKey
+            let restored = model.loadDraft(forKey: targetKey)
+            text = restored.text
+            quotedText = restored.quotedText
+            attachments = restored.attachments
+        }
+    }
+
+    private func persistCurrentDraft() {
+        guard let key = loadedDraftKey, key == draftKey else { return }
+        model.saveDraft(
+            ComposerWindowDraft(text: text, quotedText: quotedText, attachments: attachments),
+            forKey: key
+        )
+    }
+
     private func handlePendingComposerAction() {
         guard let action = model.consumePendingComposerAction() else { return }
         if action == "compose" {
             isInputFocused = true
         } else if action == "voice" {
             Task { @MainActor in
-                // Brief yield so iOS foreground audio session activation succeeds reliably on Dynamic Island jump.
-                try? await Task.sleep(nanoseconds: 180_000_000)
-                if model.isSpeechInputAvailable && !voiceUI.isRecording {
-                    toggleMic()
+                // Yield briefly and wait if speech config is still loading after background/Dynamic Island wake.
+                for attempt in 0..<8 {
+                    let delay: UInt64 = attempt == 0 ? 180_000_000 : 150_000_000
+                    try? await Task.sleep(nanoseconds: delay)
+                    if voiceUI.isRecording { return }
+                    if model.isSpeechInputAvailable {
+                        toggleMic()
+                        return
+                    }
                 }
             }
         }
@@ -940,6 +996,7 @@ struct ComposerBar: View {
         attachments = []
         speechBase = ""
         isInputFocused = false
+        model.clearDraft(forKey: draftKey)
         Task { await session.send(text: body, attachments: files) }
     }
 
@@ -955,6 +1012,7 @@ struct ComposerBar: View {
         attachments = []
         speechBase = ""
         isInputFocused = false
+        model.clearDraft(forKey: draftKey)
         Task { await session.sendFeedback(text: body, attachments: files) }
     }
 

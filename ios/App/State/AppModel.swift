@@ -36,6 +36,18 @@ final class VoiceUIState: ObservableObject {
     @Published var speechError: String?
 }
 
+struct ComposerWindowDraft {
+    var text: String = ""
+    var quotedText: String? = nil
+    var attachments: [PromptAttachment] = []
+
+    var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && attachments.isEmpty
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     private static let appearanceKey = "codeg.ios.appearance"
@@ -105,6 +117,7 @@ final class AppModel: ObservableObject {
     // Direct attachments pushed from Share Extension / "Open with Codeg" / file pickers
     @Published var pendingAttachments: [PromptAttachment] = []
     @Published var pendingComposerAction: String?
+    @Published var pendingComposerActionNonce = UUID()
     @Published var pendingOpenConversationId: Int?
     @Published var pendingOpenExternalSessionId: String?
     @Published var pendingOpenNonce = UUID()
@@ -116,6 +129,7 @@ final class AppModel: ObservableObject {
 
     private var foregroundToastDismissTask: Task<Void, Never>?
     private var previousBusyPersonalBotIds: Set<Int> = []
+    private var windowDrafts: [String: ComposerWindowDraft] = [:]
 
     // Isolated Voice & TTS state (not @Published on AppModel to avoid full-tree re-renders)
     let voiceUI = VoiceUIState()
@@ -210,6 +224,10 @@ final class AppModel: ObservableObject {
         }
         activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
             self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
+        }
+        activity.onEnrichActivity = { [weak self] sessionId in
+            guard let self else { return nil }
+            return await self.enrichActivityMetadata(sessionId: sessionId)
         }
 
         openRelay.open = { [weak self] type, payload in
@@ -327,11 +345,18 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
-            if let session = self.activeChatSession, session.connectionId == connectionId {
+            if let session = self.activeChatSession,
+               (session.connectionId == connectionId || session.conversationId.map(String.init) == connectionId) {
                 await session.cancel()
                 return
             }
-            guard let client = self.clientForServer(serverId) else { return }
+            guard let client = self.clientForServer(serverId) ?? self.client else { return }
+            // If Live Activity fell back to numeric conversationId, look up the live ACP connection first
+            if let convId = Int(connectionId), convId > 0,
+               let liveConn = try? await client.findConnectionForConversation(conversationId: convId) {
+                try? await client.cancel(connectionId: liveConn)
+                return
+            }
             try? await client.cancel(connectionId: connectionId)
         }
         CodegLiveActivityActionBridge.onQuickPrompt = { [weak self] serverId, sessionId, connectionId, text in
@@ -967,7 +992,52 @@ final class AppModel: ObservableObject {
             Task { await importAttachDeepLink(url) }
             return
         }
-        // Support in-app / markdown session mentions: codeg://session/<conversationId>
+        // Parse full CodegActivityLink FIRST (includes `serverId`, `turnId`, `action=voice|compose`)
+        // so Dynamic Island `action=voice` links are NEVER swallowed by bare `codeg://session/<id>` mention routing!
+        if let target = CodegActivityLink.parse(url) {
+            if target.sessionId.hasPrefix("pa:") {
+                let rawBot = String(target.sessionId.dropFirst(3))
+                let botNum = Int(rawBot) ?? 0
+                pendingOpenConversationId = nil
+                pendingOpenExternalSessionId = nil
+                pendingOpenPersonalBotId = botNum
+                pendingOpenPersonalNonce = UUID()
+            } else if let numeric = Int(target.sessionId), numeric > 0 {
+                pendingOpenPersonalBotId = nil
+                pendingOpenExternalSessionId = nil
+                pendingOpenConversationId = numeric
+                pendingOpenNonce = UUID()
+            } else if !target.sessionId.isEmpty {
+                pendingOpenPersonalBotId = nil
+                if let matched = conversations.first(where: { $0.externalId == target.sessionId }) {
+                    pendingOpenExternalSessionId = nil
+                    pendingOpenConversationId = matched.id
+                    pendingOpenNonce = UUID()
+                } else if let active = activeChatSession,
+                          (active.connectionId == target.sessionId || active.conversationId != nil),
+                          let activeId = active.conversationId,
+                          active.connectionId == target.sessionId {
+                    pendingOpenExternalSessionId = nil
+                    pendingOpenConversationId = activeId
+                    pendingOpenNonce = UUID()
+                } else {
+                    pendingOpenExternalSessionId = target.sessionId
+                    pendingOpenNonce = UUID()
+                    Task { await self.refresh() }
+                }
+            }
+            if let action = target.action, !action.isEmpty {
+                pendingComposerAction = action
+                pendingComposerActionNonce = UUID()
+            }
+            if let serverId = UUID(uuidString: target.serverId),
+               activeServerId != serverId,
+               store.server(serverId) != nil {
+                select(serverId)
+            }
+            return
+        }
+        // Fallback for bare in-app / markdown session mentions: codeg://session/<conversationId> (no serverId query)
         if url.scheme?.lowercased() == "codeg", url.host?.lowercased() == "session" {
             let trimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if let numeric = Int(trimmed), numeric > 0 {
@@ -976,39 +1046,6 @@ final class AppModel: ObservableObject {
                 pendingOpenNonce = UUID()
                 return
             }
-        }
-        guard let target = CodegActivityLink.parse(url) else { return }
-        // Set target conversation / personal agent BEFORE switching server so `.onChange(of: activeServerId)` preserves it!
-        if target.sessionId.hasPrefix("pa:") {
-            let rawBot = String(target.sessionId.dropFirst(3))
-            let botNum = Int(rawBot) ?? 0
-            pendingOpenConversationId = nil
-            pendingOpenExternalSessionId = nil
-            pendingOpenPersonalBotId = botNum
-            pendingOpenPersonalNonce = UUID()
-        } else if let numeric = Int(target.sessionId), numeric > 0 {
-            pendingOpenPersonalBotId = nil
-            pendingOpenExternalSessionId = nil
-            pendingOpenConversationId = numeric
-            pendingOpenNonce = UUID()
-        } else if !target.sessionId.isEmpty {
-            pendingOpenPersonalBotId = nil
-            if let matched = conversations.first(where: { $0.externalId == target.sessionId }) {
-                pendingOpenExternalSessionId = nil
-                pendingOpenConversationId = matched.id
-                pendingOpenNonce = UUID()
-            } else {
-                pendingOpenExternalSessionId = target.sessionId
-                pendingOpenNonce = UUID()
-            }
-        }
-        if let action = target.action, !action.isEmpty {
-            pendingComposerAction = action
-        }
-        if let serverId = UUID(uuidString: target.serverId),
-           activeServerId != serverId,
-           store.server(serverId) != nil {
-            select(serverId)
         }
     }
 
@@ -1137,6 +1174,80 @@ final class AppModel: ObservableObject {
         let action = pendingComposerAction
         pendingComposerAction = nil
         return action
+    }
+
+    // MARK: - Per-Window Composer Drafts (Isolated Per Conversation / Personal Agent Window)
+
+    func loadDraft(forKey key: String) -> ComposerWindowDraft {
+        windowDrafts[key] ?? ComposerWindowDraft()
+    }
+
+    func saveDraft(_ draft: ComposerWindowDraft, forKey key: String) {
+        if draft.isEmpty {
+            windowDrafts.removeValue(forKey: key)
+        } else {
+            windowDrafts[key] = draft
+        }
+    }
+
+    func clearDraft(forKey key: String) {
+        windowDrafts.removeValue(forKey: key)
+    }
+
+    /// Resolves a conversation by id even if not yet present in the cached `conversations` list
+    /// (e.g. brand-new Grok/Codex session jumped into from Dynamic Island or notification).
+    func resolveConversationSummary(id: Int) async -> DbConversationSummary? {
+        if let existing = conversations.first(where: { $0.id == id }) {
+            return existing
+        }
+        guard let client else { return nil }
+        if let detail = try? await client.getFolderConversation(conversationId: id, tailTurns: 1) {
+            let summary = detail.summary
+            if !conversations.contains(where: { $0.id == summary.id }) {
+                conversations.insert(summary, at: 0)
+            }
+            return summary
+        }
+        await refresh()
+        return conversations.first(where: { $0.id == id })
+    }
+
+    /// Enriches reconciled `/api/ios/activities` entries with real session title, agent badge (`Grok`/`Codex`/`AGY`), and live `connectionId`.
+    private func enrichActivityMetadata(sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)? {
+        if sessionId.hasPrefix("pa:") {
+            let num = Int(sessionId.dropFirst(3)) ?? 0
+            let bot = num > 0
+                ? personalBots.first(where: { $0.id == num })
+                : (personalBots.first(where: \.isPrimary) ?? personalBots.first)
+            return (bot?.displayName ?? "个人助手", "个人助手", sessionId)
+        }
+        var matched: DbConversationSummary?
+        if let cid = Int(sessionId), cid > 0 {
+            matched = conversations.first(where: { $0.id == cid })
+            if matched == nil {
+                matched = await resolveConversationSummary(id: cid)
+            }
+        } else {
+            matched = conversations.first(where: { $0.externalId == sessionId })
+        }
+        let title = matched?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let agentName: String? = matched.map { conv in
+            agents.first(where: { $0.agentType == conv.agentType })?.name ?? conv.agentType
+        }
+        var liveConnId: String? = nil
+        if let active = activeChatSession,
+           let matchedId = matched?.id,
+           active.conversationId == matchedId,
+           let cid = active.connectionId, !cid.isEmpty {
+            liveConnId = cid
+        } else if let matchedId = matched?.id, let client {
+            liveConnId = try? await client.findConnectionForConversation(conversationId: matchedId)
+        }
+        return (
+            (title?.isEmpty == false) ? title : nil,
+            agentName,
+            liveConnId
+        )
     }
 
     func refreshInbox() {

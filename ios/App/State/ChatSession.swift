@@ -1922,7 +1922,7 @@ final class ChatSession: ObservableObject {
         pendingDenyOptionId: String? = nil,
         forceRefresh: Bool = false
     ) {
-        let session = conversationId.map(String.init) ?? agentSessionId ?? "0"
+        let session = conversationId.map(String.init) ?? agentSessionId ?? connectionIdValue ?? "0"
         let turn = turnId ?? connectionIdValue ?? "turn"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
             return

@@ -717,6 +717,26 @@ final class CodegClient {
         try await callVoid("acp_cancel", args: ["connectionId": connectionId])
     }
 
+    func findConnectionForConversation(conversationId: Int) async throws -> String? {
+        struct ResultBox: Decodable {
+            let connectionId: String?
+            enum CodingKeys: String, CodingKey {
+                case connectionId = "connection_id"
+            }
+        }
+        let data = try await perform("acp_find_connection_for_conversation", args: ["conversationId": conversationId])
+        if isJSONNull(data) { return nil }
+        if let decoded = try? CodegJSON.plainDecoder.decode(ResultBox.self, from: data),
+           let cid = decoded.connectionId, !cid.isEmpty {
+            return cid
+        }
+        if let decoded = try? CodegJSON.decoder.decode(ResultBox.self, from: data),
+           let cid = decoded.connectionId, !cid.isEmpty {
+            return cid
+        }
+        return nil
+    }
+
     func stopAsyncTask(connectionId: String, taskId: String) async throws {
         try await callVoid("acp_stop_async_task", args: [
             "connectionId": connectionId,

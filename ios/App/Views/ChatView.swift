@@ -259,6 +259,12 @@ struct ChatView: View {
             if model.isLoadingList || model.phase == .connecting || model.phase == .idle || model.phase == .recovering || model.listError != nil {
                 return
             }
+            // Fetch directly from server before concluding the conversation is missing
+            // (handles brand-new Grok/Codex sessions opened via Dynamic Island or notification).
+            if let fetched = await model.resolveConversationSummary(id: id) {
+                await boot(fetched)
+                return
+            }
             missing = true
             return
         }
