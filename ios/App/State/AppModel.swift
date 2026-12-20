@@ -663,7 +663,7 @@ final class AppModel: ObservableObject {
                 } else if previousBusy.contains(bot.id) {
                     // Bot just finished working while user may be in another chat or background
                     let sessionKey = bot.isPrimary ? "pa:0" : "pa:\(bot.id)"
-                    let excerpt = CodegPlainText.cleanSummary(bot.lastLine ?? "", maxChars: 96)
+                    let excerpt = CodegPlainText.cleanSummary(bot.live.lastLine?.text ?? "", maxChars: 96)
                     activityUpdate(ActivitySignal(
                         sessionId: sessionKey,
                         turnId: "pa-done-\(bot.id)-\(Int(Date().timeIntervalSince1970))",
