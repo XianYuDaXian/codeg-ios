@@ -230,7 +230,7 @@ enum CodegSnapshotParser {
             configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"]),
             asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord),
             availableCommands: CodegJSONRead.decodeAvailableCommands(raw["available_commands"]),
-            supportsFork: CodegJSONRead.bool(raw["supports_fork"]) ?? false,
+            supportsFork: CodegJSONRead.bool(raw["fork_supported"]) ?? CodegJSONRead.bool(raw["supports_fork"]) ?? false,
             supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false
         )
     }

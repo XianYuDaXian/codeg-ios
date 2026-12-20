@@ -209,9 +209,8 @@ struct AuxiliaryPanelView: View {
             ZStack(alignment: .leading) {
                 VStack(spacing: 0) {
                     panelHeader
-                    tabStrip
                     Divider().overlay(palette.border)
-                    tabContent
+                    singlePageContent
                 }
                 .padding(.leading, 14)
 
@@ -434,6 +433,31 @@ struct AuxiliaryPanelView: View {
         }
     }
 
+    /// Web parity: the auxiliary panel is one vertical page, not a capsule tab strip.
+    private var singlePageContent: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                overviewTab
+                sectionDivider
+                navTab
+                sectionDivider
+                subagentsTab
+                sectionDivider
+                tasksTab
+                sectionDivider
+                filesTab
+                sectionDivider
+                changesTab
+                sectionDivider
+                commitsTab
+            }
+        }
+    }
+
+    private var sectionDivider: some View {
+        Divider().overlay(palette.border).padding(.vertical, 4)
+    }
+
     @ViewBuilder
     private var tabContent: some View {
         switch activeTab {
@@ -623,7 +647,8 @@ struct AuxiliaryPanelView: View {
 
     private func rebuildNavCache() async {
         let turnsSnapshot = session.turns
-        if turnsSnapshot.isEmpty {
+        let outlineSnapshot = session.navOutlineTurns
+        if turnsSnapshot.isEmpty && outlineSnapshot.isEmpty {
             cachedNavTurns = []
             return
         }
@@ -633,6 +658,16 @@ struct AuxiliaryPanelView: View {
         let items: [NavTurnItem] = await Task.detached(priority: .userInitiated) {
             var result: [NavTurnItem] = []
             var idx = 0
+            for turn in outlineSnapshot where turn.role == "user" {
+                idx += 1
+                var text = ""
+                for block in turn.blocks {
+                    if case .text(let s) = block { text += s }
+                }
+                let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(text), maxChars: 90)
+                result.append(NavTurnItem(id: turn.id, index: idx,
+                                          preview: cleaned.isEmpty ? "（空消息）" : cleaned, hasImage: false))
+            }
             for turn in turnsSnapshot where turn.role == "user" {
                 idx += 1
                 var texts: [String] = []
@@ -765,8 +800,8 @@ struct AuxiliaryPanelView: View {
                 )
             } else {
                 VStack(spacing: 0) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
                             ForEach(session.visibleSubagents) { sub in
                                 let active = sub.id == activeSubagent?.id
                                 Button {
@@ -775,24 +810,27 @@ struct AuxiliaryPanelView: View {
                                         Task { await loadChildTurns(cid) }
                                     }
                                 } label: {
-                                    HStack(spacing: 5) {
+                                    HStack(spacing: 8) {
                                         if sub.isRunning {
                                             ProgressView().controlSize(.mini).tint(palette.accent)
                                         } else {
                                             Circle()
                                                 .fill(subagentDotColor(sub))
-                                                .frame(width: 6.5, height: 6.5)
+                                                .frame(width: 7, height: 7)
                                         }
                                         Text(sub.title)
                                             .font(CodegTheme.caption.weight(active ? .semibold : .medium))
-                                            .lineLimit(1)
-                                            .frame(maxWidth: 140, alignment: .leading)
+                                            .foregroundStyle(active ? palette.accent : palette.text)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Text(subagentStatusLabel(sub.status))
+                                            .font(CodegTheme.micro)
+                                            .foregroundStyle(subagentDotColor(sub))
                                     }
-                                    .foregroundStyle(active ? palette.accent : palette.textSecondary)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 30)
-                                    .background(active ? palette.accentSoft : palette.elevated, in: Capsule())
-                                    .overlay(Capsule().stroke(active ? palette.accent.opacity(0.4) : palette.border, lineWidth: 0.5))
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 40)
+                                    .background(active ? palette.accentSoft : palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                                 .buttonStyle(CodegButtonStyle())
                             }
@@ -1946,29 +1984,17 @@ struct AuxiliaryPanelView: View {
     // MARK: - Data Loading
 
     private func refreshActiveTab(force: Bool = false) async {
-        switch activeTab {
-        case .overview:
-            await loadBranch()
-            if force { await session.loadHistory() }
-        case .nav:
-            if force { await session.loadHistory() }
-        case .subagents:
-            await session.refreshChildConversations()
-            if let cid = activeSubagent?.childConversationId {
-                await loadChildTurns(cid)
-            }
-        case .tasks:
-            break
-        case .files:
-            if force || allWorkspaceFiles.isEmpty {
-                await loadFiles()
-            }
-        case .changes:
-            await loadChanges()
-        case .commits:
-            if force || gitLogs.isEmpty {
-                await loadCommits()
-            }
+        await loadBranch()
+        await session.refreshChildConversations()
+        if let cid = activeSubagent?.childConversationId {
+            await loadChildTurns(cid)
+        }
+        if force || allWorkspaceFiles.isEmpty {
+            await loadFiles()
+        }
+        await loadChanges()
+        if force || gitLogs.isEmpty {
+            await loadCommits()
         }
     }
 

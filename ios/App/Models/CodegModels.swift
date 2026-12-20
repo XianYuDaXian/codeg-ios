@@ -90,16 +90,29 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
 struct DbConversationDetail: Decodable {
     let summary: DbConversationSummary
     let turns: [MessageTurn]
+    /// Window metadata: present when the request asked for `tailTurns`.
+    let turnsOffset: Int?
+    let turnsTotal: Int?
+    let userTurnsBeforeOffset: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case summary, turns
+        case summary, turns, turnsOffset, turnsTotal, userTurnsBeforeOffset
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         summary = try container.decode(DbConversationSummary.self, forKey: .summary)
         turns = try container.decodeIfPresent([MessageTurn].self, forKey: .turns) ?? []
+        turnsOffset = try container.decodeIfPresent(Int.self, forKey: .turnsOffset)
+        turnsTotal = try container.decodeIfPresent(Int.self, forKey: .turnsTotal)
+        userTurnsBeforeOffset = try container.decodeIfPresent(Int.self, forKey: .userTurnsBeforeOffset)
     }
+}
+
+struct ConversationOutlineResponse: Decodable {
+    let turns: [MessageTurn]
+    let turnsTotal: Int
+    let prefixHash: String
 }
 
 struct TurnUsage: Decodable, Equatable {

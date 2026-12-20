@@ -121,7 +121,8 @@ struct ComposerBar: View {
         .padding(.vertical, 9)
         .background(palette.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous))
         .overlay {
-            if session.isPrompting && !isInputFocused && !session.isCompacting {
+            let flowActive = !isInputFocused && !session.isCompacting && session.asyncTasks.contains { $0.state == "running" }
+            if flowActive {
                 ComposerFlowRing(radius: CodegTheme.radiusInput)
             } else {
                 RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous)
@@ -132,7 +133,6 @@ struct ComposerBar: View {
 
     private var attachmentContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            GrokChildStrip(session: session)
             if !session.backgroundTasks.isEmpty {
                 AsyncTaskBannerStrip(tasks: session.backgroundTasks, onTap: onOpenAsyncTasks)
             }

@@ -117,6 +117,8 @@ final class ChatSession: ObservableObject {
     private var promptMessageId: String?
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
+    /// Turns above the loaded history window (message navigator outline).
+    @Published private(set) var navOutlineTurns: [MessageTurn] = []
     private var completedSummary: String?
     var isCompacting: Bool {
         isPrompting && liveBlocks.contains { block in
@@ -369,6 +371,11 @@ final class ChatSession: ObservableObject {
             }
             turns = detail.turns
             if title == nil { title = detail.summary.title }
+            if let offset = detail.turnsOffset, offset > 0 {
+                Task { [weak self] in await self?.loadNavOutline(conversationId: id, beforeIndex: offset) }
+            } else if detail.turnsOffset != nil {
+                navOutlineTurns = []
+            }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
@@ -378,6 +385,12 @@ final class ChatSession: ObservableObject {
         } catch {
             errorMessage = readable(error)
         }
+    }
+
+    private func loadNavOutline(conversationId id: Int, beforeIndex: Int) async {
+        guard let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex) else { return }
+        guard !stopped, conversationId == id else { return }
+        navOutlineTurns = outline.turns
     }
 
     func refreshChildConversations() async {
@@ -1120,7 +1133,8 @@ final class ChatSession: ObservableObject {
                     workingDir: workingDir,
                     sessionId: resumeSessionId,
                     preferredModeId: preferredModeId,
-                    preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues
+                    preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues,
+                    conversationId: conversationId
                 )
             }
             guard !stopped, !Task.isCancelled else { return }

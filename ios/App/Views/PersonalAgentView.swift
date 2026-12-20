@@ -2638,7 +2638,7 @@ private struct PersonalAgentComposerBar: View {
             .padding(.bottom, 10)
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay {
-                if session.isTurnActive && !isFocused {
+                if false {
                     ComposerFlowRing(radius: 24)
                 } else {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)

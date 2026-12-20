@@ -161,7 +161,8 @@ final class CodegClient {
         workingDir: String?,
         sessionId: String?,
         preferredModeId: String? = nil,
-        preferredConfigValues: [String: String]? = nil
+        preferredConfigValues: [String: String]? = nil,
+        conversationId: Int? = nil
     ) async throws -> String {
         var args: [String: Any] = [
             "agentType": agentType,
@@ -169,6 +170,7 @@ final class CodegClient {
             "sessionId": NSNull(),
             "preferredModeId": NSNull(),
             "preferredConfigValues": NSNull(),
+            "conversationId": NSNull(),
         ]
         if let workingDir { args["workingDir"] = workingDir }
         if let sessionId { args["sessionId"] = sessionId }
@@ -176,6 +178,7 @@ final class CodegClient {
         if let preferredConfigValues, !preferredConfigValues.isEmpty {
             args["preferredConfigValues"] = preferredConfigValues
         }
+        if let conversationId, conversationId > 0 { args["conversationId"] = conversationId }
         return try await call("acp_connect", args: args)
     }
 
@@ -727,6 +730,14 @@ final class CodegClient {
             throw CodegAPIError(code: "invalid_connection", message: "无法识别当前会话连接", status: nil)
         }
         return id
+    }
+
+    /// Message-navigator outline of the history above the loaded window.
+    func getFolderConversationOutline(conversationId: Int, beforeIndex: Int) async throws -> ConversationOutlineResponse {
+        try await call("get_folder_conversation_outline", args: [
+            "conversationId": conversationId,
+            "beforeIndex": beforeIndex,
+        ])
     }
 
     func stopAsyncTask(connectionId: String, taskId: String) async throws {

@@ -337,6 +337,36 @@ extension Theme {
                     .frame(height: 1)
                     .markdownMargin(top: 10, bottom: 10)
             }
+            .table { configuration in
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .markdownTableBorderStyle(
+                        TableBorderStyle(.horizontalBorders, color: palette.border, width: 0.5)
+                    )
+                    .markdownTableBackgroundStyle(
+                        .alternatingRows(palette.surface, palette.elevated)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(palette.border, lineWidth: 0.5)
+                    )
+                    .markdownMargin(top: 6, bottom: 12)
+            }
+            .tableCell { configuration in
+                configuration.label
+                    .markdownTextStyle {
+                        FontSize(13.5)
+                        ForegroundColor(palette.text)
+                        if configuration.row == 0 {
+                            FontWeight(.semibold)
+                        }
+                        BackgroundColor(nil)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
     }
 }
 

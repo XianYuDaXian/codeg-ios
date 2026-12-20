@@ -25,10 +25,12 @@ struct ChatContextUsageBar: View {
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(palette.textSecondary)
-                .frame(minHeight: 44)
+                .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .frame(maxWidth: 300)
+            .frame(maxWidth: .infinity, alignment: .center)
             .accessibilityLabel(usage.percent != nil ? "上下文使用率" : "会话 Token 用量")
             .accessibilityValue(usage.percent.map(percentText) ?? usage.total?.formatted() ?? "")
             .accessibilityHint("查看用量详情")

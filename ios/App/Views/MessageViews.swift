@@ -1337,6 +1337,8 @@ struct ThinkingBlock: View {
                             .font(.system(size: 12.5))
                             .foregroundStyle(palette.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Spacer(minLength: 4)
                     if expanded {
@@ -1355,6 +1357,7 @@ struct ThinkingBlock: View {
                     .font(CodegTheme.secondary)
                     .foregroundStyle(palette.textSecondary)
                     .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                     .padding(10)
@@ -1365,6 +1368,7 @@ struct ThinkingBlock: View {
                     .padding(.bottom, 6)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

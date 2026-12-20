@@ -3,6 +3,12 @@ import Foundation
 import UniformTypeIdentifiers
 
 struct ConversationListing {
+    /// Personal-agent sessions (kind personal) and dispatched work (source personal_agent)
+    /// never appear in the sidebar; the web list hides both.
+    static func isAssistantConversation(_ item: DbConversationSummary) -> Bool {
+        item.source == "personal_agent" || item.kind == "personal"
+    }
+
     let roots: [DbConversationSummary]
     let pinned: [DbConversationSummary]
     let recent: [DbConversationSummary]
@@ -17,7 +23,7 @@ struct ConversationListing {
         var byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var included = Set<Int>()
         if !needle.isEmpty {
-            for hit in hits where byId[hit.id]?.source != "personal_agent" {
+            for hit in hits where byId[hit.id].map(Self.isAssistantConversation) == false {
                 byId[hit.id] = hit
             }
             let hitIds = Set(hits.map(\.id))
@@ -29,7 +35,7 @@ struct ConversationListing {
                 var path: [Int] = []
                 var visited = Set<Int>()
                 var cursor: DbConversationSummary? = item
-                while let node = cursor, node.source != "personal_agent", visited.insert(node.id).inserted {
+                while let node = cursor, !Self.isAssistantConversation(node), visited.insert(node.id).inserted {
                     path.append(node.id)
                     guard let parent = node.parentId else {
                         included.formUnion(path)
@@ -47,7 +53,7 @@ struct ConversationListing {
         var created: [Int: TimeInterval] = [:]
         var updated: [Int: TimeInterval] = [:]
         var pins: [Int: TimeInterval] = [:]
-        for item in byId.values where item.source != "personal_agent" && (needle.isEmpty || included.contains(item.id)) {
+        for item in byId.values where !Self.isAssistantConversation(item) && (needle.isEmpty || included.contains(item.id)) {
             created[item.id] = stamp(item.createdAt)
             if let parent = item.parentId {
                 nested[parent, default: []].append(item)

@@ -22,6 +22,7 @@ enum RootSheet: Identifiable {
     case settings
     case folderPicker(startBrowsing: Bool)
     case newPersonalBot
+    case agentPicker(folderId: Int?)
 
     var id: String {
         switch self {
@@ -31,6 +32,7 @@ enum RootSheet: Identifiable {
         case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
         case .folderPicker(let browsing): return "folder-\(browsing)"
         case .newPersonalBot: return "new-personal-bot"
+        case .agentPicker(let folderId): return "agent-picker-\(folderId.map(String.init) ?? "none")"
         }
     }
 }
@@ -90,22 +92,14 @@ struct RootView: View {
                     onNewChatMode: {
                         isViewingPersonalAgent = false
                         model.draftFolderId = nil
-                        activeRoute = ChatRoute(
-                            conversationId: nil,
-                            agentType: model.draftAgentType,
-                            folderId: nil
-                        )
                         setDrawer(false)
+                        sheet = .agentPicker(folderId: nil)
                     },
                     onNewConversationInFolder: { folderId in
                         isViewingPersonalAgent = false
                         model.draftFolderId = folderId
-                        activeRoute = ChatRoute(
-                            conversationId: nil,
-                            agentType: model.draftAgentType,
-                            folderId: folderId
-                        )
                         setDrawer(false)
+                        sheet = .agentPicker(folderId: folderId)
                     },
                     onOpenFolderPicker: { startBrowsing in
                         setDrawer(false)
@@ -276,7 +270,7 @@ struct RootView: View {
                     }
                 } else {
                     isViewingPersonalAgent = false
-                    startNewDraftChat()
+                    startNewDraftChat(askAgent: false)
                 }
             }
         }
@@ -367,6 +361,23 @@ struct RootView: View {
                     activePersonalBotId = createdBotId
                     isViewingPersonalAgent = true
                 }
+            case .agentPicker(let folderId):
+                AgentPickerSheet(folderId: folderId) { agent in
+                    isViewingPersonalAgent = false
+                    model.draftAgentType = agent
+                    model.draftModeId = nil
+                    model.draftConfigValues = [:]
+                    model.draftFolderId = folderId
+                    activeRoute = ChatRoute(
+                        conversationId: nil,
+                        agentType: agent,
+                        folderId: folderId
+                    )
+                    sheet = nil
+                    Task { await model.loadAgentOptions(agentType: agent, force: false) }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
         }
     }
@@ -446,12 +457,17 @@ struct RootView: View {
         }
     }
 
-    private func startNewDraftChat() {
-        activeRoute = ChatRoute(
-            conversationId: nil,
-            agentType: model.draftAgentType,
-            folderId: model.draftFolderId
-        )
+    private func startNewDraftChat(askAgent: Bool = true) {
+        if askAgent {
+            // Every new chat starts by asking which agent to use.
+            sheet = .agentPicker(folderId: model.draftFolderId)
+        } else {
+            activeRoute = ChatRoute(
+                conversationId: nil,
+                agentType: model.draftAgentType,
+                folderId: model.draftFolderId
+            )
+        }
     }
 
     @discardableResult
