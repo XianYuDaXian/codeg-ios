@@ -17,6 +17,10 @@ struct ConversationListing {
     let children: [Int: [DbConversationSummary]]
     let searching: Bool
 
+    func nextAfterDeleting(_ id: Int) -> DbConversationSummary? {
+        roots.first { $0.id != id }
+    }
+
     init(_ items: [DbConversationSummary], query: String = "", folders: [Int: String] = [:],
          hits: [DbConversationSummary] = []) {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -612,6 +616,8 @@ final class AppModel: ObservableObject {
         case .upsert(let row):
             if !folders.contains(where: { $0.id == row.folderId }) { scheduleWorkspaceReload() }
             activeChatSession?.syncWorkspaceStatus(id: row.id, status: row.status)
+        case .deleted(let id):
+            finishDeletion(id)
         case .status(let id, let status):
             activeChatSession?.syncWorkspaceStatus(id: id, status: status)
         default: break
@@ -776,11 +782,27 @@ final class AppModel: ObservableObject {
         }
     }
 
+    let deletedConversation = PassthroughSubject<(id: Int, wasOpen: Bool), Never>()
+    var openChatID: Int? { activeChatSession?.conversationId }
+
+    private func finishDeletion(_ id: Int) {
+        if loadLastViewedDestination() == .chat(conversationId: id), let server = activeServerId {
+            UserDefaults.standard.removeObject(forKey: "codeg.ios.lastDest.\(server.uuidString)")
+        }
+        deletedConversation.send((id, activeChatSession?.conversationId == id))
+        if activeChatSession?.conversationId == id {
+            activeChatSession?.stop()
+            activeChatSession = nil
+            if let activeServerId { activity.selectActivity(serverId: activeServerId, sessionId: nil) }
+        }
+    }
+
     func deleteConversation(_ conversation: DbConversationSummary) async {
         guard let client else { return }
         do {
             try await client.deleteConversation(conversationId: conversation.id)
-            conversationSummaries.removeAll { $0.id == conversation.id }
+            guard self.client === client, conversationSummaries.contains(where: { $0.id == conversation.id }) else { return }
+            receiveWorkspaceChange(.deleted(conversation.id))
         } catch {
             banner = ShellBanner(message: readable(error), note: true)
         }

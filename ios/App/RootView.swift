@@ -73,7 +73,7 @@ struct RootView: View {
             },
             drawer: {
                 SidebarDrawerView(
-                    selectedConversationId: isViewingPersonalAgent ? nil : activeRoute.conversationId,
+                    selectedConversationId: isViewingPersonalAgent ? nil : (activeRoute.conversationId ?? model.openChatID),
                     isViewingPersonalAgent: isViewingPersonalAgent,
                     selectedPersonalBotId: activePersonalBotId,
                     onSelectConversation: { conv in
@@ -273,6 +273,17 @@ struct RootView: View {
                     isViewingPersonalAgent = false
                     startNewDraftChat()
                 }
+            }
+        }
+        .onReceive(model.deletedConversation) { deleted in
+            guard !isViewingPersonalAgent,
+                  activeRoute.conversationId == deleted.id || (activeRoute.conversationId == nil && deleted.wasOpen) else { return }
+            setDrawer(false)
+            if let next = model.conversationListing.nextAfterDeleting(deleted.id) {
+                activeRoute = ChatRoute(conversationId: next.id, agentType: next.agentType, folderId: next.folderId)
+            } else {
+                activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: model.draftFolderId)
+                startNewDraftChat()
             }
         }
         .onChange(of: activeRoute) { _, next in

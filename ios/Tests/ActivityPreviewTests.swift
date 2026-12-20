@@ -3,6 +3,21 @@ import UIKit
 @testable import Codeg
 
 final class ActivityPreviewTests: XCTestCase {
+    func testRefreshDelayOnlyCoalescesSamePhase() {
+        let thinking = ActivityRefreshPhase(state: "running", label: "正在思考", command: nil)
+        let tool = ActivityRefreshPhase(state: "running", label: "正在思考", command: "读取文件")
+        let reply = ActivityRefreshPhase(state: "running", label: "正在回复", command: nil)
+        let done = ActivityRefreshPhase(state: "completed", label: "回复已完成", command: nil)
+        XCTAssertEqual(thinking.delay(after: nil, elapsed: 0, newTurn: false), 0)
+        XCTAssertEqual(thinking.delay(after: thinking, elapsed: 1, newTurn: false), 4)
+        XCTAssertEqual(thinking.delay(after: thinking, elapsed: 5, newTurn: false), 0)
+        XCTAssertEqual(tool.delay(after: thinking, elapsed: 0, newTurn: false), 0)
+        XCTAssertEqual(reply.delay(after: tool, elapsed: 0, newTurn: false), 0)
+        XCTAssertEqual(done.delay(after: reply, elapsed: 0, newTurn: false), 0)
+        XCTAssertEqual(done.delay(after: done, elapsed: 0, newTurn: false), 0)
+        XCTAssertEqual(reply.delay(after: reply, elapsed: 0, newTurn: true), 0)
+    }
+
     func testChangingFocusRejectsLateUpdatesFromOldChat() {
         var focus = ActivityFocus()
         XCTAssertTrue(focus.select("server|1"))

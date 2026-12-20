@@ -1504,7 +1504,7 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
-            if rawInput != nil || status != nil { refreshActivityCommand() }
+            refreshActivityCommand()
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId

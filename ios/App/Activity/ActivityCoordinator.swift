@@ -1,4 +1,5 @@
 import ActivityKit
+import OSLog
 import Foundation
 import UIKit
 import UserNotifications
@@ -23,7 +24,9 @@ final class ActivityCoordinator {
     private var generation = 0
     private var syncing = false
     private var askedNotificationAuth = false
-    private var lastSummaryPushAt: [String: Date] = [:]
+    private let activityLog = Logger(subsystem: "app.codeg.mobile", category: "LiveActivity")
+    private var lastSummaryPushAt: [String: TimeInterval] = [:]
+    private var lastPhase: [String: ActivityRefreshPhase] = [:]
     private var pendingSummaries: [String: ActivityUpdate] = [:]
     private var summaryTasks: [String: Task<Void, Never>] = [:]
     private var lastExpansion: [String: Date] = [:]
@@ -47,6 +50,7 @@ final class ActivityCoordinator {
             summaryTasks.removeValue(forKey: key)?.cancel()
             pendingSummaries[key] = nil
             lastSummaryPushAt[key] = nil
+            lastPhase[key] = nil
             lastExpansion[key] = nil
             if let old = activities.removeValue(forKey: key) {
                 Task { await old.end(nil, dismissalPolicy: .immediate) }
@@ -129,6 +133,7 @@ final class ActivityCoordinator {
         focus = ActivityFocus()
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
+        lastPhase.removeAll()
         lastExpansion.removeAll()
         for task in summaryTasks.values { task.cancel() }
         summaryTasks.removeAll()
@@ -179,13 +184,13 @@ final class ActivityCoordinator {
     /// Coalesce text before the serial ActivityKit queue. A quiet stream still delivers its final chunk.
     private func submitLive(_ update: ActivityUpdate) {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
-        let interval = Date().timeIntervalSince(lastSummaryPushAt[key] ?? .distantPast)
-        if update.state == CodegActivityState.running, !update.newTurn, !update.forceRefresh,
-           known[key]?.state == update.state, interval < 0.5 {
+        let elapsed = ProcessInfo.processInfo.systemUptime - (lastSummaryPushAt[key] ?? 0)
+        let delay = update.phase.delay(after: lastPhase[key], elapsed: elapsed, newTurn: update.newTurn)
+        if delay > 0 && !update.forceRefresh {
             pendingSummaries[key] = update
             if summaryTasks[key] == nil {
                 summaryTasks[key] = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(min(0.5, 0.5 - interval) * 1_000_000_000))
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     guard !Task.isCancelled, let self else { return }
                     self.summaryTasks[key] = nil
                     if let latest = self.pendingSummaries.removeValue(forKey: key) { self.pushLive(latest, key: key) }
@@ -199,7 +204,9 @@ final class ActivityCoordinator {
     }
 
     private func pushLive(_ update: ActivityUpdate, key: String) {
-        lastSummaryPushAt[key] = Date()
+        lastSummaryPushAt[key] = ProcessInfo.processInfo.systemUptime
+        lastPhase[key] = update.phase
+        activityLog.info("Queued state=\(update.state, privacy: .public) revision=\(update.updatedAt) command=\(update.commandDescription != nil)")
         enqueue { [weak self] in await self?.apply(update, source: .live) }
     }
 
@@ -260,7 +267,7 @@ final class ActivityCoordinator {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         let previous = known[key]
         if !focus.accepts(key), !CodegActivityState.isTerminal(update.state) { return }
-        if let previous, update.updatedAt < previous.updatedAt {
+        if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
             return
         }
         let stateChanged = previous?.turnId != update.turnId || previous?.state != update.state
@@ -268,6 +275,7 @@ final class ActivityCoordinator {
         let current = activities[key]?.content.state
         if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
            current?.phaseLabel == update.phaseLabel, current?.summaryText == update.summaryText,
+           current?.promptSuggestion == update.promptSuggestion,
            current?.commandDescription == update.commandDescription, current?.sessionTitle == update.sessionTitle {
             return
         }
@@ -351,10 +359,8 @@ final class ActivityCoordinator {
         var deliveredViaLiveActivity = false
         if CodegActivityState.isTerminal(enriched.state) {
             if let activity = activities[key] {
-                // Write terminal content immediately so the timer and old summary stop.
-                await activity.update(content, alertConfiguration: alertConfig)
                 // Keep the activity interactive for a late suggestion even when the turn ended in-app.
-                await activity.update(content, alertConfiguration: alertConfig)
+                await publish(content, to: activity, alert: alertConfig)
                 deliveredViaLiveActivity = true
                 deferredEndTasks[key]?.cancel()
                 deferredEndTasks[key] = Task { @MainActor [weak self] in
@@ -367,7 +373,7 @@ final class ActivityCoordinator {
                 }
             }
         } else if let activity = activities[key] {
-            await activity.update(content, alertConfiguration: alertConfig)
+            await publish(content, to: activity, alert: alertConfig)
             deliveredViaLiveActivity = true
             guard generation == gen else { return }
         } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
@@ -421,6 +427,23 @@ final class ActivityCoordinator {
         let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
         if locked || (!isAppForeground && CodegActivityState.isTerminal(enriched.state)) || !deliveredViaLiveActivity {
             await notify(enriched)
+        }
+    }
+
+    private func publish(_ content: ActivityContent<CodegActivityAttributes.ContentState>,
+                         to activity: Activity<CodegActivityAttributes>, alert: AlertConfiguration?) async {
+        await activity.update(content, alertConfiguration: alert)
+        let expected = content.state
+        activityLog.info("ActivityKit revision=\(expected.updatedAt) readback=\(activity.content.state.updatedAt) terminal=\(CodegActivityState.isTerminal(expected.activityState))")
+        guard activity.content.state != expected else { return }
+        let key = Self.activityKey(serverId: activity.attributes.serverId, sessionId: activity.attributes.sessionId)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, self.activities[key]?.id == activity.id,
+                  self.known[key]?.updatedAt == Int64(expected.updatedAt),
+                  activity.content.state != expected, activity.content.state.updatedAt <= expected.updatedAt else { return }
+            self.activityLog.notice("Retry unconfirmed revision=\(expected.updatedAt)")
+            await activity.update(content)
         }
     }
 
@@ -684,6 +707,9 @@ private enum UpdateSource {
 }
 
 private struct ActivityUpdate {
+    var phase: ActivityRefreshPhase {
+        ActivityRefreshPhase(state: state, label: phaseLabel, command: commandDescription)
+    }
     var serverId: String
     var sessionId: String
     var turnId: String

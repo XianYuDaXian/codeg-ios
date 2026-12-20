@@ -17,6 +17,16 @@ final class ConversationListingTests: XCTestCase {
         return try CodegJSON.decoder.decode(DbConversationSummary.self, from: JSONSerialization.data(withJSONObject: data))
     }
 
+    func testDeletingSelectedChatChoosesMostRecentVisibleRoot() throws {
+        let rows = try [item(1, updated: 5), item(2, updated: 2), item(3, updated: 4),
+                        item(4, parent: 1, updated: 7), item(5, source: "personal_agent", updated: 8)]
+        XCTAssertEqual(ConversationListing(rows).nextAfterDeleting(1)?.id, 3)
+    }
+
+    func testDeletingOnlyChatLeavesNoSelection() throws {
+        XCTAssertNil(ConversationListing([try item(1)]).nextAfterDeleting(1))
+    }
+
     func testAssistantAndOrphanNeverBecomeRoots() throws {
         let items = try [item(1), item(2, source: "personal_agent", pinned: 9), item(3, parent: 2),
                          item(4, parent: 99), item(5, parent: 1, source: "personal_agent")]

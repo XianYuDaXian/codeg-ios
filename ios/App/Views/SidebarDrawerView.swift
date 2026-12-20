@@ -28,6 +28,7 @@ struct SidebarDrawerView: View {
     var onOpenSettings: () -> Void
 
     @State private var query = ""
+    @State private var deleteTarget: DbConversationSummary?
     @State private var pinnedExpanded = true
     @State private var foldersExpanded = false
     @State private var expandedFolderIds: Set<Int> = []
@@ -101,6 +102,18 @@ struct SidebarDrawerView: View {
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
         .onChange(of: model.conversationSummaries) { _, _ in rebuildCache() }
         .onChange(of: model.folders) { _, _ in rebuildCache() }
+        .alert("删除会话？", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } }
+        ), presenting: deleteTarget) { row in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                Task { await model.deleteConversation(row) }
+            }
+        } message: { row in
+            Text("确认删除「\(displayTitle(row))」？")
+        }
+        .onChange(of: model.activeServerId) { _, _ in deleteTarget = nil }
         .alert("重命名会话", isPresented: Binding(
             get: { renamingConversation != nil },
             set: { if !$0 { renamingConversation = nil } }
@@ -925,7 +938,7 @@ struct SidebarDrawerView: View {
             Divider()
 
             Button(role: .destructive) {
-                Task { await model.deleteConversation(conversation) }
+                deleteTarget = conversation
             } label: {
                 Label("删除", systemImage: "trash")
             }

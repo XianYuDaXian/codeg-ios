@@ -15,6 +15,17 @@ struct ActivityFocus {
     func accepts(_ candidate: String) -> Bool { !selected || key == candidate }
 }
 
+struct ActivityRefreshPhase: Equatable {
+    let state: String
+    let label: String
+    let command: String?
+
+    func delay(after previous: Self?, elapsed: TimeInterval, newTurn: Bool) -> TimeInterval {
+        guard state == CodegActivityState.running, !newTurn, previous == self else { return 0 }
+        return max(0, 5 - max(0, elapsed))
+    }
+}
+
 enum ActivityPreview {
     static func shouldExpand(state: String, newTurn: Bool, newCommand: Bool, elapsed: TimeInterval) -> Bool {
         guard state == CodegActivityState.running else { return false }

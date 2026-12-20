@@ -38,7 +38,7 @@ struct CodegLiveActivityWidget: Widget {
                         Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
                             .font(.system(size: 14, weight: .semibold)).lineLimit(1)
                             .foregroundStyle(.white)
-                        ActivityLines(state: state)
+                        ActivityLines(state: state).id(state.updatedAt)
                         expandedActionBar(context: context).layoutPriority(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -83,7 +83,7 @@ struct CodegLiveActivityWidget: Widget {
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 activityStatus(context).layoutPriority(1)
             }
-            ActivityLines(state: state)
+            ActivityLines(state: state).id(state.updatedAt)
             expandedActionBar(context: context)
         }
         .padding(.horizontal, 15).padding(.vertical, 12)
