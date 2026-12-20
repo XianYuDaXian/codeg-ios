@@ -117,6 +117,9 @@ final class PersonalAgentSession: ObservableObject {
     @Published private(set) var liveReplyRowId: Int?
     @Published private(set) var liveReplyText: String = ""
     @Published private(set) var liveActivityText: String = ""
+    @Published private(set) var liveActivityKind: String = ""
+    @Published private(set) var liveStep: PALiveStep?
+    @Published private(set) var turnSteps: [PAStepLine] = []
     @Published private(set) var errorMessage: String?
 
     var onBotsChanged: (() -> Void)?
@@ -388,18 +391,17 @@ final class PersonalAgentSession: ObservableObject {
             } else if let text = payload["text"] as? String, !text.isEmpty {
                 liveReplyText = text
             }
-            if let cur = payload["current"] as? [String: Any] {
-                if let lbl = cur["label"] as? String, !lbl.isEmpty {
-                    liveActivityText = lbl
-                } else if let d = cur["detail"] as? String, !d.isEmpty {
-                    liveActivityText = d
-                } else if let k = cur["kind"] as? String, !k.isEmpty {
-                    liveActivityText = Self.localizedStepKind(k)
-                }
+            if let cur = payload["current"] as? [String: Any],
+               let curData = try? JSONSerialization.data(withJSONObject: cur),
+               let decodedStep = try? CodegJSON.plainDecoder.decode(PALiveStep.self, from: curData) {
+                liveStep = decodedStep
+                liveActivityKind = decodedStep.kind ?? ""
+                liveActivityText = PAStepFormatter.formatLiveStep(decodedStep)
             }
             if snapshot?.status.turn == nil {
                 Task { await refreshSnapshotOnly() }
             }
+            Task { await refreshTurnSteps() }
             emitRunningActivity()
         case "timeline":
             if let rawRows = payload["rows"] as? [[String: Any]],
@@ -446,6 +448,9 @@ final class PersonalAgentSession: ObservableObject {
                 guard !Task.isCancelled, !self.stopped else { return }
                 await self.refreshSnapshotOnly()
                 await self.syncTimelineChanges()
+                if self.isTurnActive {
+                    await self.refreshTurnSteps()
+                }
             }
         }
     }
@@ -460,28 +465,30 @@ final class PersonalAgentSession: ObservableObject {
                 liveReplyText = joined
             }
             if let cur = live.current {
-                if let lbl = cur.label, !lbl.isEmpty {
-                    liveActivityText = lbl
-                } else if let d = cur.detail, !d.isEmpty {
-                    liveActivityText = d
-                } else if let k = cur.kind, !k.isEmpty {
-                    liveActivityText = Self.localizedStepKind(k)
-                }
+                liveStep = cur
+                liveActivityKind = cur.kind ?? ""
+                liveActivityText = PAStepFormatter.formatLiveStep(cur)
             }
         } else if snap.status.turn == nil {
             liveReplyRowId = nil
             liveReplyText = ""
             liveActivityText = ""
+            liveActivityKind = ""
+            liveStep = nil
         }
 
         let nowActive = snap.status.turn != nil
         wasTurnActive = nowActive
         if nowActive {
+            if !prevActive {
+                turnSteps = []
+            }
             if let startedIso = snap.status.turn?.startedAt, let d = ChineseTime.parseDate(startedIso) {
                 activeTurnStartedAtMs = Int64(d.timeIntervalSince1970 * 1000)
             } else if activeTurnStartedAtMs == nil {
                 activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             }
+            Task { await refreshTurnSteps() }
             emitRunningActivity(force: !prevActive)
         } else if prevActive {
             let lastReply = rows.last(where: { $0.kind == "reply" && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.body ?? lastLiveSummaryText
@@ -539,14 +546,18 @@ final class PersonalAgentSession: ObservableObject {
         ))
     }
 
-    private static func localizedStepKind(_ kind: String) -> String {
-        switch kind.lowercased() {
-        case "thinking", "think": return "正在思考…"
-        case "reading", "read": return "正在阅读材料…"
-        case "searching", "search": return "正在查找资料…"
-        case "writing", "write", "editing", "edit": return "正在整理内容…"
-        case "running", "bash", "exec": return "正在执行检查…"
-        default: return "正在一点点推进"
+    func refreshTurnSteps() async {
+        guard !stopped else { return }
+        if let list = try? await client.getPersonalAgentTurnSteps(botId: botId), !stopped {
+            turnSteps = list
+            if let active = list.last(where: { $0.status != "completed" && $0.status != "failed" }) ?? list.last,
+               isTurnActive {
+                let formatted = PAStepFormatter.formatStepLine(active)
+                if !formatted.isEmpty {
+                    liveActivityText = formatted
+                    liveActivityKind = active.kind
+                }
+            }
         }
     }
 
@@ -1390,14 +1401,20 @@ private struct PersonalAgentContent: View {
                         .padding(.horizontal, 14)
                 }
 
-                if session.isTurnActive {
+                if session.isTurnActive || !session.turnSteps.isEmpty {
                     PAStatusLineBar(
                         avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(),
                         name: session.displayName,
+                        isTurnActive: session.isTurnActive,
+                        activityKind: session.liveActivityKind,
                         activityText: session.liveActivityText.isEmpty
-                            ? (session.snapshot?.status.turn?.kind == "compaction" ? "正在整理上下文…" : "正在一点点推进")
+                            ? (session.snapshot?.status.turn?.kind == "compaction" ? "正在整理上下文…" : "正在处理…")
                             : session.liveActivityText,
+                        steps: session.turnSteps,
                         startedAt: ChineseTime.parseDate(session.snapshot?.status.turn?.startedAt),
+                        onRefreshSteps: {
+                            Task { await session.refreshTurnSteps() }
+                        },
                         onCancel: {
                             Task { await session.cancelReply() }
                         }
@@ -1467,54 +1484,203 @@ private struct PersonalAgentContent: View {
     }
 }
 
-/// Web-identical Personal Agent status line above composer: `(small face) 正在一点点推进 [stop square]`.
+/// Web-identical Personal Agent status line above composer (`src/components/personal-agent/status-line.tsx`):
+/// Shows the live detailed operation (`读取 xxx` / `编辑 xxx` / `运行 xxx` / `搜索 xxx`) with matching icon,
+/// and tapping expands the full turn step list (`这一回合的步骤`) showing every operation + diff counts.
 private struct PAStatusLineBar: View {
     @Environment(\.codegPalette) private var palette
     let avatar: PABotAvatar
     let name: String
+    let isTurnActive: Bool
+    let activityKind: String
     let activityText: String
+    let steps: [PAStepLine]
     let startedAt: Date?
+    var onRefreshSteps: () -> Void
     var onCancel: () -> Void
 
-    var body: some View {
-        HStack(spacing: 8) {
-            PersonalAgentAvatarView(
-                avatar: avatar,
-                name: name,
-                isPrimary: false,
-                size: 18,
-                isWorking: true
-            )
-            Text(activityText)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.textSecondary)
-                .lineLimit(1)
+    @State private var expandedSteps = false
 
-            if let startedAt {
-                TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
-                    let secs = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
-                    if secs >= 3 {
-                        Text("· \(CodegDurationFormatter.format(seconds: secs))")
-                            .font(.system(size: 12).monospacedDigit())
+    private var summaryLine: String {
+        if isTurnActive { return activityText }
+        if let last = steps.last {
+            return "本轮共 \(steps.count) 步 · \(PAStepFormatter.formatStepLine(last))"
+        }
+        return "本轮共 \(steps.count) 步"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if expandedSteps {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("这一回合的步骤")
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.textTertiary)
+                        Spacer()
+                        if !steps.isEmpty {
+                            Text("\(steps.count) 步")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                    }
+
+                    if steps.isEmpty {
+                        Text(isTurnActive ? "正在读取步骤…" : "暂无步骤记录")
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textTertiary)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(steps) { step in
+                                    stepRow(step)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 190)
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
             }
 
-            Button(action: onCancel) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .stroke(palette.textSecondary, lineWidth: 1.3)
-                    .frame(width: 13, height: 13)
-                    .frame(width: 26, height: 26)
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        expandedSteps.toggle()
+                    }
+                    if expandedSteps {
+                        onRefreshSteps()
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        PersonalAgentAvatarView(
+                            avatar: avatar,
+                            name: name,
+                            isPrimary: false,
+                            size: 18,
+                            isWorking: isTurnActive
+                        )
+
+                        Image(systemName: PAStepFormatter.iconName(for: isTurnActive ? activityKind : steps.last?.kind))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isTurnActive ? palette.accent : palette.textTertiary)
+
+                        Text(summaryLine)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(isTurnActive ? palette.text : palette.textSecondary)
+                            .lineLimit(1)
+
+                        if !steps.isEmpty && isTurnActive {
+                            Text("\(steps.count) 步")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(palette.surface, in: Capsule())
+                        }
+
+                        if isTurnActive, let startedAt {
+                            TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                                let secs = max(0, Int(ctx.date.timeIntervalSince(startedAt)))
+                                if secs >= 3 {
+                                    Text("· \(CodegDurationFormatter.format(seconds: secs))")
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(palette.textTertiary)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                        }
+
+                        Image(systemName: expandedSteps ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.elevated.opacity(expandedSteps ? 1 : 0.65), in: Capsule())
+                    .overlay(Capsule().stroke(palette.border.opacity(0.75), lineWidth: 0.5))
                     .contentShape(Rectangle())
-            }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("停止回复")
+                }
+                .buttonStyle(.plain)
 
-            Spacer(minLength: 0)
+                if isTurnActive {
+                    Button(action: onCancel) {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .stroke(palette.textSecondary, lineWidth: 1.3)
+                            .frame(width: 13, height: 13)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("停止回复")
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
         }
-        .padding(.horizontal, 6)
+    }
+
+    private func stepRow(_ step: PAStepLine) -> some View {
+        let isRunning = step.status != "completed" && step.status != "failed"
+        let isFailed = step.status == "failed"
+        return HStack(spacing: 7) {
+            ActivityRailBadge(
+                iconName: PAStepFormatter.iconName(for: step.kind),
+                isRunning: isRunning && isTurnActive,
+                isError: isFailed
+            )
+
+            Text(PAStepFormatter.verbLabel(for: step.kind))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isFailed ? palette.destructive : palette.text)
+                .fixedSize(horizontal: true, vertical: false)
+
+            let detail = stepDetailTarget(step)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 12, design: (step.kind == "read" || step.kind == "edit" || step.kind == "execute") ? .monospaced : .default))
+                    .foregroundStyle(isFailed ? palette.destructive.opacity(0.9) : palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 4)
+
+            if let a = step.added, let r = step.removed, (a > 0 || r > 0) {
+                HStack(spacing: 4) {
+                    if a > 0 { Text("+\(a)").foregroundStyle(palette.success) }
+                    if r > 0 { Text("-\(r)").foregroundStyle(palette.destructive) }
+                }
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+            } else if let hits = step.hits {
+                Text("\(hits) 处")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.textTertiary)
+            } else if let code = step.exitCode, code != 0 {
+                Text("exit \(code)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.destructive)
+            } else if isFailed {
+                Text("失败")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.destructive)
+            }
+        }
         .padding(.vertical, 2)
+    }
+
+    private func stepDetailTarget(_ step: PAStepLine) -> String {
+        if let t = step.target?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        if let work = step.workTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !work.isEmpty {
+            return step.workTaskId != nil ? "#\(step.workTaskId!) \(work)" : work
+        }
+        return ""
     }
 }
 

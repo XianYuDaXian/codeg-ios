@@ -4,10 +4,29 @@ import UIKit
 struct ToolPieceData: Identifiable, Equatable {
     let id: String
     let name: String
+    let kind: String?
     let status: String
     let input: String?
     let output: String?
     let isError: Bool
+
+    init(
+        id: String,
+        name: String,
+        kind: String? = nil,
+        status: String,
+        input: String?,
+        output: String?,
+        isError: Bool
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.status = status
+        self.input = input
+        self.output = output
+        self.isError = isError
+    }
 
     var summaryLine: String {
         guard let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -708,7 +727,7 @@ struct TurnView: View {
         case .thinking(let text):
             ThinkingBlock(text: text)
         case .toolGroup(let tools):
-            ToolGroupCard(tools: tools)
+            ActivityToolsSegmentView(tools: tools)
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
         case .imageGroup(let items):
@@ -763,23 +782,21 @@ struct TurnView: View {
             switch piece.body {
             case .toolGroup(let tools):
                 if let last = tools.last {
-                    let preview = last.summaryLine
-                    if !preview.isEmpty {
-                        return "\(last.name) · \(preview)"
-                    }
-                    return last.name
+                    let desc = ToolStepClassifier.describe(last)
+                    return desc.compactSummary
                 }
             case .thinking(let text):
                 let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
                 if !cleaned.isEmpty {
-                    return isLive ? "思考 · \(cleaned)" : cleaned
+                    return isLive ? "思考 · \(cleaned)" : "思考 · \(cleaned)"
                 }
-                return isLive ? "正在思考…" : "思考过程"
+                return isLive ? "正在思考…" : "思考"
             case .plan(let entries):
-                if let first = entries.last(where: { $0.status == "in_progress" }) ?? entries.last {
-                    return "计划 · \(first.content)"
+                let done = entries.filter { $0.status == "completed" || $0.status == "done" }.count
+                if let first = entries.first(where: { $0.status == "in_progress" }) ?? entries.last {
+                    return "更新了计划 · \(first.content) (\(done)/\(entries.count))"
                 }
-                return "规划步骤"
+                return "更新了计划 (\(done)/\(entries.count))"
             case .text(let text):
                 let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
                 if !cleaned.isEmpty { return cleaned }
@@ -937,12 +954,12 @@ struct TurnStepsCollapseGroup: View {
             .buttonStyle(CodegButtonStyle())
 
             if expanded {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(steps) { piece in
                         stepPieceView(piece)
                     }
                 }
-                .padding(.leading, 18)
+                .padding(.leading, 14)
                 .overlay(alignment: .leading) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -950,13 +967,13 @@ struct TurnStepsCollapseGroup: View {
                         }
                     } label: {
                         Color.clear
-                            .frame(width: 18)
+                            .frame(width: 14)
                             .frame(maxHeight: .infinity)
                             .overlay {
                                 Capsule()
-                                    .fill(isLive ? palette.accent.opacity(0.45) : palette.borderStrong)
-                                    .frame(width: 2)
-                                    .padding(.vertical, 4)
+                                    .fill(isLive ? palette.accent.opacity(0.42) : palette.border)
+                                    .frame(width: 1.5)
+                                    .padding(.vertical, 6)
                             }
                             .contentShape(Rectangle())
                     }
@@ -977,7 +994,7 @@ struct TurnStepsCollapseGroup: View {
         case .thinking(let text):
             ThinkingBlock(text: text, isStreaming: isLive)
         case .toolGroup(let tools):
-            ToolGroupCard(tools: tools)
+            ActivityToolsSegmentView(tools: tools)
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
         case .imageGroup(let items):
@@ -1019,7 +1036,7 @@ struct LiveTurnView: View {
                 case .thinking(let text):
                     ThinkingBlock(text: text, isStreaming: isPrompting)
                 case .toolGroup(let tools):
-                    ToolGroupCard(tools: tools)
+                    ActivityToolsSegmentView(tools: tools)
                 case .plan(let entries):
                     PlanBlock(entries: entries)
                 default:
@@ -1059,6 +1076,7 @@ struct LiveTurnView: View {
                     pending.append(ToolPieceData(
                         id: info.id,
                         name: info.title.isEmpty ? "工具" : info.title,
+                        kind: info.kind.isEmpty ? nil : info.kind,
                         status: info.status.isEmpty ? "in_progress" : info.status,
                         input: info.rawInput,
                         output: info.rawOutput ?? info.content,
@@ -1204,48 +1222,137 @@ struct ThinkingBlock: View {
     var isStreaming: Bool = false
     @State private var expanded = false
 
+    private var previewLine: String {
+        CodegPlainText.cleanSummary(text, maxChars: 72)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(.easeInOut(duration: 0.18)) {
                     expanded.toggle()
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13))
-                        .foregroundStyle(isStreaming ? palette.accent : palette.textSecondary)
-                    Text(isStreaming ? "正在思考…" : "思考过程")
-                        .font(CodegTheme.secondary.weight(.medium))
-                        .foregroundStyle(palette.textSecondary)
-                    Spacer()
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.textTertiary)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                    ActivityRailBadge(
+                        iconName: "lightbulb",
+                        isRunning: isStreaming
+                    )
+                    Text(isStreaming ? "正在思考" : "思考")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if !previewLine.isEmpty && !expanded {
+                        Text(previewLine)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if expanded {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                    }
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 38)
+                .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(CodegButtonStyle())
+            .buttonStyle(.plain)
 
             if expanded {
-                Divider().overlay(palette.border)
                 Text(text)
                     .font(CodegTheme.secondary)
                     .foregroundStyle(palette.textSecondary)
                     .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
-                    .padding(12)
+                    .padding(10)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                    .padding(.leading, 30)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
             }
         }
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(palette.border, lineWidth: 0.5)
-        )
+    }
+}
+
+/// Web-parity activity timeline segment: mirrors `groupActivitySteps` (`src/lib/activity/group.ts`).
+/// Consecutive explore calls (≥ 2) fold into `查看 N 个文件`; consecutive commands (≥ 2) fold into `运行了 N 条命令`;
+/// every edit, write, single read/search/command, and MCP/other tool stands on its own detailed row.
+struct ActivityToolsSegmentView: View {
+    let tools: [ToolPieceData]
+
+    private enum Segment: Identifiable {
+        case single(ToolPieceData)
+        case exploreGroup(id: String, tools: [ToolPieceData])
+        case commandGroup(id: String, tools: [ToolPieceData])
+
+        var id: String {
+            switch self {
+            case .single(let t): return t.id
+            case .exploreGroup(let id, _): return id
+            case .commandGroup(let id, _): return id
+            }
+        }
+    }
+
+    private var segments: [Segment] {
+        var out: [Segment] = []
+        enum RunKind { case explore, command }
+        var currentKind: RunKind?
+        var run: [ToolPieceData] = []
+
+        func flush() {
+            guard let rk = currentKind, !run.isEmpty else { return }
+            if run.count >= 2 {
+                switch rk {
+                case .explore:
+                    out.append(.exploreGroup(id: "explore-\(run[0].id)", tools: run))
+                case .command:
+                    out.append(.commandGroup(id: "cmd-\(run[0].id)", tools: run))
+                }
+            } else {
+                for item in run { out.append(.single(item)) }
+            }
+            currentKind = nil
+            run.removeAll()
+        }
+
+        for tool in tools {
+            let kind = ToolStepClassifier.describe(tool).kind
+            let family: RunKind? = kind.isExplore ? .explore : (kind.isCommand ? .command : nil)
+            if let family {
+                if currentKind == family {
+                    run.append(tool)
+                } else {
+                    flush()
+                    currentKind = family
+                    run = [tool]
+                }
+            } else {
+                flush()
+                out.append(.single(tool))
+            }
+        }
+        flush()
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(segments) { seg in
+                switch seg {
+                case .single(let tool):
+                    ActivityToolRow(tool: tool)
+                case .exploreGroup(_, let items):
+                    ActivityToolGroupRow(groupKind: .explore, tools: items)
+                case .commandGroup(_, let items):
+                    ActivityToolGroupRow(groupKind: .command, tools: items)
+                }
+            }
+        }
     }
 }
 
@@ -1510,42 +1617,41 @@ struct PlanBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(.easeInOut(duration: 0.18)) {
                     expanded.toggle()
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.accent)
+                    ActivityRailBadge(
+                        iconName: "checklist",
+                        isRunning: entries.contains { $0.status == "in_progress" }
+                    )
                     Text("更新了计划")
-                        .font(CodegTheme.secondary.weight(.semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.text)
                         .fixedSize(horizontal: true, vertical: false)
                     if !activeSummary.isEmpty {
                         Text(activeSummary)
-                            .font(CodegTheme.caption)
+                            .font(.system(size: 12.5))
                             .foregroundStyle(palette.textSecondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 4)
-                    Text("\(completedCount)/\(entries.count)")
-                        .font(CodegTheme.micro.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(palette.textTertiary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .rotationEffect(.degrees(expanded ? 0 : -90))
+                    Spacer(minLength: 4)
+                    Text("\(completedCount)/\(entries.count)")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.textTertiary)
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 38)
+                .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(CodegButtonStyle())
+            .buttonStyle(.plain)
 
             if expanded {
-                Divider().overlay(palette.border.opacity(0.65))
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
                         let isDone = entry.status == "completed" || entry.status == "done"
                         let isRunning = entry.status == "in_progress"
@@ -1561,14 +1667,11 @@ struct PlanBlock: View {
                         }
                     }
                 }
-                .padding(12)
+                .padding(.leading, 30)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
             }
         }
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(palette.border, lineWidth: 0.5)
-        )
     }
 
     private func symbol(_ status: String?) -> String {

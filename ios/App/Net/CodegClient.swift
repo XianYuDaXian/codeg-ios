@@ -414,6 +414,12 @@ final class CodegClient {
         try await callVoid("personal_agent_mark_seen", args: args)
     }
 
+    func getPersonalAgentTurnSteps(botId: Int?) async throws -> [PAStepLine] {
+        var args: [String: Any] = [:]
+        if let botId { args["botId"] = botId }
+        return try await callPlain("personal_agent_turn_steps", args: args)
+    }
+
     func actPersonalAgentRoster(botId: Int, act: String) async throws {
         try await callVoid("personal_agent_roster_act", args: [
             "botId": botId,

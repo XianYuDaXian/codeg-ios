@@ -169,6 +169,74 @@ struct PABotLastLine: Decodable, Equatable {
     let at: String
 }
 
+struct PAStepLine: Decodable, Identifiable, Equatable {
+    let n: Int
+    let kind: String
+    let target: String?
+    let status: String?
+    let awaiting: Bool
+    let startedAt: String
+    let added: Int?
+    let removed: Int?
+    let passed: Int?
+    let failed: Int?
+    let exitCode: Int?
+    let hits: Int?
+    let dispatchId: Int?
+    let workTaskId: Int?
+    let workTitle: String?
+
+    var id: Int { n }
+
+    enum CodingKeys: String, CodingKey {
+        case n, kind, target, status, awaiting
+        case startedAt = "started_at"
+        case added, removed, passed, failed
+        case exitCode = "exit_code"
+        case hits
+        case dispatchId = "dispatch_id"
+        case workTaskId = "work_task_id"
+        case workTitle = "work_title"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        n = (try? c.decode(Int.self, forKey: .n)) ?? 0
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "other"
+        target = try? c.decode(String.self, forKey: .target)
+        status = try? c.decode(String.self, forKey: .status)
+        awaiting = (try? c.decode(Bool.self, forKey: .awaiting)) ?? false
+        startedAt = (try? c.decode(String.self, forKey: .startedAt)) ?? ""
+        added = try? c.decode(Int.self, forKey: .added)
+        removed = try? c.decode(Int.self, forKey: .removed)
+        passed = try? c.decode(Int.self, forKey: .passed)
+        failed = try? c.decode(Int.self, forKey: .failed)
+        exitCode = try? c.decode(Int.self, forKey: .exitCode)
+        hits = try? c.decode(Int.self, forKey: .hits)
+        dispatchId = try? c.decode(Int.self, forKey: .dispatchId)
+        workTaskId = try? c.decode(Int.self, forKey: .workTaskId)
+        workTitle = try? c.decode(String.self, forKey: .workTitle)
+    }
+}
+
+struct PABotActivityWork: Decodable, Equatable {
+    let dispatchId: Int
+    let workTaskId: Int?
+    let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case dispatchId = "dispatch_id"
+        case workTaskId = "work_task_id"
+        case title
+    }
+}
+
+struct PABotActivity: Decodable, Equatable {
+    let step: PAStepLine
+    let work: PABotActivityWork?
+    let turn: Int?
+}
+
 struct PABotLive: Decodable, Equatable {
     let botId: Int
     let work: String
@@ -177,6 +245,7 @@ struct PABotLive: Decodable, Equatable {
     let expiresAt: String?
     let lastLine: PABotLastLine?
     let lastActivityAt: String?
+    let activity: PABotActivity?
 
     /// Mirrors Web `roster-order.ts`: only `"busy"` (and not past `expires_at`) is actively working.
     var isBusy: Bool {
@@ -193,6 +262,7 @@ struct PABotLive: Decodable, Equatable {
         case expiresAt = "expires_at"
         case lastLine = "last_line"
         case lastActivityAt = "last_activity_at"
+        case activity
     }
 
     init(from decoder: Decoder) throws {
@@ -204,6 +274,7 @@ struct PABotLive: Decodable, Equatable {
         expiresAt = try? c.decode(String.self, forKey: .expiresAt)
         lastLine = try? c.decode(PABotLastLine.self, forKey: .lastLine)
         lastActivityAt = try? c.decode(String.self, forKey: .lastActivityAt)
+        activity = try? c.decode(PABotActivity.self, forKey: .activity)
     }
 }
 
@@ -343,14 +414,272 @@ struct PATurnInfo: Decodable, Equatable {
 }
 
 struct PALiveStep: Decodable, Equatable {
+    let t: String?
+    let n: Int?
+    let id: String?
     let kind: String?
+    let title: String?
+    let text: String?
+    let status: String?
+    let awaiting: Bool
     let label: String?
     let detail: String?
 
-    init(kind: String? = nil, label: String? = nil, detail: String? = nil) {
+    init(
+        t: String? = nil,
+        n: Int? = nil,
+        id: String? = nil,
+        kind: String? = nil,
+        title: String? = nil,
+        text: String? = nil,
+        status: String? = nil,
+        awaiting: Bool = false,
+        label: String? = nil,
+        detail: String? = nil
+    ) {
+        self.t = t
+        self.n = n
+        self.id = id
         self.kind = kind
+        self.title = title
+        self.text = text
+        self.status = status
+        self.awaiting = awaiting
         self.label = label
         self.detail = detail
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case t, n, id, kind, title, text, status, awaiting, label, detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        t = try? c.decode(String.self, forKey: .t)
+        n = try? c.decode(Int.self, forKey: .n)
+        id = try? c.decode(String.self, forKey: .id)
+        kind = try? c.decode(String.self, forKey: .kind)
+        title = try? c.decode(String.self, forKey: .title)
+        text = try? c.decode(String.self, forKey: .text)
+        status = try? c.decode(String.self, forKey: .status)
+        awaiting = (try? c.decode(Bool.self, forKey: .awaiting)) ?? false
+        label = try? c.decode(String.self, forKey: .label)
+        detail = try? c.decode(String.self, forKey: .detail)
+    }
+}
+
+/// Exact Swift port of Web `src/components/personal-agent/activity-text.ts` & `step-slot.tsx`.
+enum PAStepFormatter {
+    static func iconName(for kind: String?) -> String {
+        switch (kind ?? "").lowercased() {
+        case "read", "reading": return "doc.text"
+        case "edit", "editing", "write", "delete", "move": return "square.and.pencil"
+        case "execute", "command", "run": return "terminal"
+        case "test": return "checkmark.shield"
+        case "search", "searching", "glob", "find": return "magnifyingglass"
+        case "fetch", "web", "websearch", "web_search": return "globe"
+        case "commit": return "arrow.triangle.branch"
+        case "plan": return "checklist"
+        case "compact": return "archivebox"
+        case "notes": return "note.text"
+        case "dispatch", "followup": return "paperplane"
+        case "stop": return "stop.circle"
+        case "message": return "bubble.left.and.bubble.right"
+        case "question": return "questionmark.circle"
+        case "think", "thinking": return "lightbulb"
+        case "reply": return "text.bubble"
+        default: return "wrench"
+        }
+    }
+
+    static func verbLabel(for kind: String?) -> String {
+        switch (kind ?? "").lowercased() {
+        case "read", "reading": return "读取"
+        case "edit", "editing": return "编辑"
+        case "write": return "写入"
+        case "delete": return "删除"
+        case "move": return "移动"
+        case "execute", "command", "run": return "运行"
+        case "test": return "测试"
+        case "search", "searching": return "搜索"
+        case "fetch", "web": return "查看"
+        case "commit": return "提交"
+        case "plan": return "计划"
+        case "compact": return "整理"
+        case "notes": return "记录"
+        case "dispatch": return "派发"
+        case "followup": return "跟进"
+        case "stop": return "停止"
+        case "message": return "消息"
+        case "question": return "提问"
+        case "think", "thinking": return "思考"
+        case "reply": return "回复"
+        default: return "操作"
+        }
+    }
+
+    /// Formats a live `PALiveStep` (`ReplyStep`) just like Web `step-slot.tsx`.
+    static func formatLiveStep(_ step: PALiveStep) -> String {
+        let kind = (step.kind ?? "").lowercased()
+        let rawTitle = (step.title ?? step.label ?? step.detail ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = cleanStepTitle(rawTitle)
+
+        if step.t == "text" { return "正在写回复" }
+        if step.awaiting {
+            if kind == "question" { return "需要你回答" }
+            return title.isEmpty ? "需要你批准" : "等待批准：\(title)"
+        }
+        switch kind {
+        case "think", "thinking":
+            return title.isEmpty ? "正在思考…" : "思考 · \(title)"
+        case "compact":
+            return "正在整理上下文…"
+        case "plan":
+            return title.isEmpty ? "正在拟计划…" : "计划 · \(title)"
+        default:
+            break
+        }
+        if let own = formatOwnTool(rawTitle) {
+            return own
+        }
+        if !title.isEmpty {
+            let verb = verbLabel(for: kind)
+            if kind == "read" || kind == "edit" || kind == "execute" || kind == "search" || kind == "fetch" || kind == "delete" || kind == "move" {
+                return "\(verb) \(title)"
+            }
+            return title
+        }
+        switch kind {
+        case "read", "reading": return "正在读文件…"
+        case "edit", "editing": return "正在改文件…"
+        case "delete": return "正在删除文件…"
+        case "move": return "正在移动文件…"
+        case "search", "searching": return "正在搜索…"
+        case "execute", "command": return "正在运行命令…"
+        case "fetch": return "正在查看资料…"
+        case "question": return "需要你回答"
+        default: return "正在处理…"
+        }
+    }
+
+    /// Formats a `PAStepLine` (doing or done) matching Web `activity-text.ts`.
+    static func formatStepLine(_ step: PAStepLine) -> String {
+        let isDone = step.status == "completed" || step.status == "failed"
+        return isDone ? doneText(step) : doingText(step)
+    }
+
+    static func doingText(_ step: PAStepLine) -> String {
+        if step.awaiting {
+            return step.kind == "question" ? "需要你回答" : "需要你批准"
+        }
+        let target = step.target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let work = stepWork(step)
+        switch step.kind.lowercased() {
+        case "think": return "正在思考"
+        case "reply": return "正在写回复"
+        case "read": return target.isEmpty ? "正在读取文件" : "读取 \(target)"
+        case "edit": return target.isEmpty ? "正在编辑文件" : "编辑 \(target)"
+        case "search": return target.isEmpty ? "正在搜索" : "搜索「\(target)」"
+        case "fetch": return target.isEmpty ? "正在查看资料" : "查看 \(target)"
+        case "execute": return target.isEmpty ? "正在运行命令" : "运行 \(target)"
+        case "test": return target.isEmpty ? "正在运行测试" : "测试 \(target)"
+        case "commit": return target.isEmpty ? "正在提交" : "提交 \(target)"
+        case "plan": return "正在拟计划"
+        case "compact": return "正在整理上下文"
+        case "notes": return "压缩前记要点"
+        case "dispatch": return target.isEmpty ? "正在派发任务" : "派发给 \(target)"
+        case "followup": return work == nil ? "正在跟进" : "跟进 \(work!)"
+        case "stop": return work == nil ? "停掉工作" : "停掉 \(work!)"
+        case "message": return target.isEmpty ? "正在发消息" : "询问 \(target)"
+        case "question": return "需要你回答"
+        default: return target.isEmpty ? "正在处理" : target
+        }
+    }
+
+    static func doneText(_ step: PAStepLine) -> String {
+        let target = step.target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let failed = step.status == "failed"
+        let work = stepWork(step)
+        switch step.kind.lowercased() {
+        case "edit":
+            if target.isEmpty { return "编辑了文件" }
+            if let a = step.added, let r = step.removed {
+                return "编辑 \(target) +\(a) −\(r)"
+            }
+            return "编辑 \(target)"
+        case "test":
+            if let p = step.passed {
+                if let f = step.failed, f > 0 { return "测试 \(p) 通过，\(f) 失败" }
+                return "测试 \(p) 通过"
+            }
+            if let code = step.exitCode { return "测试完成（退出码 \(code)）" }
+            return failed ? "测试未通过" : "运行了测试"
+        case "execute":
+            if target.isEmpty { return failed ? "运行命令失败" : "运行了命令" }
+            if let code = step.exitCode, code != 0 { return "运行 \(target)（退出码 \(code)）" }
+            return failed ? "运行 \(target) 失败" : "运行 \(target)"
+        case "read":
+            return target.isEmpty ? "读取了文件" : "读取 \(target)"
+        case "search":
+            if target.isEmpty { return "执行了搜索" }
+            if let h = step.hits { return "搜索「\(target)」· \(h) 处" }
+            return "搜索「\(target)」"
+        case "commit":
+            return target.isEmpty ? "提交了改动" : "提交 \(target)"
+        case "dispatch":
+            if !target.isEmpty, let work { return "派发给 \(target)：\(work)" }
+            if let work { return "派出了 \(work)" }
+            return "派出了任务"
+        case "followup":
+            return work == nil ? "跟进了任务" : "跟进 \(work!)"
+        case "stop":
+            return work == nil ? "停止了工作" : "停止 \(work!)"
+        case "message":
+            return target.isEmpty ? "发了消息" : "发消息给 \(target)"
+        case "think": return "思考"
+        case "reply": return "写了回复"
+        case "plan": return "拟了计划"
+        case "compact": return "整理了上下文"
+        case "notes": return "记下了要点"
+        case "fetch": return target.isEmpty ? "查看了资料" : "查看 \(target)"
+        case "question": return target.isEmpty ? "向你提问" : "提问：\(target)"
+        default: return target.isEmpty ? "完成一步" : target
+        }
+    }
+
+    private static func stepWork(_ step: PAStepLine) -> String? {
+        if let id = step.workTaskId { return "#\(id)" }
+        let t = step.workTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return t.isEmpty ? nil : t
+    }
+
+    private static func formatOwnTool(_ raw: String) -> String? {
+        let lower = raw.lowercased()
+        if lower.contains("dispatch_followup") { return "正在跟进派出的活" }
+        if lower.contains("dispatch_wait") { return "正在等待派出结果" }
+        if lower.contains("dispatch_stop") { return "正在停止派出的活" }
+        if lower.contains("dispatch") { return "正在派发任务" }
+        if lower.contains("item_list") || lower.contains("item_read") || lower.contains("item_update") { return "正在查看事项清单" }
+        if lower.contains("timeline_read") { return "正在翻看时间线" }
+        if lower.contains("project_list") { return "正在查看项目列表" }
+        return nil
+    }
+
+    private static func cleanStepTitle(_ raw: String) -> String {
+        var t = raw
+        if t.hasPrefix("File /") || t.hasPrefix("File \\") {
+            t = String(t.dropFirst(6))
+        }
+        t = t.replacingOccurrences(of: "\\", with: "/")
+        // Shorten long file paths inside title
+        if t.contains("/") && t.count > 44 {
+            let comps = t.split(separator: "/").map(String.init)
+            if comps.count > 3 {
+                t = "…/" + comps.suffix(3).joined(separator: "/")
+            }
+        }
+        return t.count > 72 ? String(t.prefix(71)) + "…" : t
     }
 }
 

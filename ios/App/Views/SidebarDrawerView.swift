@@ -621,6 +621,14 @@ struct SidebarDrawerView: View {
         let isSelected = isViewingPersonalAgent && selectedPersonalBotId == bot.apiBotId
         let isWorking = bot.live.isBusy
         let previewText: String = {
+            if isWorking, let act = bot.live.activity {
+                let stepDesc = PAStepFormatter.doingText(act.step)
+                if let work = act.work {
+                    let prefix = work.workTaskId != nil ? "#\(work.workTaskId!) \(work.title)" : work.title
+                    return "\(prefix)：\(stepDesc)"
+                }
+                return stepDesc
+            }
             if let last = bot.live.lastLine?.text, !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return CodegPlainText.cleanSummary(last, maxChars: 48)
             }
