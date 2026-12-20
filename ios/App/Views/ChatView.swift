@@ -154,7 +154,7 @@ struct ChatView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 2) {
-                Button(action: onNewChat) {
+                Button { showModelConfig = true } {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 17.5, weight: .medium))
                         .foregroundStyle(palette.text)
@@ -1008,8 +1008,9 @@ struct ChatContent: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
-        .padding(.bottom, 8)
-        .background(palette.background.ignoresSafeArea(edges: .bottom))
+        .padding(.bottom, 4)
+        .background(palette.background)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     private var connectionMessage: String? {

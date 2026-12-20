@@ -33,7 +33,7 @@ struct PasteableTextView: UIViewRepresentable {
         tv.tintColor = tintColor
         tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
         tv.textContainer.lineFragmentPadding = 4
-        tv.isScrollEnabled = false
+        tv.isScrollEnabled = true
         tv.showsVerticalScrollIndicator = false
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.delegate = context.coordinator
@@ -149,7 +149,7 @@ struct PasteableTextView: UIViewRepresentable {
             let minH: CGFloat = 34
             let maxH: CGFloat = 132
             let clamped = min(maxH, max(minH, fitting.height))
-            textView.isScrollEnabled = fitting.height > maxH
+            textView.isScrollEnabled = true
             if abs(parent.measuredHeight - clamped) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.measuredHeight = clamped

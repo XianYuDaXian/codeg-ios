@@ -136,6 +136,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var keysmithBusy: Bool = false
     @Published private(set) var noticeMessage: String?
     @Published private(set) var asyncTasks: [AsyncTaskRecord] = []
+    private var dismissedTaskIds = Set<String>()
     @Published private(set) var subagents: [SubagentItem] = []
     @Published private(set) var availableCommands: [AvailableCommandInfo] = []
     @Published private(set) var grokInteractions: [GrokInteractionResult] = []
@@ -371,11 +372,8 @@ final class ChatSession: ObservableObject {
             }
             turns = detail.turns
             if title == nil { title = detail.summary.title }
-            if let offset = detail.turnsOffset, offset > 0 {
-                Task { [weak self] in await self?.loadNavOutline(conversationId: id, beforeIndex: offset) }
-            } else if detail.turnsOffset != nil {
-                navOutlineTurns = []
-            }
+            let before = detail.turnsOffset ?? detail.turns.count
+            Task { [weak self] in await self?.loadNavOutline(conversationId: id, beforeIndex: max(before, 1)) }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
@@ -461,7 +459,8 @@ final class ChatSession: ObservableObject {
 
     func clearSettledAsyncTasks() {
         let settled = Set(backgroundTasks.filter { !$0.isRunning }.map(\.taskId))
-        asyncTasks.removeAll { settled.contains($0.taskId) }
+        dismissedTaskIds.formUnion(settled)
+        asyncTasks.removeAll { dismissedTaskIds.contains($0.taskId) }
     }
 
     func loadTaskOutputFile(path: String) async -> String? {
@@ -1272,7 +1271,7 @@ final class ChatSession: ObservableObject {
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         if snapshot.supportsFork { supportsFork = true }
         if snapshot.supportsRewind { supportsRewind = true }
-        asyncTasks = snapshot.asyncTasks
+        asyncTasks = snapshot.asyncTasks.filter { !dismissedTaskIds.contains($0.taskId) }
         syncLiveSubagentsFromBlocks()
         if isPrompting {
             completedSummary = nil

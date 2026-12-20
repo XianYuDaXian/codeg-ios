@@ -209,8 +209,9 @@ struct AuxiliaryPanelView: View {
             ZStack(alignment: .leading) {
                 VStack(spacing: 0) {
                     panelHeader
+                    tabStrip
                     Divider().overlay(palette.border)
-                    singlePageContent
+                    tabContent
                 }
                 .padding(.leading, 14)
 
@@ -431,31 +432,6 @@ struct AuxiliaryPanelView: View {
         default:
             return nil
         }
-    }
-
-    /// Web parity: the auxiliary panel is one vertical page, not a capsule tab strip.
-    private var singlePageContent: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                overviewTab
-                sectionDivider
-                navTab
-                sectionDivider
-                subagentsTab
-                sectionDivider
-                tasksTab
-                sectionDivider
-                filesTab
-                sectionDivider
-                changesTab
-                sectionDivider
-                commitsTab
-            }
-        }
-    }
-
-    private var sectionDivider: some View {
-        Divider().overlay(palette.border).padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -838,6 +814,11 @@ struct AuxiliaryPanelView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                     }
+                    if let item = activeSubagent, let id = item.childSessionId, session.agentType == "grok" {
+                        GrokChildPanelLink(session: session, childId: id)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                    }
                     Divider().overlay(palette.border)
 
                     if let item = activeSubagent {
@@ -882,9 +863,7 @@ struct AuxiliaryPanelView: View {
                                     .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
 
-                                if let id = item.childSessionId, session.agentType == "grok" {
-                                    GrokChildPanelLink(session: session, childId: id)
-                                } else if let cid = item.childConversationId {
+                                if let cid = item.childConversationId {
                                     if loadingChildId == cid && (childTurns[cid]?.isEmpty ?? true) {
                                         ProgressView("加载子会话记录…")
                                             .padding(.top, 16)
@@ -920,6 +899,7 @@ struct AuxiliaryPanelView: View {
                             }
                             .padding(14)
                         }
+.frame(maxHeight: 280)
                         .task(id: item.childConversationId) {
                             if let cid = item.childConversationId {
                                 await loadChildTurns(cid)
