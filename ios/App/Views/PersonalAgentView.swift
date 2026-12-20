@@ -2444,6 +2444,7 @@ private struct PersonalAgentComposerBar: View {
     @State private var uploadCount = 0
     @State private var previewAttachment: PromptAttachment?
     @State private var speechBase = ""
+    @State private var speechRevision: UUID?
     @State private var applySpeech = false
     @State private var speechLiveDraftTail = ""
     @State private var morphDimmedSuffixCount = 0
@@ -2483,7 +2484,7 @@ private struct PersonalAgentComposerBar: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 .padding(.horizontal, 4)
-            } else if voiceUI.isPolishingSpeech {
+            } else if speechRevision == voiceUI.speechFinalRevisionToken && voiceUI.isPolishingSpeech && !trimmedSpeechText.isEmpty {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini).tint(palette.accent)
                     Text("正在整理排版语音内容…")
@@ -2548,7 +2549,13 @@ private struct PersonalAgentComposerBar: View {
                 }
 
                 PasteableTextView(
-                    text: $text,
+                    text: Binding(get: { text }, set: { value in
+                        morphTask?.cancel()
+                        morphHighlightIndex = nil
+                        morphDimmedSuffixCount = 0
+                        speechRevision = nil
+                        text = value
+                    }),
                     isFocused: $isFocused,
                     measuredHeight: $inputHeight,
                     placeholder: session.isTurnActive
@@ -2581,22 +2588,21 @@ private struct PersonalAgentComposerBar: View {
 
                     Spacer(minLength: 4)
 
-                    if voiceUI.isPolishingSpeech {
+                    if speechRevision == voiceUI.speechFinalRevisionToken && voiceUI.isPolishingSpeech && !trimmedSpeechText.isEmpty {
                         ProgressView()
                             .controlSize(.mini)
                             .tint(palette.accent)
                             .frame(width: 36, height: 36)
                             .background(palette.accentSoft, in: Circle())
                             .accessibilityLabel("正在精炼语音文字")
-                    } else if let polished = voiceUI.polishedSpeechCandidate, !polished.isEmpty {
+                    } else if let swap = speechSwap {
                         Button {
-                            applySpeech = false
-                            let currentTail = text.hasPrefix(speechBase) ? String(text.dropFirst(speechBase.count)) : text
-                            let basePrefix = text.hasPrefix(speechBase) ? speechBase : ""
-                            model.clearPolishedSpeechCandidate()
-                            runCharacterMorph(from: currentTail, to: polished, prefix: basePrefix)
+                            morphTask?.cancel()
+                            morphHighlightIndex = nil
+                            morphDimmedSuffixCount = 0
+                            text = swap.replacement
                         } label: {
-                            Image(systemName: "sparkles")
+                            Image(systemName: swap.restore ? "arrow.uturn.backward" : "sparkles")
                                 .font(.system(size: 14.5, weight: .semibold))
                                 .foregroundStyle(palette.accent)
                                 .frame(width: 36, height: 36)
@@ -2604,7 +2610,7 @@ private struct PersonalAgentComposerBar: View {
                                 .overlay(Circle().stroke(palette.accent.opacity(0.45), lineWidth: 0.8))
                         }
                         .buttonStyle(CodegButtonStyle())
-                        .accessibilityLabel("替换为精炼后的语音文字")
+                        .accessibilityLabel(swap.restore ? "还原语音原文" : "替换为精炼后的语音文字")
                     }
 
                     if model.isSpeechInputAvailable || voiceUI.isRecording {
@@ -2645,6 +2651,7 @@ private struct PersonalAgentComposerBar: View {
         }
         .onChange(of: voiceUI.speechFinalRevisionToken) { _, _ in
             guard applySpeech else { return }
+            speechRevision = voiceUI.speechFinalRevisionToken
             let target = voiceUI.speechTranscript
             let oldDraft = speechLiveDraftTail
             applySpeech = false
@@ -2668,6 +2675,10 @@ private struct PersonalAgentComposerBar: View {
             syncDraftForCurrentKey()
         }
         .onChange(of: text) { _, _ in
+            if trimmedSpeechText.isEmpty {
+                speechRevision = nil
+                morphTask?.cancel()
+            }
             persistCurrentDraft()
         }
         .onChange(of: attachments) { _, _ in
@@ -2743,6 +2754,8 @@ private struct PersonalAgentComposerBar: View {
         guard canSend else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
+        morphTask?.cancel()
+        speechRevision = nil
         model.clearPolishedSpeechCandidate()
         let body = trimmed
         let files = attachments
@@ -2762,6 +2775,14 @@ private struct PersonalAgentComposerBar: View {
             return max(0, text.count - speechBase.count)
         }
         return 0
+    }
+
+    private var trimmedSpeechText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var speechSwap: SpeechSwap? {
+        guard speechRevision == voiceUI.speechFinalRevisionToken else { return nil }
+        return SpeechSwap(text: text, prefix: speechBase, original: voiceUI.speechTranscript,
+                          polished: voiceUI.polishedSpeechCandidate)
     }
 
     private func runCharacterMorph(from oldTail: String, to newTail: String, prefix: String) {
@@ -2854,6 +2875,7 @@ private struct PersonalAgentComposerBar: View {
         if voiceUI.isRecording {
             model.stopSpeech()
         } else {
+            speechRevision = nil
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true

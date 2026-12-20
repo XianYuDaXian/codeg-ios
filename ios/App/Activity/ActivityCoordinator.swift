@@ -28,6 +28,7 @@ final class ActivityCoordinator {
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
 
+    var onTurnClock: ((String, String, Int64) -> Void)?
     var onActiveCountChanged: ((Int) -> Void)?
     var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool) -> Void)?
     var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
@@ -258,25 +259,20 @@ final class ActivityCoordinator {
             }
         }
 
-        // Keep Dynamic Island timer 100% locked to the authoritative live turn start time:
-        // - Live updates from ChatSession always sync their authoritative `startedAt` immediately.
-        // - Background reconcile polls preserve the existing live start time so they never reset the clock.
-        let resolvedStartedAt: Int64
-        if source == .live, !CodegActivityState.isTerminal(update.state), update.startedAt > 0 {
-            resolvedStartedAt = update.startedAt
-        } else if let previous, !CodegActivityState.isTerminal(previous.state), previous.startedAt > 0 {
-            if update.startedAt > 0 && update.startedAt < previous.startedAt {
-                resolvedStartedAt = update.startedAt
-            } else {
-                resolvedStartedAt = previous.startedAt
-            }
-        } else if update.startedAt > 0 {
-            resolvedStartedAt = update.startedAt
-        } else {
-            resolvedStartedAt = update.updatedAt
+        let activeStart = previous.flatMap { CodegActivityState.isTerminal($0.state) ? nil : $0.startedAt }
+        let changedServerTurn = source == .reconcile && previous?.serverTurnId != nil
+            && previous?.serverTurnId != update.turnId && update.startedAt > (previous?.updatedAt ?? 0)
+        let resolvedStartedAt = TurnClock.resolve(previous: activeStart, incoming: update.startedAt,
+                                                 now: update.updatedAt, newTurn: update.newTurn || changedServerTurn)
+        if !CodegActivityState.isTerminal(update.state) {
+            onTurnClock?(update.serverId, update.sessionId, resolvedStartedAt)
         }
 
         var enriched = update
+        if source == .reconcile, update.state == CodegActivityState.completed,
+           previous?.state == CodegActivityState.completed, !changedServerTurn {
+            enriched.promptSuggestion = activities[key]?.content.state.promptSuggestion
+        }
         enriched.sessionTitle = resolvedTitle
         enriched.agentName = resolvedAgent
         enriched.connectionId = resolvedConnId
@@ -289,7 +285,8 @@ final class ActivityCoordinator {
             updatedAt: enriched.updatedAt,
             sessionTitle: resolvedTitle,
             agentName: resolvedAgent,
-            connectionId: resolvedConnId
+            connectionId: resolvedConnId,
+            serverTurnId: source == .reconcile ? update.turnId : (update.newTurn ? nil : previous?.serverTurnId)
         )
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
@@ -469,6 +466,9 @@ final class ActivityCoordinator {
         }
         for key in staleKeys {
             guard generation == gen else { return }
+            // The server publishes running activities lazily and omits expired terminal rows.
+            if let current = known[key], deferredEndTasks[key] != nil ||
+                (!CodegActivityState.isTerminal(current.state) && Date().timeIntervalSince1970 * 1000 - Double(current.updatedAt) < 60_000) { continue }
             await endMissing(key)
         }
         notifyActiveCount()
@@ -575,6 +575,7 @@ final class ActivityCoordinator {
                 agentName: update.agentName,
                 phaseLabel: update.phaseLabel,
                 summaryText: update.summaryText,
+                promptSuggestion: update.promptSuggestion,
                 pendingActionTitle: update.pendingActionTitle,
                 pendingRequestId: update.pendingRequestId,
                 pendingAllowOptionId: update.pendingAllowOptionId,
@@ -623,6 +624,7 @@ private struct KnownActivity {
     var sessionTitle: String
     var agentName: String
     var connectionId: String? = nil
+    var serverTurnId: String? = nil
 }
 
 private enum UpdateSource {
@@ -641,6 +643,7 @@ private struct ActivityUpdate {
     var agentName: String
     var phaseLabel: String
     var summaryText: String
+    var promptSuggestion: String?
     var pendingActionTitle: String?
     var pendingRequestId: String?
     var pendingAllowOptionId: String?
@@ -648,6 +651,7 @@ private struct ActivityUpdate {
     var connectionId: String?
     var isRecordingVoice: Bool
     var forceRefresh: Bool
+    var newTurn: Bool
 
     init?(payload: [String: Any]) {
         guard
@@ -672,12 +676,14 @@ private struct ActivityUpdate {
         self.agentName = (payload["agentName"] as? String) ?? ""
         self.phaseLabel = (payload["phaseLabel"] as? String) ?? ""
         self.summaryText = CodegPlainText.cleanSummary((payload["summaryText"] as? String) ?? "", maxChars: 150)
+        self.promptSuggestion = payload["promptSuggestion"] as? String
         self.pendingActionTitle = payload["pendingActionTitle"] as? String
         self.pendingRequestId = payload["pendingRequestId"] as? String
         self.pendingAllowOptionId = payload["pendingAllowOptionId"] as? String
         self.pendingDenyOptionId = payload["pendingDenyOptionId"] as? String
         self.connectionId = payload["connectionId"] as? String
         self.isRecordingVoice = (payload["isRecordingVoice"] as? Bool) ?? false
+        self.newTurn = payload["newTurn"] as? Bool ?? false
         self.forceRefresh = (payload["forceRefresh"] as? Bool) ?? false
     }
 

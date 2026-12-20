@@ -11,13 +11,48 @@ struct LiveFeedbackBubble: Identifiable, Equatable {
     let id: String
     let text: String
     let images: [PendingUserImage]
-    let createdAt: Date
+    let status: String
 
-    init(id: String, text: String, images: [PendingUserImage] = [], createdAt: Date) {
+    init(id: String, text: String, images: [PendingUserImage] = [], status: String) {
         self.id = id
         self.text = text
         self.images = images
-        self.createdAt = createdAt
+        self.status = status
+    }
+
+    init?(raw: [String: Any]) {
+        guard let id = CodegJSONRead.string(raw["id"]), !id.isEmpty else { return nil }
+        let blocks = CodegJSONRead.array(raw["blocks"]).compactMap(CodegJSONRead.userBlock)
+        let images = blocks.enumerated().compactMap { index, block -> PendingUserImage? in
+            guard case .image(let encoded, let mime) = block,
+                  let data = Data(base64Encoded: encoded), !data.isEmpty else { return nil }
+            return PendingUserImage(id: "\(id)-img-\(index)", data: data, mimeType: mime)
+        }
+        let body = blocks.compactMap { block -> String? in
+            if case .text(let text) = block { return text }
+            return nil
+        }.joined(separator: "\n")
+        let text = body.isEmpty ? (CodegJSONRead.string(raw["text"]) ?? "") : body
+        guard !text.isEmpty || !images.isEmpty else { return nil }
+        self.init(id: id, text: text, images: images, status: CodegJSONRead.string(raw["status"]) ?? "delivered")
+    }
+
+    func isVisible(grok: Bool) -> Bool {
+        status == "delivered" || status == "sent" || (grok && status == "queued")
+    }
+}
+
+extension Array where Element == LiveBlock {
+    mutating func adoptFeedback(_ item: LiveFeedbackBubble) {
+        let key = "steering-\(item.id)"
+        if let i = firstIndex(where: { $0.id == key }) {
+            // An interaction acknowledgement can precede the hydrated feedback event.
+            if case .steering(let old) = self[i].kind, old.images.isEmpty, !item.images.isEmpty {
+                self[i].kind = .steering(item)
+            }
+        } else {
+            append(LiveBlock(id: key, kind: .steering(item)))
+        }
     }
 }
 
@@ -50,6 +85,8 @@ struct ActivitySignal {
     var connectionId: String?
     var startedAtMs: Int64?
     var forceRefresh: Bool = false
+    var promptSuggestion: String? = nil
+    var newTurn = false
 }
 
 /// One agent conversation: history, live stream, config options, Keysmith toggles, and pending cards.
@@ -62,6 +99,7 @@ final class ChatSession: ObservableObject {
     let agentType: String
     let agentDisplayName: String
     @Published private(set) var conversationId: Int?
+    @Published private(set) var contextUsage = ChatContextUsage()
     private(set) var folderId: Int?
     private(set) var folderName: String?
     private(set) var folderPath: String?
@@ -76,8 +114,16 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
     @Published private(set) var pendingUserText: String?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
-    @Published private(set) var liveFeedbackItems: [LiveFeedbackBubble] = []
+    private var promptMessageId: String?
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
+    @Published private(set) var promptSuggestion: String?
+    private var completedSummary: String?
+    var isCompacting: Bool {
+        isPrompting && liveBlocks.contains { block in
+            guard case .toolCall(let tool) = block.kind else { return false }
+            return ContextCompaction.matches(tool.title) && ContextCompaction.active(tool.status)
+        }
+    }
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
@@ -191,7 +237,7 @@ final class ChatSession: ObservableObject {
                 switch block {
                 case .plan(let entries) where !entries.isEmpty:
                     return entries
-                case .toolUse(_, let name, let input, _):
+                case .toolUse(_, let name, let input, _, _):
                     if let entries = ToolPlanParser.parseEntries(toolName: name, input: input), !entries.isEmpty {
                         return entries
                     }
@@ -273,6 +319,11 @@ final class ChatSession: ObservableObject {
         await connect()
     }
 
+    func synchronizeClock(_ start: Int64) {
+        guard !stopped, isPrompting, turnStartedAtMs != start else { return }
+        turnStartedAtMs = start
+    }
+
     func reconnect() async {
         stopped = false
         if let cid = connectionIdValue {
@@ -284,6 +335,7 @@ final class ChatSession: ObservableObject {
         connectionIdValue = nil
         hasOpened = false
         lastAppliedSeq = 0
+        contextUsage.live = nil
         errorMessage = nil
         isPrompting = false
         if conversationId != nil {
@@ -301,7 +353,10 @@ final class ChatSession: ObservableObject {
         let startedAt = Date()
         defer { isLoadingHistory = false }
         do {
-            let detail = try await client.getFolderConversation(conversationId: id, tailTurns: 80)
+            let history: ChatHistoryWithUsage = try await client.call("get_folder_conversation", args: [
+                "conversationId": id, "tailTurns": 80,
+            ])
+            let detail = history.detail
             guard !stopped, conversationId == id else { return }
             // Let any in-flight sidebar drawer close transition finish smoothly before committing a heavy turn batch
             if isInitialLoad && detail.turns.count > 12 {
@@ -310,6 +365,9 @@ final class ChatSession: ObservableObject {
                     try? await Task.sleep(nanoseconds: UInt64((0.22 - elapsed) * 1_000_000_000))
                 }
                 guard !stopped, conversationId == id else { return }
+            }
+            if let stats = history.stats, stats != contextUsage.stats {
+                contextUsage.stats = stats
             }
             turns = detail.turns
             if title == nil { title = detail.summary.title }
@@ -346,6 +404,9 @@ final class ChatSession: ObservableObject {
             if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
                 subagents[idx].title = label
                 subagents[idx].status = status
+                if child.agentType == "grok", let nativeId = GrokChildReference.clean(child.externalId) {
+                    subagents[idx].childSessionId = nativeId
+                }
             } else {
                 subagents.append(SubagentItem(
                     id: itemId,
@@ -357,10 +418,15 @@ final class ChatSession: ObservableObject {
                     thinkingText: "",
                     outputText: "",
                     toolCalls: [],
-                    childConversationId: child.id
+                    childConversationId: child.id,
+                    childSessionId: child.agentType == "grok" ? GrokChildReference.clean(child.externalId) : nil
                 ))
             }
         }
+    }
+
+    func loadGrokChildTurns(sessionId: String) async throws -> [MessageTurn] {
+        try await client.grokChildTranscript(sessionId: sessionId).turns
     }
 
     func loadChildConversationTurns(conversationId childId: Int) async -> [MessageTurn] {
@@ -383,7 +449,8 @@ final class ChatSession: ObservableObject {
     }
 
     func clearSettledAsyncTasks() {
-        asyncTasks.removeAll { !$0.isRunning }
+        let settled = Set(backgroundTasks.filter { !$0.isRunning }.map(\.taskId))
+        asyncTasks.removeAll { settled.contains($0.taskId) }
     }
 
     func loadTaskOutputFile(path: String) async -> String? {
@@ -401,8 +468,11 @@ final class ChatSession: ObservableObject {
     }
 
     func send(text: String, attachments: [PromptAttachment]) async {
+        guard !isCompacting else { return }
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
         if blocks.isEmpty { return }
+        promptSuggestion = nil
+        completedSummary = nil
         let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let optimisticImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
@@ -462,6 +532,7 @@ final class ChatSession: ObservableObject {
                 turnId: nil,
                 phaseLabel: "正在处理中",
                 summaryText: "",
+                newTurn: true,
                 forceRefresh: true
             )
             try await client.prompt(
@@ -490,12 +561,14 @@ final class ChatSession: ObservableObject {
     /// Mid-turn interjection ("插话") while the agent is actively prompting.
     /// If the agent (e.g. Antigravity) does not support image/attachment interjection,
     /// queues the message and automatically sends it once the turn completes or is manually stopped.
-    func sendFeedback(text: String, attachments: [PromptAttachment]) async {
+    @discardableResult
+    func sendFeedback(text: String, attachments: [PromptAttachment]) async -> Bool {
+        guard !isCompacting else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         guard isPrompting, let cid = connectionIdValue else {
             await send(text: text, attachments: attachments)
-            return
+            return true
         }
         if !supportsImageInterjection && !attachments.isEmpty {
             enqueueFollowup(
@@ -503,31 +576,41 @@ final class ChatSession: ObservableObject {
                 attachments: attachments,
                 reason: "Antigravity 不支持带图插话，已转为排队（回合结束或手动停止后自动发出）"
             )
-            return
+            return true
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
         let feedbackImages: [PendingUserImage] = attachments.compactMap { att -> PendingUserImage? in
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
-        let displayText = trimmed.isEmpty ? (feedbackImages.isEmpty ? "[附件]" : "") : trimmed
         let apiText = trimmed.isEmpty ? "[附件]" : trimmed
-        let bubble = LiveFeedbackBubble(id: UUID().uuidString, text: displayText, images: feedbackImages, createdAt: Date())
-        liveFeedbackItems.append(bubble)
+        let started = turnStartedAtMs
         do {
-            let outcome = try await client.submitSessionFeedback(
-                connectionId: cid,
-                text: apiText,
-                blocks: blocks
-            )
-            if outcome == "rerouted" {
-                liveFeedbackItems.removeAll { $0.id == bubble.id }
-                await send(text: text, attachments: attachments)
-                return
+            if agentType.lowercased() == "grok" {
+                let result = try await client.sendGrokInteraction(
+                    connectionId: cid, command: GrokInteractionResult.interjectCommand(text: apiText, blocks: blocks)
+                )
+                guard result.isAcceptedInterjection else {
+                    showTransientNotice("插话失败：\(result.reason ?? result.status)")
+                    return false
+                }
+                guard isPrompting, connectionIdValue == cid, started == turnStartedAtMs else { return true }
+                liveBlocks.adoptFeedback(LiveFeedbackBubble(id: result.id, text: result.text ?? apiText,
+                                                          images: feedbackImages, status: result.status))
+                showTransientNotice(result.status == "queued" ? "Grok 已接收插话，等待处理" : "已发送插话")
+                return true
             }
-            showTransientNotice("已插话发送给正在运行的智能体")
+            let outcome = try await client.submitSessionFeedback(connectionId: cid, text: apiText, blocks: blocks)
+            if outcome == "rerouted" {
+                await send(text: text, attachments: attachments)
+                return true
+            }
+            guard outcome == "submitted" else {
+                showTransientNotice("插话未被接受")
+                return false
+            }
+            showTransientNotice("已提交插话")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
-            liveFeedbackItems.removeAll { $0.id == bubble.id }
             if !isPrompting {
                 await send(text: text, attachments: attachments)
             } else if !attachments.isEmpty {
@@ -538,9 +621,9 @@ final class ChatSession: ObservableObject {
                 )
             } else {
                 showTransientNotice("插话失败：\(err.message)")
+                return false
             }
         } catch {
-            liveFeedbackItems.removeAll { $0.id == bubble.id }
             if !attachments.isEmpty && isPrompting {
                 enqueueFollowup(
                     text: trimmed,
@@ -549,8 +632,10 @@ final class ChatSession: ObservableObject {
                 )
             } else {
                 showTransientNotice("插话失败：\(readable(error))")
+                return false
             }
         }
+        return true
     }
 
     func enqueueFollowup(text: String, attachments: [PromptAttachment], reason: String? = nil) {
@@ -675,6 +760,7 @@ final class ChatSession: ObservableObject {
 
     /// Side question ("旁问" / `/btw`) without interrupting the active conversation stream.
     func sendBtw(question: String) async {
+        guard !isCompacting else { return }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if connectionIdValue == nil {
@@ -922,6 +1008,7 @@ final class ChatSession: ObservableObject {
             )
             agentSessionId = result.forkedSessionId
             resumeSessionId = result.forkedSessionId
+            contextUsage = ChatContextUsage()
             onConversationChanged?()
             await loadHistory()
             await loadMessageChecks()
@@ -960,6 +1047,7 @@ final class ChatSession: ObservableObject {
             expectedFingerprint: fingerprint
         )
         if result.success {
+            contextUsage = ChatContextUsage()
             await loadHistory()
             onConversationChanged?()
             showTransientNotice("已回溯到指定回合")
@@ -1127,12 +1215,18 @@ final class ChatSession: ObservableObject {
     private func applySnapshot(_ frame: [String: Any]) {
         guard let raw = dictionary(frame["snapshot"]) else { return }
         let seq = intValue(frame["event_seq"]) ?? 0
-        let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq)
+        let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
+        if seq >= lastAppliedSeq {
+            contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
+            let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            promptSuggestion = suggested?.isEmpty == false ? suggested : nil
+        }
         lastAppliedSeq = snapshot.eventSeq
         liveBlocks = snapshot.liveBlocks
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
+        promptMessageId = snapshot.pendingUserMessage?.messageId
         if let snapText = joinedUserText(snapshot.pendingUserMessage) {
             pendingUserText = snapText
         } else if optimisticUserText == nil && pendingUserImages.isEmpty {
@@ -1154,7 +1248,8 @@ final class ChatSession: ObservableObject {
         syncLiveSubagentsFromBlocks()
         if isPrompting {
             if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
-                turnStartedAtMs = snapStart
+                turnStartedAtMs = TurnClock.resolve(previous: turnStartedAtMs, incoming: snapStart,
+                                                    now: Int64(Date().timeIntervalSince1970 * 1000))
             } else if turnStartedAtMs == nil {
                 // Only use the latest turn's timestamp if the VERY LAST persisted turn is a user prompt
                 // with no assistant reply after it yet — never grab a previous completed round's user message!
@@ -1206,7 +1301,6 @@ final class ChatSession: ObservableObject {
             phase = .closed
             errorMessage = "连接已断开"
             isPrompting = false
-            turnStartedAtMs = nil
             finalizeRunningInlineSubagents(status: "cancelled")
         case "lagged", "server_shutdown":
             if socket?.state == .open {
@@ -1253,11 +1347,11 @@ final class ChatSession: ObservableObject {
             )
         case .toolCall(let info):
             upsertTool(info)
-            if Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+            if info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
             isPrompting = true
-        case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append):
+        case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
             updateTool(
                 id: toolCallId,
                 title: title,
@@ -1265,6 +1359,7 @@ final class ChatSession: ObservableObject {
                 content: content,
                 rawInput: rawInput,
                 rawOutput: rawOutput,
+                childSessionId: childId,
                 append: append
             )
             updateInlineSubagent(
@@ -1274,6 +1369,7 @@ final class ChatSession: ObservableObject {
                 content: content,
                 rawInput: rawInput,
                 rawOutput: rawOutput,
+                childSessionId: childId,
                 append: append
             )
         case .permissionRequest(let pending):
@@ -1325,8 +1421,16 @@ final class ChatSession: ObservableObject {
         case .planApprovalResolved(let approvalId):
             if pendingPlanApproval?.approvalId == approvalId { pendingPlanApproval = nil }
             emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "正在执行计划", summaryText: currentSummaryExcerpt(), forceRefresh: true)
+        case .promptSuggestion(let suggestion):
+            promptSuggestion = suggestion
+            if !isPrompting, let summary = completedSummary {
+                emitActivity(state: CodegActivityState.completed, turnId: nil, phaseLabel: "回复已完成",
+                             summaryText: summary, forceRefresh: true)
+            }
         case .turnComplete(_, let stopReason):
             let finalSummary = currentSummaryExcerpt()
+            completedSummary = stopReason == "end_turn" ? finalSummary : nil
+            if completedSummary == nil { promptSuggestion = nil }
             isPrompting = false
             liveBlocks = []
             pendingPermission = nil
@@ -1334,7 +1438,7 @@ final class ChatSession: ObservableObject {
             pendingPlanApproval = nil
             pendingUserText = nil
             pendingUserImages = []
-            liveFeedbackItems = []
+            promptMessageId = nil
             optimisticUserText = nil
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)
@@ -1381,8 +1485,21 @@ final class ChatSession: ObservableObject {
                 onConversationChanged?()
                 Task { [weak self] in await self?.loadMessageChecks() }
             }
+        case .feedbackSubmitted(let item):
+            if item.isVisible(grok: agentType.lowercased() == "grok") { liveBlocks.adoptFeedback(item) }
+        case .feedbackFailed(let id, let message):
+            liveBlocks.removeAll { $0.id == "steering-\(id)" }
+            showTransientNotice("插话失败：\(message)")
         case .userMessage(let message):
             let text = joinedUserText(message)
+            if message.isInterjection(promptId: promptMessageId, hasLiveOutput: !liveBlocks.isEmpty, isPrompting: isPrompting) {
+                liveBlocks.adoptFeedback(LiveFeedbackBubble(id: message.messageId, text: text ?? "",
+                                                           images: extractedUserImages(message), status: "delivered"))
+                return
+            }
+            promptMessageId = message.messageId
+            promptSuggestion = nil
+            completedSummary = nil
             if let text, text != optimisticUserText {
                 pendingUserText = text
             }
@@ -1391,12 +1508,15 @@ final class ChatSession: ObservableObject {
                 pendingUserImages = imgs
             }
         case .error(let message, let code):
+            if isCompacting { isPrompting = false }
             errorMessage = message
             if code != nil {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "发生错误", summaryText: message, forceRefresh: true)
             }
         case .statusChanged(let status):
+            if isCompacting && ["error", "idle", "closed", "ready"].contains(status) { isPrompting = false }
             if status == "prompting" {
+                if !isPrompting { promptSuggestion = nil; completedSummary = nil }
                 isPrompting = true
                 emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
             } else if status == "error" {
@@ -1409,7 +1529,13 @@ final class ChatSession: ObservableObject {
         case .availableCommands(let commands):
             availableCommands = commands
         case .interactionResult(let result):
-            upsertGrokInteraction(result)
+            if result.kind == "interject" {
+                if isPrompting, result.isAcceptedInterjection, let text = result.text, !text.isEmpty {
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(id: result.id, text: text, status: result.status))
+                }
+            } else {
+                upsertGrokInteraction(result)
+            }
         case .modeChanged(let modeId):
             if let existing = modes {
                 modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
@@ -1429,7 +1555,8 @@ final class ChatSession: ObservableObject {
         case .asyncTask(let delta):
             applyAsyncTaskDelta(delta)
         case .unknown:
-            break
+            let updated = contextUsage.updating(envelope)
+            if updated != contextUsage { contextUsage = updated }
         }
     }
 
@@ -1527,7 +1654,7 @@ final class ChatSession: ObservableObject {
     private func syncLiveSubagentsFromBlocks() {
         for block in liveBlocks {
             if case .toolCall(let info) = block.kind,
-               Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+               info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
         }
@@ -1543,15 +1670,16 @@ final class ChatSession: ObservableObject {
             }
         }
         for turn in turns {
-            var results: [String: (String?, Bool)] = [:]
+            var results: [String: (String?, Bool, String?)] = [:]
             for block in turn.blocks {
-                if case .toolResult(let id, let output, let isError) = block, let id, !id.isEmpty {
-                    results[id] = (output, isError)
+                if case .toolResult(let id, let output, let isError, let childId) = block, let id, !id.isEmpty {
+                    results[id] = (output, isError, childId)
                 }
             }
             for (index, block) in turn.blocks.enumerated() {
-                guard case .toolUse(let rawId, let name, let input, let status) = block else { continue }
-                guard Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
+                guard case .toolUse(let rawId, let name, let input, let status, let nativeId) = block else { continue }
+                let childId = nativeId ?? rawId.flatMap { results[$0]?.2 }
+                guard childId != nil || Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
                 let toolId = rawId ?? "hist-\(turn.id)-\(index)"
                 let itemId = "tool-\(toolId)"
                 let matched = rawId.flatMap { results[$0] }
@@ -1571,6 +1699,7 @@ final class ChatSession: ObservableObject {
                 }
                 let output = matched?.0 ?? ""
                 if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+                    if let childId { subagents[idx].childSessionId = childId }
                     subagents[idx].title = parsed.title
                     subagents[idx].agentName = parsed.agentName
                     if subagents[idx].prompt == nil { subagents[idx].prompt = parsed.prompt }
@@ -1589,7 +1718,8 @@ final class ChatSession: ObservableObject {
                         thinkingText: "",
                         outputText: output,
                         toolCalls: [],
-                        childConversationId: nil
+                        childConversationId: nil,
+                        childSessionId: childId
                     ))
                 }
             }
@@ -1602,6 +1732,7 @@ final class ChatSession: ObservableObject {
         let status = info.status.isEmpty ? "running" : info.status
         let out = info.rawOutput ?? info.content ?? ""
         if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
+            if let id = info.childSessionId { subagents[idx].childSessionId = id }
             subagents[idx].title = meta.title
             subagents[idx].agentName = meta.agentName
             if let prompt = meta.prompt, !prompt.isEmpty { subagents[idx].prompt = prompt }
@@ -1619,7 +1750,8 @@ final class ChatSession: ObservableObject {
             thinkingText: "",
             outputText: out,
             toolCalls: [],
-            childConversationId: nil
+            childConversationId: nil,
+            childSessionId: info.childSessionId
         ))
     }
 
@@ -1630,11 +1762,12 @@ final class ChatSession: ObservableObject {
         content: String?,
         rawInput: String?,
         rawOutput: String?,
+        childSessionId: String?,
         append: Bool
     ) {
         let itemId = "tool-\(toolCallId)"
         guard let idx = subagents.firstIndex(where: { $0.id == itemId }) else {
-            if Self.isSubagentTool(name: title ?? "", kind: nil, input: rawInput) {
+            if childSessionId != nil || Self.isSubagentTool(name: title ?? "", kind: nil, input: rawInput) {
                 let info = ToolCallInfo(
                     id: toolCallId,
                     title: title ?? "Subagent",
@@ -1643,12 +1776,14 @@ final class ChatSession: ObservableObject {
                     content: content,
                     rawInput: rawInput,
                     rawOutput: rawOutput,
-                    isError: status == "failed"
+                    isError: status == "failed",
+                    childSessionId: childSessionId
                 )
                 upsertInlineSubagent(from: info)
             }
             return
         }
+        if let childSessionId { subagents[idx].childSessionId = childSessionId }
         if let rawInput, !rawInput.isEmpty {
             let meta = Self.extractSubagentMeta(name: title ?? subagents[idx].agentName, input: rawInput)
             subagents[idx].title = meta.title
@@ -1743,6 +1878,7 @@ final class ChatSession: ObservableObject {
         "delegate_to_agent",
         "invoke_subagent",
         "spawn_agent",
+        "spawn_subagent",
         "run_subagent",
         "start_subagent",
         "launch_subagent",
@@ -1849,6 +1985,7 @@ final class ChatSession: ObservableObject {
         content: String?,
         rawInput: String?,
         rawOutput: String?,
+        childSessionId: String?,
         append: Bool
     ) {
         guard let index = liveBlocks.firstIndex(where: { block in
@@ -1856,7 +1993,8 @@ final class ChatSession: ObservableObject {
             return false
         }) else { return }
         guard case .toolCall(var info) = liveBlocks[index].kind else { return }
-        if let title { info.title = title }
+        if let title, !ContextCompaction.matches(info.title) { info.title = title }
+        if let childSessionId { info.childSessionId = childSessionId }
         if let status { info.status = status }
         if let content { info.content = content }
         if let rawInput { info.rawInput = rawInput }
@@ -1916,6 +2054,7 @@ final class ChatSession: ObservableObject {
         turnId: String?,
         phaseLabel: String,
         summaryText: String,
+        newTurn: Bool = false,
         pendingActionTitle: String? = nil,
         pendingRequestId: String? = nil,
         pendingAllowOptionId: String? = nil,
@@ -1932,6 +2071,7 @@ final class ChatSession: ObservableObject {
             ?? "新对话"
         if !CodegActivityState.isTerminal(state), turnStartedAtMs == nil {
             turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            onTurnStartedChanged?(conversationId, turnStartedAtMs)
         }
         onActivity?(ActivitySignal(
             sessionId: session,
@@ -1947,7 +2087,9 @@ final class ChatSession: ObservableObject {
             pendingDenyOptionId: pendingDenyOptionId,
             connectionId: connectionIdValue,
             startedAtMs: turnStartedAtMs,
-            forceRefresh: forceRefresh
+            forceRefresh: forceRefresh,
+            promptSuggestion: state == CodegActivityState.completed ? promptSuggestion : nil,
+            newTurn: newTurn
         ))
     }
 

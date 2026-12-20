@@ -134,7 +134,7 @@ final class CodegClient {
             "agentType": NSNull(),
             "sortBy": NSNull(),
             "status": NSNull(),
-            "includeChildren": NSNull(),
+            "includeChildren": true,
             "searchMessages": searchMessages ? true : NSNull(),
         ]
         if let search, !search.isEmpty {

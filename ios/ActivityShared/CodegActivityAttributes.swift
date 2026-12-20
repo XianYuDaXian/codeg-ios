@@ -12,6 +12,7 @@ struct CodegActivityAttributes: ActivityAttributes {
         var agentName: String
         var phaseLabel: String
         var summaryText: String
+        var promptSuggestion: String?
         var pendingActionTitle: String?
         var pendingRequestId: String?
         var pendingAllowOptionId: String?
@@ -28,6 +29,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             agentName: String = "",
             phaseLabel: String = "",
             summaryText: String = "",
+            promptSuggestion: String? = nil,
             pendingActionTitle: String? = nil,
             pendingRequestId: String? = nil,
             pendingAllowOptionId: String? = nil,
@@ -43,6 +45,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.agentName = agentName
             self.phaseLabel = phaseLabel
             self.summaryText = summaryText
+            self.promptSuggestion = promptSuggestion
             self.pendingActionTitle = pendingActionTitle
             self.pendingRequestId = pendingRequestId
             self.pendingAllowOptionId = pendingAllowOptionId

@@ -6,8 +6,13 @@ struct ConversationListView: View {
     var openSheet: (RootSheet) -> Void
     @State private var query = ""
     @State private var showAgents = false
+    @State private var expanded = Set<Int>()
 
     var body: some View {
+        let names = Dictionary(model.folders.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let listing = model.listing(query: query, folders: names)
+        let pinned = listing.pinned
+        let others = listing.recent
         List {
             if !model.inbox.isEmpty {
                 Section {
@@ -41,7 +46,7 @@ struct ConversationListView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
-            } else if filtered.isEmpty {
+            } else if listing.roots.isEmpty {
                 Section {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ContentUnavailableView(
@@ -57,14 +62,14 @@ struct ConversationListView: View {
                 if !pinned.isEmpty {
                     Section("置顶") {
                         ForEach(pinned) { conversation in
-                            link(conversation)
+                            ConversationBranch(root: conversation, listing: listing, expanded: $expanded, content: link)
                         }
                     }
                 }
                 if !others.isEmpty {
                     Section("全部") {
                         ForEach(others) { conversation in
-                            link(conversation)
+                            ConversationBranch(root: conversation, listing: listing, expanded: $expanded, content: link)
                         }
                     }
                 }
@@ -108,25 +113,6 @@ struct ConversationListView: View {
         }
     }
 
-    private var filtered: [DbConversationSummary] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return model.conversations }
-        return model.conversations.filter { conversation in
-            let title = (conversation.title ?? "").lowercased()
-            let agent = conversation.agentType.lowercased()
-            let folder = folderName(conversation).lowercased()
-            return title.contains(needle) || agent.contains(needle) || folder.contains(needle)
-        }
-    }
-
-    private var pinned: [DbConversationSummary] {
-        filtered.filter { $0.pinnedAt != nil }
-    }
-
-    private var others: [DbConversationSummary] {
-        filtered.filter { $0.pinnedAt == nil }
-    }
-
     private func link(_ conversation: DbConversationSummary) -> some View {
         NavigationLink(value: ChatRoute(conversationId: conversation.id, agentType: conversation.agentType)) {
             ConversationRow(conversation: conversation, folder: folderName(conversation))
@@ -135,6 +121,54 @@ struct ConversationListView: View {
 
     private func folderName(_ conversation: DbConversationSummary) -> String {
         model.folders.first { $0.id == conversation.folderId }?.name ?? ""
+    }
+}
+
+struct ConversationBranch<Content: View>: View {
+    let root: DbConversationSummary
+    let listing: ConversationListing
+    @Binding var expanded: Set<Int>
+    let content: (DbConversationSummary) -> Content
+
+    private struct Row: Identifiable {
+        let item: DbConversationSummary
+        let depth: Int
+        var id: Int { item.id }
+    }
+
+    private var rows: [Row] {
+        var result: [Row] = []
+        var stack = [Row(item: root, depth: 0)]
+        while let row = stack.popLast() {
+            result.append(row)
+            guard listing.searching || expanded.contains(row.id), let children = listing.children[row.id] else { continue }
+            for child in children.reversed() {
+                stack.append(Row(item: child, depth: row.depth + 1))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        ForEach(rows) { row in
+            HStack(spacing: 0) {
+                if listing.children[row.id] != nil && !listing.searching {
+                    let open = expanded.contains(row.id)
+                    Button {
+                        if open { expanded.remove(row.id) } else { expanded.insert(row.id) }
+                    } label: {
+                        Image(systemName: open ? "chevron.down" : "chevron.right")
+                            .font(.caption)
+                            .frame(width: 30, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(open ? "收起子会话" : "展开子会话")
+                }
+                content(row.item)
+            }
+            .padding(.leading, CGFloat(min(row.depth, 6)) * 18)
+        }
     }
 }
 
@@ -156,7 +190,7 @@ private struct ConversationRow: View {
                         .accessibilityHidden(true)
                 }
                 Spacer(minLength: 8)
-                Text(ChineseTime.relative(conversation.updatedAt ?? conversation.createdAt))
+                Text(ChineseTime.relative(conversation.parentId == nil ? conversation.updatedAt ?? conversation.createdAt : conversation.createdAt))
                     .font(CodegTheme.caption)
                     .foregroundStyle(CodegTheme.textSecondary)
                     .lineLimit(1)

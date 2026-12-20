@@ -227,6 +227,20 @@ struct CodegLiveActivityWidget: Widget {
                     voiceJumpLink(context: context, label: "语音")
                 }
             } else {
+                if state.activityState == CodegActivityState.completed, !isPersonalAgent,
+                   let suggestion = state.promptSuggestion, !suggestion.isEmpty,
+                   let connection = state.connectionId, !connection.isEmpty {
+                    Button(intent: CodegQuickContinueIntent(serverId: attrs.serverId, sessionId: attrs.sessionId,
+                                                           connectionId: connection, promptText: suggestion)) {
+                        Text(suggestion)
+                            .font(.caption.weight(.semibold)).lineLimit(2)
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                            .background(Color.orange.opacity(0.32), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("发送建议：\(suggestion)")
+                }
                 voiceJumpLink(context: context, label: "语音回复")
             }
         }
@@ -358,6 +372,11 @@ private struct CodegLockScreenView: View {
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                }
+                if !CodegActivityState.isTerminal(state.activityState), state.startedAt > 0 {
+                    Text(Date(timeIntervalSince1970: state.startedAt / 1000), style: .timer)
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 62, alignment: .trailing)
                 }
                 Text(state.isRecordingVoice ? "语音中" : (state.phaseLabel.isEmpty ? CodegActivityState.compact(for: state.activityState) : state.phaseLabel))
                     .font(.caption.weight(.semibold))

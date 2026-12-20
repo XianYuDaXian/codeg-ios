@@ -2,6 +2,79 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
+struct ConversationListing {
+    let roots: [DbConversationSummary]
+    let pinned: [DbConversationSummary]
+    let recent: [DbConversationSummary]
+    let projects: [DbConversationSummary]
+    let children: [Int: [DbConversationSummary]]
+    let searching: Bool
+
+    init(_ items: [DbConversationSummary], query: String = "", folders: [Int: String] = [:],
+         hits: [DbConversationSummary] = []) {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        searching = !needle.isEmpty
+        var byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var included = Set<Int>()
+        if !needle.isEmpty {
+            for hit in hits where byId[hit.id]?.source != "personal_agent" {
+                byId[hit.id] = hit
+            }
+            let hitIds = Set(hits.map(\.id))
+            for item in byId.values where hitIds.contains(item.id)
+                || item.title?.lowercased().contains(needle) == true
+                || item.agentType.lowercased().contains(needle)
+                || folders[item.folderId]?.lowercased().contains(needle) == true {
+                // Keep the path to a matching child, never promote it to a root.
+                var path: [Int] = []
+                var visited = Set<Int>()
+                var cursor: DbConversationSummary? = item
+                while let node = cursor, node.source != "personal_agent", visited.insert(node.id).inserted {
+                    path.append(node.id)
+                    guard let parent = node.parentId else {
+                        included.formUnion(path)
+                        break
+                    }
+                    cursor = byId[parent]
+                }
+            }
+        }
+        func stamp(_ value: String?) -> TimeInterval {
+            ChineseTime.parseDate(value)?.timeIntervalSince1970 ?? 0
+        }
+        var top: [DbConversationSummary] = []
+        var nested: [Int: [DbConversationSummary]] = [:]
+        var created: [Int: TimeInterval] = [:]
+        var updated: [Int: TimeInterval] = [:]
+        var pins: [Int: TimeInterval] = [:]
+        for item in byId.values where item.source != "personal_agent" && (needle.isEmpty || included.contains(item.id)) {
+            created[item.id] = stamp(item.createdAt)
+            if let parent = item.parentId {
+                nested[parent, default: []].append(item)
+            } else {
+                updated[item.id] = stamp(item.updatedAt)
+                if let pin = item.pinnedAt { pins[item.id] = stamp(pin) }
+                top.append(item)
+            }
+        }
+        func activity(_ item: DbConversationSummary) -> (TimeInterval, TimeInterval, Int) {
+            (updated[item.id] ?? 0, created[item.id] ?? 0, item.id)
+        }
+        func creation(_ item: DbConversationSummary) -> (TimeInterval, TimeInterval, Int) {
+            (created[item.id] ?? 0, updated[item.id] ?? 0, item.id)
+        }
+        roots = top.sorted { activity($0) > activity($1) }
+        pinned = top.filter { $0.pinnedAt != nil }.sorted {
+            (pins[$0.id] ?? 0, $0.id) > (pins[$1.id] ?? 0, $1.id)
+        }
+        recent = roots.filter { $0.pinnedAt == nil }
+        projects = recent.sorted { creation($0) > creation($1) }
+        children = nested.mapValues { rows in
+            rows.sorted { (created[$0.id] ?? 0, $0.id) > (created[$1.id] ?? 0, $1.id) }
+        }
+    }
+}
+
 enum LastViewedDestination: Equatable {
     case chat(conversationId: Int)
     case personalAgent(botId: Int?)
@@ -77,7 +150,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var serverLatencyMs: Int?
     @Published private(set) var serverIosSettings: ServerIosSettings?
     @Published private(set) var folders: [FolderDetail] = []
-    @Published private(set) var conversations: [DbConversationSummary] = []
+    @Published private(set) var conversationSummaries: [DbConversationSummary] = [] {
+        didSet { conversationListing = ConversationListing(conversationSummaries) }
+    }
+    private(set) var conversationListing = ConversationListing([])
+    var conversations: [DbConversationSummary] { conversationListing.roots }
+
+    func listing(query: String, folders: [Int: String], hits: [DbConversationSummary] = []) -> ConversationListing {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return conversationListing }
+        return ConversationListing(conversationSummaries, query: query, folders: folders, hits: hits)
+    }
     @Published private(set) var agents: [AcpAgentInfo] = []
     @Published private(set) var assistants: [AssistantInfo] = []
     @Published private(set) var personalBots: [PersonalAgentRosterEntry] = []
@@ -225,6 +307,13 @@ final class AppModel: ObservableObject {
         activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
             self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
         }
+        activity.onTurnClock = { [weak self] server, session, start in
+            guard let self, self.activeServerId == UUID(uuidString: server), let id = Int(session) else { return }
+            self.saveTurnStartedAtMs(start, conversationId: id)
+            if let chat = self.activeChatSession, chat.conversationId == id {
+                chat.synchronizeClock(start)
+            }
+        }
         activity.onEnrichActivity = { [weak self] sessionId in
             guard let self else { return nil }
             return await self.enrichActivityMetadata(sessionId: sessionId)
@@ -278,16 +367,20 @@ final class AppModel: ObservableObject {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             if self.isSpeechPolishEnabled, let client = self.client {
+                let revision = self.voiceUI.speechFinalRevisionToken
                 self.voiceUI.isPolishingSpeech = true
                 self.voiceUI.polishedSpeechCandidate = nil
                 Task { @MainActor [weak self] in
-                    defer { self?.voiceUI.isPolishingSpeech = false }
+                    defer {
+                        if self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
+                    }
                     var finalText = trimmed
                     if let resp = try? await client.polishSpeech(text: trimmed),
                        resp.polished,
                        !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finalText = resp.text
-                        if islandTarget == nil, self?.voiceUI.isRecording == false {
+                        if islandTarget == nil, self?.voiceUI.speechFinalRevisionToken == revision,
+                           self?.voiceUI.isRecording == false {
                             // Do NOT auto-replace user's streaming transcript; surface an icon button beside mic to apply on tap.
                             self?.voiceUI.polishedSpeechCandidate = finalText
                         }
@@ -362,6 +455,7 @@ final class AppModel: ObservableObject {
         CodegLiveActivityActionBridge.onQuickPrompt = { [weak self] serverId, sessionId, connectionId, text in
             guard let self else { return }
             if let session = self.activeChatSession, session.connectionId == connectionId {
+                guard !session.isPrompting, session.promptSuggestion == text else { return }
                 await session.send(text: text, attachments: [])
                 return
             }
@@ -449,7 +543,7 @@ final class AppModel: ObservableObject {
         configureForActiveServer()
         syncServerDirectoryForShare()
         folders = []
-        conversations = []
+        conversationSummaries = []
         agents = []
         serverIosSettings = nil
         agentOptionsByType = [:]
@@ -487,7 +581,7 @@ final class AppModel: ObservableObject {
             )
             if Task.isCancelled { return }
             folders = nextFolders
-            conversations = nextConversations
+            conversationSummaries = nextConversations
             agents = nextAgents
             if let nextAssistants {
                 assistants = nextAssistants.sorted { $0.sortOrder < $1.sortOrder }
@@ -519,7 +613,7 @@ final class AppModel: ObservableObject {
             phase = .online
             listError = nil
             if let extId = pendingOpenExternalSessionId,
-               let matched = conversations.first(where: { $0.externalId == extId }) {
+               let matched = conversationSummaries.first(where: { $0.externalId == extId }) {
                 pendingOpenExternalSessionId = nil
                 pendingOpenConversationId = matched.id
                 pendingOpenNonce = UUID()
@@ -590,7 +684,7 @@ final class AppModel: ObservableObject {
         guard let client else { return }
         do {
             try await client.deleteConversation(conversationId: conversation.id)
-            conversations.removeAll { $0.id == conversation.id }
+            conversationSummaries.removeAll { $0.id == conversation.id }
         } catch {
             banner = ShellBanner(message: readable(error), note: true)
         }
@@ -844,7 +938,7 @@ final class AppModel: ObservableObject {
         voiceUI.isSpeaking = false
         voiceUI.speakingTurnId = nil
         folders = []
-        conversations = []
+        conversationSummaries = []
         agents = []
         serverIosSettings = nil
         if let fallback {
@@ -1009,7 +1103,7 @@ final class AppModel: ObservableObject {
                 pendingOpenNonce = UUID()
             } else if !target.sessionId.isEmpty {
                 pendingOpenPersonalBotId = nil
-                if let matched = conversations.first(where: { $0.externalId == target.sessionId }) {
+                if let matched = conversationSummaries.first(where: { $0.externalId == target.sessionId }) {
                     pendingOpenExternalSessionId = nil
                     pendingOpenConversationId = matched.id
                     pendingOpenNonce = UUID()
@@ -1197,19 +1291,19 @@ final class AppModel: ObservableObject {
     /// Resolves a conversation by id even if not yet present in the cached `conversations` list
     /// (e.g. brand-new Grok/Codex session jumped into from Dynamic Island or notification).
     func resolveConversationSummary(id: Int) async -> DbConversationSummary? {
-        if let existing = conversations.first(where: { $0.id == id }) {
+        if let existing = conversationSummaries.first(where: { $0.id == id }) {
             return existing
         }
         guard let client else { return nil }
         if let detail = try? await client.getFolderConversation(conversationId: id, tailTurns: 1) {
             let summary = detail.summary
-            if !conversations.contains(where: { $0.id == summary.id }) {
-                conversations.insert(summary, at: 0)
+            if !conversationSummaries.contains(where: { $0.id == summary.id }) {
+                conversationSummaries.insert(summary, at: 0)
             }
             return summary
         }
         await refresh()
-        return conversations.first(where: { $0.id == id })
+        return conversationSummaries.first(where: { $0.id == id })
     }
 
     /// Enriches reconciled `/api/ios/activities` entries with real session title, agent badge (`Grok`/`Codex`/`AGY`), and live `connectionId`.
@@ -1223,12 +1317,12 @@ final class AppModel: ObservableObject {
         }
         var matched: DbConversationSummary?
         if let cid = Int(sessionId), cid > 0 {
-            matched = conversations.first(where: { $0.id == cid })
+            matched = conversationSummaries.first(where: { $0.id == cid })
             if matched == nil {
                 matched = await resolveConversationSummary(id: cid)
             }
         } else {
-            matched = conversations.first(where: { $0.externalId == sessionId })
+            matched = conversationSummaries.first(where: { $0.externalId == sessionId })
         }
         let title = matched?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let agentName: String? = matched.map { conv in
@@ -1302,6 +1396,7 @@ final class AppModel: ObservableObject {
         }
         voiceUI.speechError = nil
         voiceUI.isStoppingSpeech = false
+        voiceUI.isPolishingSpeech = false
         voiceUI.isRecording = true
         voiceUI.isSpeechDraftUnrevised = true
         voiceUI.speechTranscript = ""
@@ -1424,9 +1519,13 @@ final class AppModel: ObservableObject {
             "phaseLabel": signal.phaseLabel,
             "summaryText": signal.summaryText,
             "forceRefresh": signal.forceRefresh,
+            "newTurn": signal.newTurn,
         ]
         if let started = signal.startedAtMs, started > 0 {
             payload["startedAt"] = NSNumber(value: started)
+        }
+        if let suggestion = signal.promptSuggestion, suggestion.utf8.count <= 1200 {
+            payload["promptSuggestion"] = suggestion
         }
         if let v = signal.pendingActionTitle { payload["pendingActionTitle"] = v }
         if let v = signal.pendingRequestId { payload["pendingRequestId"] = v }

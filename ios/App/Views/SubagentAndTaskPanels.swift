@@ -142,7 +142,7 @@ struct AsyncTaskOutputSheet: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if session.asyncTasks.isEmpty {
+                    if session.backgroundTasks.isEmpty {
                         ContentUnavailableView(
                             "暂无后台任务",
                             systemImage: "terminal",
@@ -150,7 +150,7 @@ struct AsyncTaskOutputSheet: View {
                         )
                         .padding(.top, 48)
                     } else {
-                        ForEach(session.asyncTasks) { task in
+                        ForEach(session.backgroundTasks) { task in
                             taskCard(task)
                         }
                     }
@@ -165,7 +165,7 @@ struct AsyncTaskOutputSheet: View {
                     Button("关闭") { dismiss() }
                         .foregroundStyle(palette.textSecondary)
                 }
-                if session.asyncTasks.contains(where: { !$0.isRunning }) {
+                if session.backgroundTasks.contains(where: { !$0.isRunning }) {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("清除已结束") {
                             session.clearSettledAsyncTasks()
@@ -352,13 +352,13 @@ struct SubagentNavMenuButton: View {
     var onSelect: (String) -> Void
 
     private var hasRunning: Bool {
-        session.subagents.contains(where: \.isRunning)
+        session.visibleSubagents.contains(where: \.isRunning)
     }
 
     var body: some View {
-        if !session.subagents.isEmpty {
+        if !session.visibleSubagents.isEmpty {
             Menu {
-                ForEach(session.subagents) { sub in
+                ForEach(session.visibleSubagents) { sub in
                     Button {
                         onSelect(sub.id)
                     } label: {
@@ -380,7 +380,7 @@ struct SubagentNavMenuButton: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.textSecondary)
                     }
-                    Text("\(session.subagents.count)")
+                    Text("\(session.visibleSubagents.count)")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(hasRunning ? palette.accent : palette.text)
                     Image(systemName: "chevron.down")
@@ -421,10 +421,10 @@ struct SubagentDrawerPanel: View {
     @State private var dragOffset: CGFloat = 0
 
     private var current: SubagentItem? {
-        if let id = selectedSubagentId, let found = session.subagents.first(where: { $0.id == id }) {
+        if let id = selectedSubagentId, let found = session.visibleSubagents.first(where: { $0.id == id }) {
             return found
         }
-        return session.subagents.last
+        return session.visibleSubagents.last
     }
 
     var body: some View {
@@ -439,7 +439,7 @@ struct SubagentDrawerPanel: View {
 
                 VStack(spacing: 0) {
                     panelHeader
-                    if session.subagents.count > 1 {
+                    if session.visibleSubagents.count > 1 {
                         subagentSwitcherStrip
                     }
                     Divider().overlay(palette.border)
@@ -515,7 +515,7 @@ struct SubagentDrawerPanel: View {
     private var subagentSwitcherStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(session.subagents) { item in
+                ForEach(session.visibleSubagents) { item in
                     let active = item.id == current?.id
                     Button {
                         withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
@@ -596,7 +596,9 @@ struct SubagentDrawerPanel: View {
                         )
                     }
 
-                    if let childId = item.childConversationId {
+                    if let id = item.childSessionId, session.agentType == "grok" {
+                        GrokChildPanelLink(session: session, childId: id)
+                    } else if let childId = item.childConversationId {
                         if loadingChildId == childId && (childTurns[childId]?.isEmpty ?? true) {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small).tint(palette.accent)

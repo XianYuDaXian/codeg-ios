@@ -423,9 +423,9 @@ struct AuxiliaryPanelView: View {
             let count = cachedNavTurns.count
             return count == 0 ? nil : count
         case .subagents:
-            return session.subagents.isEmpty ? nil : session.subagents.count
+            return session.visibleSubagents.isEmpty ? nil : session.visibleSubagents.count
         case .tasks:
-            let total = session.asyncTasks.count + (session.latestPlanEntries.isEmpty ? 0 : session.latestPlanEntries.count)
+            let total = session.backgroundTasks.count + (session.latestPlanEntries.isEmpty ? 0 : session.latestPlanEntries.count)
             return total == 0 ? nil : total
         case .changes:
             return gitChanges.isEmpty ? nil : gitChanges.count
@@ -489,8 +489,8 @@ struct AuxiliaryPanelView: View {
                     if let branch = gitBranch, !branch.isEmpty {
                         infoRow("Git 分支", value: branch, mono: true)
                     }
-                    infoRow("子代理数", value: "\(session.subagents.count)")
-                    infoRow("后台任务数", value: "\(session.asyncTasks.count)")
+                    infoRow("子代理数", value: "\(session.visibleSubagents.count)")
+                    infoRow("后台任务数", value: "\(session.backgroundTasks.count)")
                 }
 
                 HStack(spacing: 8) {
@@ -749,15 +749,15 @@ struct AuxiliaryPanelView: View {
     // MARK: - 2. 子代理 (Subagents)
 
     private var activeSubagent: SubagentItem? {
-        if let id = selectedSubagentId, let found = session.subagents.first(where: { $0.id == id }) {
+        if let id = selectedSubagentId, let found = session.visibleSubagents.first(where: { $0.id == id }) {
             return found
         }
-        return session.subagents.last
+        return session.visibleSubagents.last
     }
 
     private var subagentsTab: some View {
         Group {
-            if session.subagents.isEmpty {
+            if session.visibleSubagents.isEmpty {
                 ContentUnavailableView(
                     "暂无子代理",
                     systemImage: "square.stack.3d.up",
@@ -767,7 +767,7 @@ struct AuxiliaryPanelView: View {
                 VStack(spacing: 0) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(session.subagents) { sub in
+                            ForEach(session.visibleSubagents) { sub in
                                 let active = sub.id == activeSubagent?.id
                                 Button {
                                     selectedSubagentId = sub.id
@@ -844,7 +844,9 @@ struct AuxiliaryPanelView: View {
                                     .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
 
-                                if let cid = item.childConversationId {
+                                if let id = item.childSessionId, session.agentType == "grok" {
+                                    GrokChildPanelLink(session: session, childId: id)
+                                } else if let cid = item.childConversationId {
                                     if loadingChildId == cid && (childTurns[cid]?.isEmpty ?? true) {
                                         ProgressView("加载子会话记录…")
                                             .padding(.top, 16)
@@ -895,7 +897,7 @@ struct AuxiliaryPanelView: View {
 
     private var tasksTab: some View {
         Group {
-            if session.asyncTasks.isEmpty && session.latestPlanEntries.isEmpty {
+            if session.backgroundTasks.isEmpty && session.latestPlanEntries.isEmpty {
                 ContentUnavailableView(
                     "暂无计划或后台任务",
                     systemImage: "checklist",
@@ -907,13 +909,13 @@ struct AuxiliaryPanelView: View {
                         if !session.latestPlanEntries.isEmpty {
                             planChecklistCard(entries: session.latestPlanEntries)
                         }
-                        if !session.asyncTasks.isEmpty {
+                        if !session.backgroundTasks.isEmpty {
                             HStack {
-                                Text("后台任务（\(session.asyncTasks.count)）")
+                                Text("后台任务（\(session.backgroundTasks.count)）")
                                     .font(CodegTheme.caption.weight(.semibold))
                                     .foregroundStyle(palette.textTertiary)
                                 Spacer()
-                                if session.asyncTasks.contains(where: { !$0.isRunning }) {
+                                if session.backgroundTasks.contains(where: { !$0.isRunning }) {
                                     Button("清理已结束") {
                                         session.clearSettledAsyncTasks()
                                     }
@@ -923,7 +925,7 @@ struct AuxiliaryPanelView: View {
                             }
                             .padding(.horizontal, 2)
 
-                            ForEach(session.asyncTasks) { task in
+                            ForEach(session.backgroundTasks) { task in
                                 asyncTaskCard(task)
                             }
                         }

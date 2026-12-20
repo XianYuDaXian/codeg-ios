@@ -21,6 +21,12 @@ enum SpeechSocketError: LocalizedError {
 final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     var onEvent: ((SpeechServerEvent) -> Void)?
 
+    var onDisconnect: ((Error) -> Void)?
+    private var heartbeat: Task<Void, Never>?
+    private var awaitingPong = false
+
+    func replacement() -> SpeechSocket { SpeechSocket(url: url, token: token) }
+
     private let url: URL
     private let token: String?
     private var session: URLSession?
@@ -34,6 +40,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     private var createdToken = UUID()
     private var updatedToken = UUID()
     private var intentionalClose = false
+    var isClosed: Bool { finished }
     private var finished = false
 
     init(url: URL, token: String? = nil) {
@@ -44,7 +51,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     func open() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 300
-        configuration.waitsForConnectivity = false
+        configuration.waitsForConnectivity = true
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         let task: URLSessionWebSocketTask
         if let token, !token.isEmpty {
@@ -70,11 +77,13 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     }
 
     func waitCreated(seconds: Double = 10) async throws {
+        guard !finished else { throw SpeechSocketError.closed }
         if sawCreated { return }
         try await suspend(seconds: seconds, isSet: { self.sawCreated }, current: \.createdWait, token: \.createdToken)
     }
 
     func waitUpdated(seconds: Double = 10) async throws {
+        guard !finished else { throw SpeechSocketError.closed }
         if sawUpdated { return }
         try await suspend(seconds: seconds, isSet: { self.sawUpdated }, current: \.updatedWait, token: \.updatedToken)
     }
@@ -95,6 +104,8 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
     }
 
     func close() {
+        heartbeat?.cancel()
+        heartbeat = nil
         intentionalClose = true
         finished = true
         failWaiters(SpeechSocketError.closed)
@@ -177,6 +188,22 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
             sawCreated = true
             resume(&createdWait)
         case .updated:
+            if !sawUpdated {
+                heartbeat = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+                        guard let self, !self.finished, let task = self.task else { return }
+                        if self.awaitingPong { self.fail(SpeechSocketError.timeout); return }
+                        self.awaitingPong = true
+                        task.sendPing { [weak self] error in
+                            Task { @MainActor in
+                                self?.awaitingPong = false
+                                if let error { self?.fail(error) }
+                            }
+                        }
+                    }
+                }
+            }
             sawUpdated = true
             resume(&updatedWait)
         case .failure(let message):
@@ -200,7 +227,7 @@ final class SpeechSocket: NSObject, URLSessionWebSocketDelegate {
         guard !finished else { return }
         finished = true
         failWaiters(error)
-        onEvent?(.failure(error.localizedDescription))
+        onDisconnect?(error)
     }
 
     private func failWaiters(_ error: Error) {

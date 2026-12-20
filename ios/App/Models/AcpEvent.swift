@@ -11,7 +11,8 @@ enum AcpEvent: Equatable {
         content: String?,
         rawInput: String?,
         rawOutput: String?,
-        append: Bool
+        append: Bool,
+        childSessionId: String? = nil
     )
     case asyncTask(AsyncTaskDeltaPayload)
     case permissionRequest(PendingPermission)
@@ -24,6 +25,8 @@ enum AcpEvent: Equatable {
     case sessionStarted(sessionId: String)
     case conversationLinked(conversationId: Int, folderId: Int?)
     case userMessage(PendingUserMessage)
+    case feedbackSubmitted(LiveFeedbackBubble)
+    case feedbackFailed(id: String, message: String)
     case error(message: String, code: String?)
     case statusChanged(status: String)
     case planUpdate([PlanEntry])
@@ -35,11 +38,15 @@ enum AcpEvent: Equatable {
     case configOptionRejected(optionName: String, requested: String, actual: String)
     case forkSupported(supported: Bool)
     case rewindSupported(supported: Bool)
+    case promptSuggestion(String?)
     case unknown(String)
 
     static func parse(_ raw: [String: Any]) -> AcpEvent {
         let type = CodegJSONRead.string(raw["type"]) ?? ""
         switch type {
+        case "prompt_suggestion":
+            let text = (raw["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .promptSuggestion(text?.isEmpty == false ? text : nil)
         case "content_delta":
             return .contentDelta(
                 text: CodegJSONRead.string(raw["text"]) ?? "",
@@ -55,12 +62,13 @@ enum AcpEvent: Equatable {
         case "tool_call_update":
             return .toolCallUpdate(
                 toolCallId: CodegJSONRead.string(raw["tool_call_id"]) ?? "",
-                title: CodegJSONRead.string(raw["title"]),
+                title: ContextCompaction.marked(raw) ? "context_compaction" : CodegJSONRead.string(raw["title"]),
                 status: CodegJSONRead.string(raw["status"]),
                 content: CodegJSONRead.string(raw["content"]),
                 rawInput: CodegJSONRead.stringify(raw["raw_input"]),
                 rawOutput: CodegJSONRead.stringify(raw["raw_output"]),
-                append: CodegJSONRead.bool(raw["raw_output_append"]) ?? false
+                append: CodegJSONRead.bool(raw["raw_output_append"]) ?? false,
+                childSessionId: GrokChildReference.live(raw)
             )
         case "permission_request":
             let tool = CodegJSONRead.object(raw["tool_call"])
@@ -101,6 +109,11 @@ enum AcpEvent: Equatable {
                 conversationId: CodegJSONRead.int(raw["conversation_id"]) ?? 0,
                 folderId: CodegJSONRead.int(raw["folder_id"])
             )
+        case "feedback_submitted":
+            guard let item = LiveFeedbackBubble(raw: CodegJSONRead.object(raw["item"])) else { return .unknown(type) }
+            return .feedbackSubmitted(item)
+        case "feedback_failed":
+            return .feedbackFailed(id: CodegJSONRead.string(raw["id"]) ?? "", message: CodegJSONRead.string(raw["message"]) ?? "")
         case "user_message":
             let blocks = CodegJSONRead.array(raw["blocks"]).compactMap(CodegJSONRead.userBlock)
             return .userMessage(PendingUserMessage(
@@ -125,7 +138,9 @@ enum AcpEvent: Equatable {
             return .sessionConfigOptions(CodegJSONRead.decodeConfigOptions(raw["config_options"]))
         case "available_commands":
             return .availableCommands(CodegJSONRead.decodeAvailableCommands(raw["commands"]))
-        case "grok_interaction_result", "interaction_result":
+        case "grok_interaction" where CodegJSONRead.string(CodegJSONRead.object(raw["result"])["kind"]) != "interject":
+            return .unknown(type)
+        case "grok_interaction", "grok_interaction_result", "interaction_result":
             let payload = CodegJSONRead.object(raw["result"]).isEmpty ? raw : CodegJSONRead.object(raw["result"])
             return .interactionResult(GrokInteractionResult(
                 id: CodegJSONRead.string(payload["id"]) ?? UUID().uuidString,
@@ -158,7 +173,7 @@ enum AcpEvent: Equatable {
 }
 
 enum CodegSnapshotParser {
-    static func parse(_ raw: [String: Any], eventSeq: Int) -> LiveSnapshotState {
+    static func parse(_ raw: [String: Any], eventSeq: Int, agentType: String? = nil) -> LiveSnapshotState {
         let tools = CodegJSONRead.array(raw["active_tool_calls"]).compactMap(CodegJSONRead.snapshotTool)
         var toolsById: [String: ToolCallInfo] = [:]
         for tool in tools {
@@ -169,8 +184,17 @@ enum CodegSnapshotParser {
         if blocks.isEmpty {
             blocks = tools.map { LiveBlock(id: $0.id, kind: .toolCall($0)) }
         }
+        // Older snapshots have feedback but no in-stream steering anchors.
+        if !live.isEmpty || CodegJSONRead.string(raw["status"]) == "prompting" {
+            let grok = (agentType ?? CodegJSONRead.string(raw["agent_type"]))?.lowercased() == "grok"
+            for value in CodegJSONRead.array(raw["feedback"]) {
+                if let item = LiveFeedbackBubble(raw: CodegJSONRead.object(value)), item.isVisible(grok: grok) {
+                    blocks.adoptFeedback(item)
+                }
+            }
+        }
         let startedMs: Int64? = {
-            for candidate in [live["started_at"], live["startedAt"], raw["turn_started_at"], raw["started_at"]] {
+            for candidate in [live["started_at"], live["startedAt"], raw["turn_started_at"], raw["turn_started_at_ms"]] {
                 if let n = candidate as? NSNumber {
                     let v = n.int64Value
                     if v > 1_000_000_000_000 { return v }
@@ -247,13 +271,14 @@ enum CodegJSONRead {
     static func toolCall(_ raw: [String: Any]) -> ToolCallInfo {
         ToolCallInfo(
             id: string(raw["tool_call_id"]) ?? "",
-            title: string(raw["title"]) ?? "",
+            title: ContextCompaction.marked(raw) ? "context_compaction" : (string(raw["title"]) ?? ""),
             kind: string(raw["kind"]) ?? "",
             status: string(raw["status"]) ?? "",
             content: string(raw["content"]),
             rawInput: stringify(raw["raw_input"]),
             rawOutput: stringify(raw["raw_output"]),
-            isError: string(raw["status"]) == "failed"
+            isError: string(raw["status"]) == "failed",
+            childSessionId: GrokChildReference.live(raw)
         )
     }
 
@@ -314,13 +339,14 @@ enum CodegJSONRead {
         let kind = string(output["kind"])
         return ToolCallInfo(
             id: id,
-            title: string(raw["label"]) ?? "",
+            title: ContextCompaction.marked(raw) ? "context_compaction" : (string(raw["label"]) ?? ""),
             kind: string(raw["kind"]) ?? "",
             status: string(raw["status"]) ?? "",
             content: string(raw["content"]),
             rawInput: stringify(raw["input"]),
             rawOutput: stringify(raw["output"]),
-            isError: kind == "error"
+            isError: kind == "error",
+            childSessionId: GrokChildReference.live(raw)
         )
     }
 
@@ -333,6 +359,8 @@ enum CodegJSONRead {
                 blocks.append(LiveBlock(id: "text-\(index)", kind: .text(string(raw["text"]) ?? "")))
             case "thinking":
                 blocks.append(LiveBlock(id: "thinking-\(index)", kind: .thinking(string(raw["text"]) ?? "")))
+            case "steering":
+                if let item = LiveFeedbackBubble(raw: raw) { blocks.adoptFeedback(item) }
             case "tool_call_ref":
                 let id = string(raw["tool_call_id"]) ?? ""
                 let tool = toolsById[id] ?? ToolCallInfo(id: id)
@@ -444,7 +472,7 @@ enum CodegJSONRead {
 
     static func asyncTaskRecord(_ value: Any) -> AsyncTaskRecord? {
         let raw = object(value)
-        guard let taskId = string(raw["task_id"]), !taskId.isEmpty else { return nil }
+        guard let taskId = string(raw["task_id"]) ?? string(raw["taskId"]), !taskId.isEmpty else { return nil }
         return AsyncTaskRecord(
             taskId: taskId,
             name: string(raw["name"]) ?? taskId,
@@ -454,36 +482,36 @@ enum CodegJSONRead {
             summary: string(raw["summary"]),
             lastToolName: string(raw["last_tool_name"]),
             outputFilePath: string(raw["output_file_path"]),
-            toolCallId: string(raw["tool_call_id"]),
+            toolCallId: string(raw["tool_call_id"]) ?? string(raw["toolCallId"]),
             phase: string(raw["phase"]),
             currentAgent: string(raw["current_agent"]),
             exitCode: int(raw["exit_code"]),
             outputTail: string(raw["output_tail"]),
-            canStop: bool(raw["can_stop"]) ?? false,
-            childSessionId: string(raw["child_session_id"])
+            canStop: bool(raw["can_stop"]) ?? bool(raw["canStop"]) ?? false,
+            childSessionId: GrokChildReference.task(raw)
         )
     }
 
     static func asyncTaskDelta(_ value: Any?) -> AsyncTaskDeltaPayload? {
         let raw = object(value)
-        guard let taskId = string(raw["task_id"]), !taskId.isEmpty else { return nil }
+        guard let taskId = string(raw["task_id"]) ?? string(raw["taskId"]), !taskId.isEmpty else { return nil }
         return AsyncTaskDeltaPayload(
             taskId: taskId,
             spawned: bool(raw["spawned"]) ?? false,
             name: string(raw["name"]),
             taskType: string(raw["task_type"]),
             description: string(raw["description"]),
-            canStop: bool(raw["can_stop"]),
+            canStop: bool(raw["can_stop"]) ?? bool(raw["canStop"]),
             state: string(raw["state"]),
             summary: string(raw["summary"]),
             lastToolName: string(raw["last_tool_name"]),
             outputFilePath: string(raw["output_file_path"]),
-            toolCallId: string(raw["tool_call_id"]),
+            toolCallId: string(raw["tool_call_id"]) ?? string(raw["toolCallId"]),
             phase: string(raw["phase"]),
             currentAgent: string(raw["current_agent"]),
             exitCode: int(raw["exit_code"]),
             outputTail: string(raw["output_tail"]),
-            childSessionId: string(raw["child_session_id"])
+            childSessionId: GrokChildReference.task(raw)
         )
     }
 

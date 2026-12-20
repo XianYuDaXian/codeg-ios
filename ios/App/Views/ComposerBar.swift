@@ -25,6 +25,7 @@ struct ComposerBar: View {
     @State private var showFileImporter = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var speechBase = ""
+    @State private var speechRevision: UUID?
     @State private var applySpeech = false
     @State private var speechLiveDraftTail = ""
     @State private var morphDimmedSuffixCount = 0
@@ -44,8 +45,9 @@ struct ComposerBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !session.asyncTasks.isEmpty {
-                AsyncTaskBannerStrip(tasks: session.asyncTasks, onTap: onOpenAsyncTasks)
+            GrokChildStrip(session: session)
+            if !session.backgroundTasks.isEmpty {
+                AsyncTaskBannerStrip(tasks: session.backgroundTasks, onTap: onOpenAsyncTasks)
             }
 
             // Slash ("/") command panel or Mention ("@") panel floating right above composer
@@ -112,7 +114,7 @@ struct ComposerBar: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 .padding(.horizontal, 4)
-            } else if voiceUI.isPolishingSpeech {
+            } else if speechRevision == voiceUI.speechFinalRevisionToken && voiceUI.isPolishingSpeech && !trimmedSpeechText.isEmpty {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini).tint(palette.accent)
                     Text("正在整理排版语音内容…")
@@ -157,8 +159,28 @@ struct ComposerBar: View {
                     }
                 }
 
+                if let suggestion = session.promptSuggestion, !session.isPrompting,
+                   text.isEmpty, attachments.isEmpty, quotedText == nil, !voiceUI.isRecording {
+                    Button {
+                        text = suggestion
+                        isInputFocused = true
+                    } label: {
+                        Label(suggestion, systemImage: "arrow.up.left")
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                            .font(CodegTheme.caption).foregroundStyle(palette.accent)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("采用建议：\(suggestion)")
+                }
                 PasteableTextView(
-                    text: $text,
+                    text: Binding(get: { text }, set: { value in
+                        morphTask?.cancel()
+                        morphHighlightIndex = nil
+                        morphDimmedSuffixCount = 0
+                        speechRevision = nil
+                        text = value
+                    }),
                     isFocused: $isInputFocused,
                     measuredHeight: $inputHeight,
                     placeholder: fieldPrompt,
@@ -235,6 +257,14 @@ struct ComposerBar: View {
                 loadingPhotos = false
             }
         }
+        .onChange(of: session.isCompacting) { _, active in
+            guard active else { return }
+            isInputFocused = false
+            if applySpeech {
+                applySpeech = false
+                model.cancelSpeech()
+            }
+        }
         .onChange(of: voiceUI.speechTranscript) { _, transcript in
             guard applySpeech else { return }
             if voiceUI.isSpeechDraftUnrevised {
@@ -244,6 +274,7 @@ struct ComposerBar: View {
         }
         .onChange(of: voiceUI.speechFinalRevisionToken) { _, _ in
             guard applySpeech else { return }
+            speechRevision = voiceUI.speechFinalRevisionToken
             let target = voiceUI.speechTranscript
             let oldDraft = speechLiveDraftTail
             applySpeech = false
@@ -282,6 +313,10 @@ struct ComposerBar: View {
             absorbPendingQuoteText()
         }
         .onChange(of: text) { _, _ in
+            if trimmedSpeechText.isEmpty {
+                speechRevision = nil
+                morphTask?.cancel()
+            }
             persistCurrentDraft()
             if activeMentionQuery != nil {
                 Task { await loadMentionResourcesIfNeeded() }
@@ -663,7 +698,7 @@ struct ComposerBar: View {
 
     @ViewBuilder
     private var trailingButtons: some View {
-        if voiceUI.isPolishingSpeech {
+        if speechRevision == voiceUI.speechFinalRevisionToken && voiceUI.isPolishingSpeech && !trimmedSpeechText.isEmpty {
             ProgressView()
                 .controlSize(.mini)
                 .tint(palette.accent)
@@ -671,15 +706,14 @@ struct ComposerBar: View {
                 .background(palette.accentSoft, in: Circle())
                 .accessibilityLabel("正在精炼语音文字")
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
-        } else if let polished = voiceUI.polishedSpeechCandidate, !polished.isEmpty {
+        } else if let swap = speechSwap {
             Button {
-                applySpeech = false
-                let currentTail = text.hasPrefix(speechBase) ? String(text.dropFirst(speechBase.count)) : text
-                let basePrefix = text.hasPrefix(speechBase) ? speechBase : ""
-                model.clearPolishedSpeechCandidate()
-                runCharacterMorph(from: currentTail, to: polished, prefix: basePrefix)
+                morphTask?.cancel()
+                morphHighlightIndex = nil
+                morphDimmedSuffixCount = 0
+                text = swap.replacement
             } label: {
-                Image(systemName: "sparkles")
+                Image(systemName: swap.restore ? "arrow.uturn.backward" : "sparkles")
                     .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(palette.accent)
                     .frame(width: 36, height: 36)
@@ -687,7 +721,7 @@ struct ComposerBar: View {
                     .overlay(Circle().stroke(palette.accent.opacity(0.45), lineWidth: 0.8))
             }
             .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("替换为精炼后的语音文字")
+            .accessibilityLabel(swap.restore ? "还原语音原文" : "替换为精炼后的语音文字")
             .transition(.scale(scale: 0.85).combined(with: .opacity))
         }
 
@@ -847,7 +881,7 @@ struct ComposerBar: View {
     }
 
     private var canInterject: Bool {
-        session.isConnected && uploadCount == 0 && session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty || quotedText != nil)
+        session.isConnected && !session.isCompacting && uploadCount == 0 && session.isPrompting && (!trimmed.isEmpty || !attachments.isEmpty || quotedText != nil)
     }
 
     private func absorbPendingAttachments() {
@@ -936,6 +970,14 @@ struct ComposerBar: View {
         return 0
     }
 
+    private var trimmedSpeechText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var speechSwap: SpeechSwap? {
+        guard speechRevision == voiceUI.speechFinalRevisionToken else { return nil }
+        return SpeechSwap(text: text, prefix: speechBase, original: voiceUI.speechTranscript,
+                          polished: voiceUI.polishedSpeechCandidate)
+    }
+
     private func runCharacterMorph(from oldTail: String, to newTail: String, prefix: String) {
         morphTask?.cancel()
         morphTask = nil
@@ -977,6 +1019,7 @@ struct ComposerBar: View {
         if voiceUI.isRecording {
             model.stopSpeech()
         } else {
+            speechRevision = nil
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true
@@ -988,6 +1031,8 @@ struct ComposerBar: View {
         guard canSend else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
+        morphTask?.cancel()
+        speechRevision = nil
         model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
@@ -1004,6 +1049,8 @@ struct ComposerBar: View {
         guard canInterject else { return }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
+        morphTask?.cancel()
+        speechRevision = nil
         model.clearPolishedSpeechCandidate()
         let body = composePayloadWithQuote(trimmed)
         let files = attachments
@@ -1012,8 +1059,15 @@ struct ComposerBar: View {
         attachments = []
         speechBase = ""
         isInputFocused = false
-        model.clearDraft(forKey: draftKey)
-        Task { await session.sendFeedback(text: body, attachments: files) }
+        let key = draftKey
+        model.clearDraft(forKey: key)
+        Task {
+            let accepted = await session.sendFeedback(text: body, attachments: files)
+            guard !accepted, draftKey == key, text.isEmpty, attachments.isEmpty, quotedText == nil else { return }
+            text = body
+            attachments = files
+            persistCurrentDraft()
+        }
     }
 
     private func pasteClipboardImage() {

@@ -9,6 +9,8 @@ struct ToolPieceData: Identifiable, Equatable {
     let input: String?
     let output: String?
     let isError: Bool
+    let toolCallId: String?
+    let childSessionId: String?
 
     init(
         id: String,
@@ -17,8 +19,12 @@ struct ToolPieceData: Identifiable, Equatable {
         status: String,
         input: String?,
         output: String?,
-        isError: Bool
+        isError: Bool,
+        toolCallId: String? = nil,
+        childSessionId: String? = nil
     ) {
+        self.toolCallId = toolCallId
+        self.childSessionId = childSessionId
         self.id = id
         self.name = name
         self.kind = kind
@@ -101,10 +107,10 @@ struct TurnPiece: Identifiable {
 }
 
 func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPiece] {
-    var results: [String: (String?, Bool)] = [:]
+    var results: [String: (String?, Bool, String?)] = [:]
     for block in blocks {
-        if case .toolResult(let id, let output, let isError) = block, let id, !id.isEmpty {
-            results[id] = (output, isError)
+        if case .toolResult(let id, let output, let isError, let childId) = block, let id, !id.isEmpty {
+            results[id] = (output, isError, childId)
         }
     }
     var used = Set<String>()
@@ -130,7 +136,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
 
     for (index, block) in blocks.enumerated() {
         switch block {
-        case .toolUse(let id, let name, let input, let status):
+        case .toolUse(let id, let name, let input, let status, let childId):
             flushImages(index)
             if let planEntries = ToolPlanParser.parseEntries(toolName: name, input: input) {
                 flushTools(index)
@@ -161,9 +167,11 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
                 status: inferredStatus,
                 input: input,
                 output: matched?.0,
-                isError: isErr
+                isError: isErr,
+                toolCallId: id,
+                childSessionId: childId ?? matched?.2
             ))
-        case .toolResult(let id, let output, let isError):
+        case .toolResult(let id, let output, let isError, let childId):
             flushImages(index)
             let paired = id.map { used.contains($0) } ?? false
             if !paired {
@@ -173,7 +181,9 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
                     status: isError ? "failed" : "completed",
                     input: nil,
                     output: output,
-                    isError: isError
+                    isError: isError,
+                    toolCallId: id,
+                    childSessionId: childId
                 ))
             }
         case .text(let text):
@@ -331,19 +341,21 @@ struct TurnView: View {
     }
 
     private var assistantBody: some View {
-        let pieces = turnPieces(turn.blocks)
-        let split = Self.splitTurnPieces(pieces)
+        let sections = CompactionSection.split(turn.blocks)
+        let hasContent = sections.contains { !$0.blocks.isEmpty }
         return VStack(alignment: .leading, spacing: 10) {
-            if !split.steps.isEmpty {
-                TurnStepsCollapseGroup(
-                    steps: split.steps,
-                    isLive: false,
-                    latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
-                    durationMs: turn.durationMs
-                )
-            }
-            ForEach(split.finalOutputs) { piece in
-                pieceView(piece)
+            ForEach(sections) { section in
+                let split = Self.splitTurnPieces(turnPieces(section.blocks))
+                if !split.steps.isEmpty {
+                    TurnStepsCollapseGroup(
+                        steps: split.steps,
+                        isLive: false,
+                        latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
+                        durationMs: sections.count == 1 ? turn.durationMs : nil
+                    )
+                }
+                ForEach(split.finalOutputs) { piece in pieceView(piece) }
+                if let status = section.status { CompactionDivider(status: status) }
             }
             let changedFiles = ToolDiffParser.aggregateTurnDiffs(from: turn.blocks)
             if !changedFiles.isEmpty {
@@ -354,8 +366,8 @@ struct TurnView: View {
                     messageActions.onOpenCheckDetail?(check, checkTargetText, previousUserText)
                 }
             }
-            if !plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil {
-                assistantFooterRow(stepsEmpty: split.steps.isEmpty)
+            if hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
+                assistantFooterRow(stepsEmpty: Self.splitTurnPieces(turnPieces(turn.blocks)).steps.isEmpty)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1013,7 +1025,81 @@ struct TurnStepsCollapseGroup: View {
     }
 }
 
+struct LiveTurnSegment: Identifiable {
+    let id: String
+    var blocks: [LiveBlock] = []
+    var feedback: LiveFeedbackBubble?
+    var compactionStatus: String?
+
+    // Split before collapsing assistant steps so an interjection cannot move into a disclosure.
+    static func split(_ blocks: [LiveBlock]) -> [Self] {
+        var result: [Self] = []
+        var current = Self(id: "start")
+        for block in blocks {
+            if case .toolCall(let tool) = block.kind, ContextCompaction.matches(tool.title) {
+                current.compactionStatus = tool.isError ? "failed" : tool.status
+                result.append(current)
+                current = Self(id: "compact-" + block.id)
+            } else if case .steering(let item) = block.kind {
+                current.feedback = item
+                result.append(current)
+                current = Self(id: block.id)
+            } else {
+                current.blocks.append(block)
+            }
+        }
+        if !current.blocks.isEmpty || result.last?.compactionStatus == nil { result.append(current) }
+        return result
+    }
+}
+
 struct LiveTurnView: View {
+    let blocks: [LiveBlock]
+    let isPrompting: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(LiveTurnSegment.split(blocks)) { segment in
+                let active = segment.feedback == nil && segment.compactionStatus == nil
+                if !segment.blocks.isEmpty || active {
+                    LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active)
+                }
+                if let item = segment.feedback { SteeringBubble(item: item) }
+                if let status = segment.compactionStatus { CompactionDivider(status: status) }
+            }
+        }
+    }
+}
+
+private struct SteeringBubble: View {
+    @Environment(\.codegPalette) private var palette
+    let item: LiveFeedbackBubble
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Text("已插话")
+                .font(CodegTheme.micro.weight(.semibold))
+                .foregroundStyle(palette.accent)
+                .padding(.trailing, 4)
+            if item.images.count > 1 {
+                PhotoStackView(
+                    items: item.images.map {
+                        ImagePieceData(id: $0.id, data: nil, rawData: $0.data, mimeType: $0.mimeType, uri: nil)
+                    },
+                    alignment: .trailing
+                )
+            } else if let only = item.images.first {
+                BlockImage(rawData: only.data, mimeType: only.mimeType)
+            }
+            if !item.text.isEmpty {
+                UserBubble(text: item.text)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+private struct LiveAssistantSegment: View {
     @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
@@ -1068,6 +1154,8 @@ struct LiveTurnView: View {
 
         for (index, block) in blocks.enumerated() {
             switch block.kind {
+            case .steering:
+                break
             case .toolCall(let info):
                 if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
                     flush(index)
@@ -1080,7 +1168,9 @@ struct LiveTurnView: View {
                         status: info.status.isEmpty ? "in_progress" : info.status,
                         input: info.rawInput,
                         output: info.rawOutput ?? info.content,
-                        isError: info.isError
+                        isError: info.isError,
+                        toolCallId: info.id,
+                        childSessionId: info.childSessionId
                     ))
                 }
             case .text(let text):

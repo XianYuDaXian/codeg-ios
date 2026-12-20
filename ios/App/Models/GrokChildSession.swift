@@ -1,0 +1,107 @@
+import Foundation
+
+struct GrokChildMeta: Decodable {
+    let grokSubagentSession: GrokChildReference
+}
+
+struct GrokChildReference: Decodable {
+    let childSessionId: String
+    var id: String? { Self.clean(childSessionId) }
+
+    static func clean(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        let id = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? nil : id
+    }
+
+    static func isLaunch(_ input: [String: Any]?) -> Bool {
+        guard let input, input["variant"] as? String == "Task",
+              input["prompt"] is String, input["description"] is String,
+              input["run_in_background"] is Bool else { return false }
+        let id = input["task_id"]
+        return id == nil || id is NSNull || (id as? String) == ""
+    }
+
+    static func live(_ raw: [String: Any]) -> String? {
+        let meta = CodegJSONRead.object(raw["meta"])
+        return task(CodegJSONRead.object(meta["grokSubagentSession"]))
+    }
+
+    static func task(_ raw: [String: Any]) -> String? {
+        clean(raw["childSessionId"]) ?? clean(raw["child_session_id"])
+    }
+}
+
+struct GrokChildTranscript: Decodable {
+    let turns: [MessageTurn]
+}
+
+extension CodegClient {
+    func grokChildTranscript(sessionId: String) async throws -> GrokChildTranscript {
+        try await call("get_conversation", args: ["agentType": "grok", "conversationId": sessionId])
+    }
+}
+
+// Native session ids, database row ids and stoppable task ids are separate namespaces.
+struct GrokChildIndex {
+    private(set) var items: [SubagentItem] = []
+    private(set) var background: [AsyncTaskRecord] = []
+    private(set) var byTool: [String: String] = [:]
+
+    init(agents: [SubagentItem], tasks: [AsyncTaskRecord]) {
+        for task in tasks {
+            if let call = task.toolCallId, !call.isEmpty, let id = task.childSessionId {
+                byTool[call] = id
+            }
+        }
+        for agent in agents {
+            if case .inlineTool(let call) = agent.source, let id = agent.childSessionId {
+                byTool[call] = id
+            }
+        }
+        var positions: [String: Int] = [:]
+        for var agent in agents {
+            if case .inlineTool(let call) = agent.source { agent.childSessionId = byTool[call] }
+            if let id = agent.childSessionId {
+                if let index = positions[id] {
+                    if case .inlineTool = agent.source {
+                        agent.childConversationId = items[index].childConversationId
+                        items[index] = agent
+                    } else if let row = agent.childConversationId {
+                        items[index].childConversationId = row
+                    }
+                    continue
+                }
+                positions[id] = items.count
+            }
+            items.append(agent)
+        }
+        for task in tasks {
+            guard let id = task.childSessionId ?? task.toolCallId.flatMap({ byTool[$0] }) else {
+                background.append(task)
+                continue
+            }
+            let index = positions[id] ?? items.count
+            if index == items.count {
+                positions[id] = index
+                items.append(SubagentItem(
+                    id: "native-\(id)", source: .nativeSession(id),
+                    title: task.description.isEmpty ? task.name : task.description,
+                    agentName: task.currentAgent ?? "Grok", prompt: nil, status: task.state,
+                    thinkingText: "", outputText: "", toolCalls: [], childConversationId: nil,
+                    childSessionId: id
+                ))
+            }
+            // The launch tool can finish while its background child is still working.
+            items[index].status = task.state
+            items[index].stopTaskId = task.canStop && items[index].isRunning ? task.taskId : nil
+            if let output = task.summary ?? task.outputTail { items[index].outputText = output }
+        }
+    }
+}
+
+extension ChatSession {
+    var childIndex: GrokChildIndex { GrokChildIndex(agents: subagents, tasks: asyncTasks) }
+    var visibleSubagents: [SubagentItem] { agentType == "grok" ? childIndex.items : subagents }
+    var backgroundTasks: [AsyncTaskRecord] { agentType == "grok" ? childIndex.background : asyncTasks }
+}

@@ -560,7 +560,8 @@ struct GrokRewindSheet: View {
             }
             ForEach(runningTasks) { task in
                 HStack(spacing: 8) {
-                    Text(task.name.isEmpty ? task.taskId : task.name)
+                    let isChild = session.agentType == "grok" && (task.childSessionId != nil || task.toolCallId.flatMap { session.childIndex.byTool[$0] } != nil)
+                    Text((isChild ? "子会话 · " : "") + (task.name.isEmpty ? task.taskId : task.name))
                         .font(CodegTheme.caption)
                         .foregroundStyle(palette.text)
                         .lineLimit(1)

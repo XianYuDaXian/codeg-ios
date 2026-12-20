@@ -194,6 +194,7 @@ struct ChatView: View {
                 onOpenConversation: onOpenConversation,
                 scrollTargetTurnId: $scrollTargetTurnId
             )
+            .modifier(GrokChildHost(session: session))
         } else if unavailable {
             ContentUnavailableView(
                 "尚未连接服务器",
@@ -502,28 +503,6 @@ struct ChatContent: View {
                                     if !session.liveBlocks.isEmpty || session.isPrompting {
                                         LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
                                     }
-                                    ForEach(session.liveFeedbackItems) { item in
-                                        VStack(alignment: .trailing, spacing: 6) {
-                                            Text("已插话")
-                                                .font(CodegTheme.micro.weight(.semibold))
-                                                .foregroundStyle(palette.accent)
-                                                .padding(.trailing, 4)
-                                            if item.images.count > 1 {
-                                                PhotoStackView(
-                                                    items: item.images.map {
-                                                        ImagePieceData(id: $0.id, data: nil, rawData: $0.data, mimeType: $0.mimeType, uri: nil)
-                                                    },
-                                                    alignment: .trailing
-                                                )
-                                            } else if let only = item.images.first {
-                                                BlockImage(rawData: only.data, mimeType: only.mimeType)
-                                            }
-                                            if !item.text.isEmpty {
-                                                UserBubble(text: item.text)
-                                            }
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .trailing)
-                                    }
                                 }
                                 Color.clear
                                     .frame(height: 1)
@@ -612,9 +591,6 @@ struct ChatContent: View {
                         .onChange(of: session.liveBlocks) { _, _ in
                             if isNearBottom { scroll(proxy, animated: false) }
                         }
-                        .onChange(of: session.liveFeedbackItems.count) { _, _ in
-                            scroll(proxy, animated: true)
-                        }
                         .onChange(of: session.isPrompting) { _, _ in
                             if isNearBottom { scroll(proxy, animated: false) }
                         }
@@ -696,6 +672,21 @@ struct ChatContent: View {
         .background(palette.background)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
+        }
+        .overlay {
+            if session.isCompacting {
+                ZStack {
+                    palette.background.opacity(0.86).ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        ProgressView().tint(palette.accent)
+                        Text("正在压缩上下文…").font(.headline)
+                        Button("停止压缩", role: .destructive) { Task { await session.cancel() } }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .contentShape(Rectangle())
+                .accessibilityAddTraits(.isModal)
+            }
         }
         .sheet(item: $selectingTextItem) { item in
             TextSelectionToolSheet(
@@ -1012,6 +1003,8 @@ struct ChatContent: View {
                 onOpenModelConfig: onOpenModelConfig,
                 onOpenAsyncTasks: onOpenAsyncTasks
             )
+            .disabled(session.isCompacting)
+            ChatContextUsageBar(usage: session.contextUsage)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -1045,7 +1038,7 @@ private struct AuxPanelNavButton: View {
     var onOpen: (AuxiliaryPanelTab) -> Void
 
     private var hasRunningSubagent: Bool {
-        session.subagents.contains(where: \.isRunning)
+        session.visibleSubagents.contains(where: \.isRunning)
     }
 
     var body: some View {
@@ -1060,8 +1053,8 @@ private struct AuxPanelNavButton: View {
                     .frame(width: 36, height: 38)
                     .contentShape(Rectangle())
 
-                if !session.subagents.isEmpty {
-                    Text("\(session.subagents.count)")
+                if !session.visibleSubagents.isEmpty {
+                    Text("\(session.visibleSubagents.count)")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 4)
@@ -1172,7 +1165,7 @@ private struct LiveTurnStatsBar: View {
     var onTapTasks: () -> Void
 
     private var runningAsyncCount: Int {
-        session.asyncTasks.filter {
+        session.backgroundTasks.filter {
             let st = $0.state.lowercased()
             return st == "running" || st == "in_progress" || st == "queued"
         }.count
@@ -1202,10 +1195,9 @@ private struct LiveTurnStatsBar: View {
         let active = session.isPrompting || runningAsyncCount > 0
         if active {
             HStack(spacing: 10) {
-                if session.isPrompting {
-                    let startMs = session.turnStartedAtMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+                if session.isPrompting, let startMs = session.turnStartedAtMs {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let elapsedSec = max(0, Int(context.date.timeIntervalSince1970) - Int(startMs / 1000))
+                        let elapsedSec = max(0, Int(context.date.timeIntervalSince1970 - Double(startMs) / 1000))
                         HStack(spacing: 4) {
                             Image(systemName: "timer")
                                 .font(.system(size: 11, weight: .medium))

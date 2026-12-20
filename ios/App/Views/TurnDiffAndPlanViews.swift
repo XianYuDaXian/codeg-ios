@@ -151,14 +151,14 @@ enum ToolDiffParser {
     static func aggregateTurnDiffs(from blocks: [ContentBlock]) -> [ToolFileDiff] {
         var resultsById: [String: String] = [:]
         for b in blocks {
-            if case .toolResult(let id, let out, _) = b, let id, let out {
+            if case .toolResult(let id, let out, _, _) = b, let id, let out {
                 resultsById[id] = out
             }
         }
         var order: [String] = []
         var byPath: [String: (adds: Int, dels: Int, isNew: Bool, lines: [DiffLineItem])] = [:]
         for b in blocks {
-            guard case .toolUse(let id, let name, let input, _) = b else { continue }
+            guard case .toolUse(let id, let name, let input, _, _) = b else { continue }
             let out = id.flatMap { resultsById[$0] }
             guard let diff = parse(toolName: name, input: input, output: out) else { continue }
             let key = diff.path.replacingOccurrences(of: "\\", with: "/")
@@ -655,7 +655,8 @@ enum ToolStepClassifier {
         let parsedDiff = ToolDiffParser.parse(toolName: rawName, kind: tool.kind, input: tool.input, output: tool.output)
 
         // 1. Determine canonical kind (mirroring Web `inferLiveToolName` + `describeToolCall`)
-        let kind: ToolStepKind = classifyKind(
+        let isAgent = tool.childSessionId != nil || GrokChildReference.isLaunch(dict)
+        let kind: ToolStepKind = isAgent ? .agent : classifyKind(
             rawName: rawName,
             lowerName: lowerName,
             lowerKind: lowerKind,
@@ -1265,6 +1266,8 @@ struct ActivityToolRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            GrokChildToolLink(tool: tool)
 
             if expanded {
                 expandedBody(desc: desc)

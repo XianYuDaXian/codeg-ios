@@ -17,7 +17,9 @@ final class AudioEngine {
     private var socket: SpeechSocket?
     private var speechPhase: SpeechPhase = .idle
     private var fold = TranscriptFold()
-    private var sentAudio = false
+    private var replay = SpeechReplay()
+    private var recovery: Task<Void, Never>?
+    private var commitStarted = false
     private var finalSent = false
     private var acceptAudio = false
     private var resumeCaptureAfterInterruption = false
@@ -137,17 +139,74 @@ final class AudioEngine {
         speechServer = serverId
         speechPhase = .connecting
         fold = TranscriptFold()
-        sentAudio = false
+        commitStarted = false
         finalSent = false
         let socket = SpeechSocket(url: targetURL, token: socketToken)
-        self.socket = socket
-        socket.onEvent = { [weak self] event in
-            self?.onSpeech(event, generation: generation)
-        }
+        bind(socket, generation: generation)
         socket.open()
         Task { [weak self] in
             await self?.connectSpeech(socket, generation: generation, epoch: startedEpoch, id: id)
         }
+    }
+
+    private func bind(_ socket: SpeechSocket, generation: Int) {
+        self.socket = socket
+        socket.onEvent = { [weak self, weak socket] event in
+            guard let self, let socket, self.socket === socket else { return }
+            self.onSpeech(event, generation: generation)
+        }
+        socket.onDisconnect = { [weak self, weak socket] error in
+            guard let self, let socket, self.socket === socket, self.recovery == nil else { return }
+            self.recover(socket, error: error, generation: generation)
+        }
+    }
+
+    // turn_detection is off: replay only uncommitted PCM into a fresh session.
+    private func recover(_ failed: SpeechSocket, error: Error, generation: Int) {
+        guard socket === failed, speechGen == generation, !finalSent, recovery == nil else { return }
+        guard speechPhase == .streaming || speechPhase == .finishing,
+              !commitStarted, replay.canRetry, fold.accumulated.isEmpty else {
+            failSpeech(error.localizedDescription, generation: generation)
+            return
+        }
+        failed.close()
+        recovery = Task { [weak self] in
+            guard let self else { return }
+            var lastError = error
+            while self.speechGen == generation, !self.finalSent, self.replay.beginRetry() {
+                let fresh = failed.replacement()
+                self.bind(fresh, generation: generation)
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(self.replay.attempts) * 500_000_000)
+                    guard self.socket === fresh else { return }
+                    fresh.open()
+                    try await fresh.waitCreated(seconds: 5)
+                    try await fresh.send(AudioProtocol.sessionUpdateObject(sessionType: fresh.createdSessionType))
+                    try await fresh.waitUpdated(seconds: 5)
+                    var index = 0
+                    while self.socket === fresh, index < self.replay.chunks.count {
+                        try await fresh.send(AudioProtocol.appendObject(pcm: self.replay.chunks[index]))
+                        index += 1
+                    }
+                    guard self.socket === fresh, self.replay.complete, !fresh.isClosed else { break }
+                    self.recovery = nil
+                    return
+                } catch {
+                    fresh.close()
+                    lastError = error
+                }
+            }
+            guard self.speechGen == generation, !self.finalSent else { return }
+            self.failSpeech(lastError.localizedDescription, generation: generation)
+        }
+    }
+
+    private func resetReplay() {
+        recovery?.cancel()
+        recovery = nil
+        audioQueue?.cancel()
+        audioQueue = nil
+        replay = SpeechReplay()
     }
 
     private func connectSpeech(_ socket: SpeechSocket, generation: Int, epoch startedEpoch: Int, id: String) async {
@@ -166,6 +225,7 @@ final class AudioEngine {
             guard current(generation, startedEpoch) else { return }
             acceptAudio = true
             try await graph.startCaptureAsync()
+            guard current(generation, startedEpoch) else { return }
             speechPhase = .streaming
             drainAudio()
         } catch {
@@ -184,17 +244,17 @@ final class AudioEngine {
     }
 
     private func enqueueAudio(_ data: Data) {
+        replay.append(data)
+        guard recovery == nil, let socket else { return }
         let generation = speechGen
         let previous = audioQueue
         audioQueue = Task { [weak self] in
             await previous?.value
-            guard let self, self.speechGen == generation else { return }
-            guard self.speechPhase == .streaming || self.speechPhase == .finishing else { return }
+            guard let self, self.socket === socket, self.recovery == nil, !self.finalSent else { return }
             do {
-                try await self.socket?.send(AudioProtocol.appendObject(pcm: data))
-                self.sentAudio = true
+                try await socket.send(AudioProtocol.appendObject(pcm: data))
             } catch {
-                self.failSpeech(error.localizedDescription, generation: generation, code: "speech_failed")
+                self.recover(socket, error: error, generation: generation)
             }
         }
     }
@@ -207,42 +267,35 @@ final class AudioEngine {
         }
         guard speechPhase == .streaming else { return }
         speechPhase = .finishing
-        acceptAudio = false
         resumeCaptureAfterInterruption = false
         let generation = speechGen
         Task { [weak self] in
             guard let self else { return }
             let tail = await self.graph.stopCaptureAsync()
+            guard self.speechGen == generation, !self.finalSent else { return }
             self.drainAudio()
-            await self.commitSpeech(tail: tail, generation: generation)
+            self.acceptAudio = false
+            if let tail, !tail.isEmpty { self.enqueueAudio(tail) }
+            await self.audioQueue?.value
+            await self.recovery?.value
+            guard self.speechGen == generation, !self.finalSent, let socket = self.socket else { return }
+            if !self.replay.hasAudio {
+                self.finishSpeech(text: self.fold.accumulated, generation: generation)
+                return
+            }
+            self.commitStarted = true
+            do {
+                try await socket.send(AudioProtocol.commitObject())
+            } catch {
+                self.failSpeech(error.localizedDescription, generation: generation)
+                return
+            }
+            guard self.speechGen == generation, !self.finalSent else { return }
+            self.scheduleFinalTimeout(generation)
         }
     }
 
-    private func commitSpeech(tail: Data?, generation: Int) async {
-        let previous = audioQueue
-        let commit = Task { () throws -> Void in
-            await previous?.value
-            guard self.speechGen == generation, let socket = self.socket else { return }
-            if let tail, !tail.isEmpty {
-                try await socket.send(AudioProtocol.appendObject(pcm: tail))
-                self.sentAudio = true
-            }
-            if self.sentAudio {
-                try await socket.send(AudioProtocol.commitObject())
-            }
-        }
-        audioQueue = Task { _ = await commit.result }
-        do {
-            try await commit.value
-        } catch {
-            failSpeech(error.localizedDescription, generation: generation, code: "speech_failed")
-            return
-        }
-        guard speechGen == generation, speechPhase == .finishing else { return }
-        guard sentAudio else {
-            finishSpeech(text: fold.accumulated, generation: generation)
-            return
-        }
+    private func scheduleFinalTimeout(_ generation: Int) {
         commitTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             self?.timeoutFinal(generation)
@@ -283,6 +336,7 @@ final class AudioEngine {
         Task { [graph] in
             _ = await graph.stopCaptureAsync()
         }
+        resetReplay()
         socket?.close()
         socket = nil
         host?.noteSpeechFinal(text, requestId: id)
@@ -300,6 +354,7 @@ final class AudioEngine {
         Task { [graph] in
             _ = await graph.stopCaptureAsync()
         }
+        resetReplay()
         socket?.close()
         socket = nil
         speechID = nil
@@ -321,6 +376,7 @@ final class AudioEngine {
         Task { [graph] in
             _ = await graph.stopCaptureAsync()
         }
+        resetReplay()
         socket?.close()
         socket = nil
         fold = TranscriptFold()

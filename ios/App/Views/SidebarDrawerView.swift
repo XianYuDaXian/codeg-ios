@@ -47,7 +47,8 @@ struct SidebarDrawerView: View {
 
     // Cached derived lists (recomputed only when underlying data/filter changes — zero work during 120fps drag)
     @State private var cachedFolderNames: [Int: String] = [:]
-    @State private var cachedChatFolderIds: Set<Int> = []
+    @State private var cachedListing = ConversationListing([])
+    @State private var expandedConversations = Set<Int>()
     @State private var cachedProjectFolders: [FolderDetail] = []
     @State private var cachedByFolder: [Int: [DbConversationSummary]] = [:]
     @State private var cachedPinned: [DbConversationSummary] = []
@@ -55,7 +56,7 @@ struct SidebarDrawerView: View {
     @State private var cachedRecentGroups: [RecentGroup] = []
     @State private var cachedRecentTotal = 0
 
-    private let recentInitialLimit = 18
+    private let recentInitialLimit = 10
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -91,13 +92,14 @@ struct SidebarDrawerView: View {
         }
         .onAppear { rebuildCache() }
         .onChange(of: query) { _, next in
+            remoteSearchResults = nil
             rebuildCache()
             scheduleContentSearch(next)
         }
         .onChange(of: remoteSearchResults) { _, _ in rebuildCache() }
         .onChange(of: recentFilter) { _, _ in rebuildCache() }
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
-        .onChange(of: model.conversations) { _, _ in rebuildCache() }
+        .onChange(of: model.conversationSummaries) { _, _ in rebuildCache() }
         .onChange(of: model.folders) { _, _ in rebuildCache() }
         .alert("重命名会话", isPresented: Binding(
             get: { renamingConversation != nil },
@@ -254,7 +256,7 @@ struct SidebarDrawerView: View {
                         Section {
                             if pinnedExpanded {
                                 ForEach(cachedPinned) { conv in
-                                    conversationRow(conv, showFolderHint: true)
+                                    conversationBranch(conv, showFolderHint: true, byCreation: true)
                                 }
                             }
                         } header: {
@@ -315,7 +317,7 @@ struct SidebarDrawerView: View {
                                             .padding(.vertical, 6)
                                     } else {
                                         ForEach(convs) { conv in
-                                            conversationRow(conv, showFolderHint: false, leadingIndent: 12)
+                                            conversationBranch(conv, byCreation: true, leadingIndent: 12)
                                         }
                                     }
                                 }
@@ -336,7 +338,7 @@ struct SidebarDrawerView: View {
                                     .padding(.vertical, 8)
                             } else {
                                 ForEach(cachedChats) { conv in
-                                    conversationRow(conv, showFolderHint: false)
+                                    conversationBranch(conv)
                                 }
                             }
                         }
@@ -437,7 +439,7 @@ struct SidebarDrawerView: View {
                                 ForEach(cachedRecentGroups, id: \.id) { group in
                                     recentSubheader(group)
                                     ForEach(group.items) { conv in
-                                        conversationRow(conv, showFolderHint: false)
+                                        conversationBranch(conv)
                                     }
                                 }
                                 if !showAllRecent && query.isEmpty && cachedRecentTotal > recentInitialLimit {
@@ -756,9 +758,21 @@ struct SidebarDrawerView: View {
 
     // MARK: - Conversation Row (Web/Desktop Compact Style)
 
+    private func conversationBranch(
+        _ root: DbConversationSummary,
+        showFolderHint: Bool = false,
+        byCreation: Bool = false,
+        leadingIndent: CGFloat = 0
+    ) -> some View {
+        ConversationBranch(root: root, listing: cachedListing, expanded: $expandedConversations) { item in
+            conversationRow(item, showFolderHint: showFolderHint, byCreation: byCreation, leadingIndent: leadingIndent)
+        }
+    }
+
     private func conversationRow(
         _ conversation: DbConversationSummary,
         showFolderHint: Bool,
+        byCreation: Bool,
         leadingIndent: CGFloat = 0
     ) -> some View {
         let isSelected = selectedConversationId == conversation.id
@@ -819,7 +833,7 @@ struct SidebarDrawerView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(palette.destructive)
                 } else {
-                    Text(compactRelativeTime(conversation.updatedAt ?? conversation.createdAt))
+                    Text(compactRelativeTime(byCreation || conversation.parentId != nil ? conversation.createdAt : conversation.updatedAt ?? conversation.createdAt))
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.textTertiary)
                 }
@@ -1175,43 +1189,15 @@ struct SidebarDrawerView: View {
             }
         }
         cachedFolderNames = folderMap
-        cachedChatFolderIds = chatIds
-
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matchesQuery: (DbConversationSummary) -> Bool = { conv in
-            guard !needle.isEmpty else { return true }
-            let t = (conv.title ?? "").lowercased()
-            let a = conv.agentType.lowercased()
-            let fn = (folderMap[conv.folderId] ?? "").lowercased()
-            return t.contains(needle) || a.contains(needle) || fn.contains(needle)
+        let listing = model.listing(query: needle, folders: folderMap, hits: remoteSearchResults ?? [])
+        cachedListing = listing
+        cachedPinned = listing.pinned
+        func isChat(_ item: DbConversationSummary) -> Bool {
+            item.kind == "chat" || (item.kind == nil && chatIds.contains(item.folderId))
         }
-
-        let filteredAll: [DbConversationSummary]
-        if !needle.isEmpty, let remote = remoteSearchResults {
-            // Merge server full-text content hits (with `searchSnippet`) with instant local title/folder matches
-            var seenIds = Set<Int>()
-            var merged: [DbConversationSummary] = []
-            for item in remote {
-                if seenIds.insert(item.id).inserted {
-                    merged.append(item)
-                }
-            }
-            for item in model.conversations where matchesQuery(item) {
-                if seenIds.insert(item.id).inserted {
-                    merged.append(item)
-                }
-            }
-            filteredAll = merged
-        } else {
-            filteredAll = model.conversations.filter(matchesQuery)
-        }
-        cachedPinned = filteredAll.filter { $0.pinnedAt != nil }
-        cachedChats = filteredAll.filter { chatIds.contains($0.folderId) }
-
-        var byFolder: [Int: [DbConversationSummary]] = [:]
-        for conv in filteredAll where !chatIds.contains(conv.folderId) {
-            byFolder[conv.folderId, default: []].append(conv)
-        }
+        cachedChats = listing.recent.filter(isChat)
+        let byFolder = Dictionary(grouping: listing.projects.filter { !isChat($0) }, by: \.folderId)
         cachedByFolder = byFolder
 
         // Filter project folders when searching (keep folders whose name matches OR that have matching conversations)
@@ -1225,11 +1211,12 @@ struct SidebarDrawerView: View {
         }
 
         // Build Recent section (respecting recentFilter)
-        let recentPool = filteredAll.filter { conv in
+        let recentPool = listing.recent.filter { conv in
+            guard isChat(conv) || folderMap[conv.folderId] != nil else { return false }
             switch recentFilter {
             case .all: return true
-            case .chats: return chatIds.contains(conv.folderId)
-            case .folders: return !chatIds.contains(conv.folderId)
+            case .chats: return isChat(conv)
+            case .folders: return !isChat(conv)
             }
         }
         cachedRecentTotal = recentPool.count
@@ -1245,22 +1232,28 @@ struct SidebarDrawerView: View {
         var today: [DbConversationSummary] = []
         var yesterday: [DbConversationSummary] = []
         var week: [DbConversationSummary] = []
+        var month: [DbConversationSummary] = []
         var earlier: [DbConversationSummary] = []
 
         let cal = Calendar.current
-        let now = Date()
+        let todayStart = cal.startOfDay(for: Date())
+        let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+        let weekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? yesterdayStart
+        let monthStart = cal.date(byAdding: .day, value: -29, to: todayStart) ?? weekStart
         for conv in limitedRecent {
             if conv.status == "in_progress" {
                 running.append(conv)
                 continue
             }
             if let date = ChineseTime.parseDate(conv.updatedAt ?? conv.createdAt) {
-                if cal.isDateInToday(date) {
+                if date >= todayStart {
                     today.append(conv)
-                } else if cal.isDateInYesterday(date) {
+                } else if date >= yesterdayStart {
                     yesterday.append(conv)
-                } else if now.timeIntervalSince(date) < 7 * 86_400 {
+                } else if date >= weekStart {
                     week.append(conv)
+                } else if date >= monthStart {
+                    month.append(conv)
                 } else {
                     earlier.append(conv)
                 }
@@ -1281,6 +1274,9 @@ struct SidebarDrawerView: View {
         }
         if !week.isEmpty {
             groups.append(RecentGroup(id: "week", title: "近 7 天", icon: "clock", items: week))
+        }
+        if !month.isEmpty {
+            groups.append(RecentGroup(id: "month", title: "近 30 天", icon: "calendar", items: month))
         }
         if !earlier.isEmpty {
             groups.append(RecentGroup(id: "earlier", title: "更早", icon: "archivebox", items: earlier))

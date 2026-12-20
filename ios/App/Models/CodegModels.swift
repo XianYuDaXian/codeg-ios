@@ -57,12 +57,13 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let createdAt: String?
     let updatedAt: String?
     let pinnedAt: String?
+    let source: String?
     let parentId: Int?
     let searchSnippet: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, folderId, title, agentType, status, kind, model, gitBranch
-        case externalId, messageCount, createdAt, updatedAt, pinnedAt, parentId, searchSnippet
+        case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, searchSnippet
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +81,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
         updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
         pinnedAt = try container.decodeIfPresent(String.self, forKey: .pinnedAt)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
         parentId = try container.decodeIfPresent(Int.self, forKey: .parentId)
         searchSnippet = try container.decodeIfPresent(String.self, forKey: .searchSnippet)
     }
@@ -183,8 +185,8 @@ struct PlanEntry: Decodable, Equatable {
 enum ContentBlock: Equatable, Decodable {
     case text(String)
     case thinking(String)
-    case toolUse(id: String?, name: String, inputPreview: String?, status: String?)
-    case toolResult(id: String?, outputPreview: String?, isError: Bool)
+    case toolUse(id: String?, name: String, inputPreview: String?, status: String?, childSessionId: String? = nil)
+    case toolResult(id: String?, outputPreview: String?, isError: Bool, childSessionId: String? = nil)
     case image(data: String?, mimeType: String?, uri: String?)
     case turnError(String)
     case plan([PlanEntry])
@@ -195,6 +197,7 @@ enum ContentBlock: Equatable, Decodable {
         case text
         case toolUseId
         case toolName
+        case meta, agentStats
         case inputPreview
         case status
         case outputPreview
@@ -217,15 +220,18 @@ enum ContentBlock: Equatable, Decodable {
         case "tool_use":
             self = .toolUse(
                 id: Self.optional(container, .toolUseId),
-                name: Self.optional(container, .toolName) ?? "",
+                name: (try? container.decode(CompactionMarker.self, forKey: .meta))?.marked == true
+                    ? "context_compaction" : (Self.optional(container, .toolName) ?? ""),
                 inputPreview: Self.optional(container, .inputPreview),
-                status: Self.optional(container, .status)
+                status: Self.optional(container, .status),
+                childSessionId: (try? container.decode(GrokChildMeta.self, forKey: .meta))?.grokSubagentSession.id
             )
         case "tool_result":
             self = .toolResult(
                 id: Self.optional(container, .toolUseId),
                 outputPreview: Self.optional(container, .outputPreview),
-                isError: Self.optional(container, .isError) ?? false
+                isError: Self.optional(container, .isError) ?? false,
+                childSessionId: (try? container.decode(GrokChildReference.self, forKey: .agentStats))?.id
             )
         case "image":
             self = .image(
@@ -482,6 +488,7 @@ struct ToolCallInfo: Identifiable, Equatable {
     var content: String?
     var rawInput: String?
     var rawOutput: String?
+    var childSessionId: String?
     var isError: Bool
 
     init(
@@ -492,7 +499,8 @@ struct ToolCallInfo: Identifiable, Equatable {
         content: String? = nil,
         rawInput: String? = nil,
         rawOutput: String? = nil,
-        isError: Bool = false
+        isError: Bool = false,
+        childSessionId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -501,12 +509,14 @@ struct ToolCallInfo: Identifiable, Equatable {
         self.content = content
         self.rawInput = rawInput
         self.rawOutput = rawOutput
+        self.childSessionId = childSessionId
         self.isError = isError
     }
 }
 
 struct LiveBlock: Identifiable, Equatable {
     enum Kind: Equatable {
+        case steering(LiveFeedbackBubble)
         case text(String)
         case thinking(String)
         case toolCall(ToolCallInfo)
@@ -525,6 +535,11 @@ enum PendingUserBlock: Equatable {
 struct PendingUserMessage: Equatable {
     let messageId: String
     let blocks: [PendingUserBlock]
+
+    func isInterjection(promptId: String?, hasLiveOutput: Bool, isPrompting: Bool) -> Bool {
+        guard !messageId.isEmpty, messageId != promptId else { return false }
+        return hasLiveOutput || (isPrompting && promptId != nil)
+    }
 }
 
 struct LiveSnapshotState: Equatable {
@@ -635,6 +650,7 @@ struct SubagentItem: Identifiable, Equatable {
     enum Source: Equatable {
         case inlineTool(toolCallId: String)
         case childConversation(conversationId: Int)
+        case nativeSession(String)
     }
 
     let id: String
@@ -647,9 +663,11 @@ struct SubagentItem: Identifiable, Equatable {
     var outputText: String
     var toolCalls: [ToolCallInfo]
     var childConversationId: Int?
+    var childSessionId: String? = nil
+    var stopTaskId: String? = nil
 
     var isRunning: Bool {
-        status == "running" || status == "in_progress" || status == "pending"
+        status == "running" || status == "in_progress" || status == "pending" || status == "queued"
     }
 }
 
@@ -1173,6 +1191,16 @@ struct ConversationTagInfo: Decodable, Equatable, Identifiable {
 }
 
 struct GrokInteractionResult: Decodable, Equatable, Identifiable {
+    static func interjectCommand(text: String, blocks: [[String: Any]]?) -> [String: Any] {
+        var command: [String: Any] = ["kind": "interject", "text": text]
+        if let blocks, !blocks.isEmpty { command["blocks"] = blocks }
+        return command
+    }
+
+    var isAcceptedInterjection: Bool {
+        kind == "interject" && ["queued", "submitted", "delivered", "completed"].contains(status)
+    }
+
     let id: String
     let kind: String
     let status: String
