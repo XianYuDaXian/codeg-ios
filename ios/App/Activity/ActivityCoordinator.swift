@@ -28,6 +28,7 @@ final class ActivityCoordinator {
     private var isDeviceLocked = false
 
     var onActiveCountChanged: ((Int) -> Void)?
+    var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool) -> Void)?
 
     func setVisibleSessionId(_ sessionId: String?) {
         visibleSessionId = sessionId
@@ -272,11 +273,14 @@ final class ActivityCoordinator {
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
-        let isViewingThisInForeground = UIApplication.shared.applicationState == .active
+        let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
+        let isViewingThisInForeground = isAppForeground
             && (visibleSessionId?.isEmpty == false)
             && visibleSessionId == enriched.sessionId
         let wantsAlert = stateChanged && shouldAnnounce(source, previous: previous, update: enriched) && !isViewingThisInForeground
-        let alertConfig: AlertConfiguration? = wantsAlert ? Self.alertConfiguration(for: enriched) : nil
+        // When the App is actively in foreground, never pop Dynamic Island AlertConfiguration or system notification;
+        // deliver via the in-app bottom slide-up banner instead (matching Web/Desktop).
+        let alertConfig: AlertConfiguration? = (wantsAlert && !isAppForeground) ? Self.alertConfiguration(for: enriched) : nil
 
         // Cancel any pending terminal auto-dismiss if the same session resumes running
         if !CodegActivityState.isTerminal(enriched.state) {
@@ -286,17 +290,24 @@ final class ActivityCoordinator {
         var deliveredViaLiveActivity = false
         if CodegActivityState.isTerminal(enriched.state) {
             if let activity = activities[key] {
-                // Keep the Live Activity interactive for 5 minutes AND pop the Dynamic Island via AlertConfiguration
-                await activity.update(content, alertConfiguration: alertConfig)
-                deliveredViaLiveActivity = true
-                deferredEndTasks[key]?.cancel()
-                deferredEndTasks[key] = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 300_000_000_000)
-                    guard !Task.isCancelled, let self, self.generation == gen else { return }
-                    guard let current = self.activities[key],
-                          CodegActivityState.isTerminal(current.content.state.activityState) else { return }
-                    self.activities.removeValue(forKey: key)
-                    await current.end(current.content, dismissalPolicy: .immediate)
+                if isAppForeground {
+                    // End quietly in foreground without popping the Dynamic Island
+                    activities.removeValue(forKey: key)
+                    deferredEndTasks.removeValue(forKey: key)?.cancel()
+                    await activity.end(content, dismissalPolicy: .immediate)
+                } else {
+                    // Keep the Live Activity interactive for 5 minutes AND pop the Dynamic Island via AlertConfiguration
+                    await activity.update(content, alertConfiguration: alertConfig)
+                    deliveredViaLiveActivity = true
+                    deferredEndTasks[key]?.cancel()
+                    deferredEndTasks[key] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 300_000_000_000)
+                        guard !Task.isCancelled, let self, self.generation == gen else { return }
+                        guard let current = self.activities[key],
+                              CodegActivityState.isTerminal(current.content.state.activityState) else { return }
+                        self.activities.removeValue(forKey: key)
+                        await current.end(current.content, dismissalPolicy: .immediate)
+                    }
                 }
             }
         } else if let activity = activities[key] {
@@ -327,6 +338,26 @@ final class ActivityCoordinator {
 
         notifyActiveCount()
         guard generation == gen, wantsAlert else {
+            return
+        }
+        if isAppForeground {
+            let bannerTitle = enriched.sessionTitle.isEmpty || enriched.sessionTitle == "Codeg"
+                ? (enriched.agentName.isEmpty ? "Codeg" : enriched.agentName)
+                : enriched.sessionTitle
+            let bannerBody: String
+            if let pending = enriched.pendingActionTitle, !pending.isEmpty {
+                bannerBody = "等待确认：\(CodegPlainText.cleanSummary(pending, maxChars: 90))"
+            } else if !enriched.summaryText.isEmpty {
+                bannerBody = "\(CodegActivityState.title(for: enriched.state)) · \(CodegPlainText.cleanSummary(enriched.summaryText, maxChars: 90))"
+            } else {
+                bannerBody = CodegActivityState.title(for: enriched.state)
+            }
+            onForegroundBanner?(
+                enriched.sessionId,
+                bannerTitle,
+                bannerBody,
+                enriched.state == CodegActivityState.failed
+            )
             return
         }
         // Prefer Dynamic Island / Live Activity alert when unlocked; only post a system

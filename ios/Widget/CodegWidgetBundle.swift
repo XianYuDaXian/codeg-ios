@@ -40,18 +40,16 @@ struct CodegLiveActivityWidget: Widget {
 
                 DynamicIslandExpandedRegion(.trailing) {
                     HStack(spacing: 6) {
-                        if !state.agentName.isEmpty {
-                            Text(state.agentName)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.76))
+                        let badge = shortAgentLabel(state.agentName)
+                        if !badge.isEmpty {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.82))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
-                                .frame(maxWidth: 74, alignment: .leading)
-                                .clipped()
-                                .mask(trailingFadeMask)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(.white.opacity(0.11), in: Capsule())
+                                .background(.white.opacity(0.12), in: Capsule())
                         }
                         if isLive(state.activityState) && !context.isStale {
                             Text(timerStartDate(timerOrigin), style: .timer)
@@ -70,7 +68,7 @@ struct CodegLiveActivityWidget: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(phaseHeadline(context: context))
                                 .font(.caption2.weight(.semibold))
@@ -84,10 +82,12 @@ struct CodegLiveActivityWidget: Widget {
                             if !bodyText.isEmpty {
                                 Text(bodyText)
                                     .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.88))
-                                    .lineLimit(2)
+                                    .foregroundStyle(.white.opacity(0.86))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .mask(bottomTrailingFadeMask)
+                                    .clipped()
+                                    .mask(trailingFadeMask)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -153,7 +153,7 @@ struct CodegLiveActivityWidget: Widget {
         let state = context.state
         let attrs = context.attributes
 
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if state.activityState == CodegActivityState.waiting,
                let cid = state.connectionId,
                let reqId = state.pendingRequestId,
@@ -172,9 +172,9 @@ struct CodegLiveActivityWidget: Widget {
                             .lineLimit(1)
                     }
                     .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 32)
+                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
                     .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -192,72 +192,74 @@ struct CodegLiveActivityWidget: Widget {
                                 .font(.caption.weight(.semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
                         .background(.white.opacity(0.16), in: Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             } else if state.activityState == CodegActivityState.running {
-                if let cid = state.connectionId, !cid.isEmpty {
-                    Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid)) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("停止")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(Color.red.opacity(0.2), in: Capsule())
+                let cancelToken = (state.connectionId?.isEmpty == false) ? state.connectionId! : attrs.sessionId
+                Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cancelToken)) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("停止")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
+                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                    .background(Color.red.opacity(0.22), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                voiceActionButton(context: context)
+                .buttonStyle(.plain)
+
+                voiceJumpLink(context: context, label: "语音")
             } else {
-                voiceActionButton(context: context, fullWidth: true)
+                voiceJumpLink(context: context, label: "语音回复")
             }
         }
-        .frame(height: 32)
+        .frame(height: 36)
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Single direct voice-mode pill button (no keyboard jump button).
-    /// Tapping starts or stops background voice capture straight from the Dynamic Island.
-    private func voiceActionButton(
+    /// Symmetric pill Link that opens the App straight into the target conversation/assistant and auto-starts voice recording.
+    @ViewBuilder
+    private func voiceJumpLink(
         context: ActivityViewContext<CodegActivityAttributes>,
-        fullWidth: Bool = false
+        label: String
     ) -> some View {
-        let state = context.state
-        let attrs = context.attributes
-        let cid = state.connectionId ?? ""
-        return Button(intent: CodegQuickVoiceToggleIntent(
-            serverId: attrs.serverId,
-            sessionId: attrs.sessionId,
-            connectionId: cid
-        )) {
-            HStack(spacing: 6) {
-                Image(systemName: state.isRecordingVoice ? "stop.fill" : "mic.fill")
-                    .font(.system(size: state.isRecordingVoice ? 11.5 : 13.5, weight: .semibold))
-                Text(state.isRecordingVoice ? "停止并发送" : "语音指令")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
+        if let dest = link(for: context, action: "voice") {
+            Link(destination: dest) {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                .background(Color.white.opacity(0.16), in: Capsule())
+                .contentShape(Capsule())
             }
-            .foregroundStyle(state.isRecordingVoice ? Color(red: 1.0, green: 0.34, blue: 0.32) : .white)
-            .frame(maxWidth: fullWidth ? .infinity : nil)
-            .frame(minWidth: fullWidth ? nil : 108)
-            .frame(height: 32)
-            .padding(.horizontal, fullWidth ? 12 : 14)
-            .background(
-                Capsule().fill(state.isRecordingVoice ? Color.red.opacity(0.26) : Color.white.opacity(0.16))
-            )
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: !fullWidth, vertical: true)
+    }
+
+    private func shortAgentLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if lower.contains("antigravity") || lower.contains("anti gravity") { return "AGY" }
+        if lower.contains("claude") { return "Claude" }
+        if lower.contains("codex") { return "Codex" }
+        if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("grok") { return "Grok" }
+        if lower.contains("个人助手") || lower.contains("personal") { return "助手" }
+        return trimmed.count <= 8 ? trimmed : String(trimmed.prefix(7)) + "…"
     }
 
     private func link(
@@ -340,7 +342,9 @@ private struct CodegLockScreenView: View {
                     )
                 Spacer(minLength: 4)
                 if !state.agentName.isEmpty {
-                    Text(state.agentName)
+                    let lower = state.agentName.lowercased()
+                    let short = (lower.contains("antigravity") || lower.contains("anti gravity")) ? "AGY" : state.agentName
+                    Text(short)
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)

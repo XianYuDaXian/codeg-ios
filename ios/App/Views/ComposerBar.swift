@@ -844,8 +844,12 @@ struct ComposerBar: View {
         if action == "compose" {
             isInputFocused = true
         } else if action == "voice" {
-            if model.isSpeechInputAvailable && !voiceUI.isRecording {
-                toggleMic()
+            Task { @MainActor in
+                // Brief yield so iOS foreground audio session activation succeeds reliably on Dynamic Island jump.
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                if model.isSpeechInputAvailable && !voiceUI.isRecording {
+                    toggleMic()
+                }
             }
         }
     }

@@ -15,47 +15,73 @@ struct PersonalAgentAvatarView: View {
     var isWorking: Bool = false
 
     private var accentTint: Color {
-        switch (avatar.color ?? "").lowercased() {
-        case "amber", "orange", "gold": return Color(red: 0.96, green: 0.65, blue: 0.24)
-        case "emerald", "green", "mint": return Color(red: 0.26, green: 0.78, blue: 0.56)
-        case "sky", "blue", "cyan": return Color(red: 0.30, green: 0.62, blue: 0.98)
-        case "violet", "purple", "indigo": return Color(red: 0.64, green: 0.48, blue: 0.96)
-        case "rose", "pink", "red": return Color(red: 0.94, green: 0.42, blue: 0.52)
-        default: return Color(white: 0.90)
+        PABotAvatarCatalog.color(for: avatar.color)
+    }
+
+    private var decodedImage: UIImage? {
+        guard avatar.kind == "image", let raw = avatar.dataUrl, !raw.isEmpty else { return nil }
+        let b64: String
+        if let comma = raw.firstIndex(of: ",") {
+            b64 = String(raw[raw.index(after: comma)...])
+        } else {
+            b64 = raw
         }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return UIImage(data: data)
     }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [accentTint.opacity(0.95), accentTint.opacity(0.72)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: size, height: size)
-
-                if avatar.kind == "emoji", let emoji = avatar.emoji, !emoji.isEmpty {
-                    Text(emoji)
-                        .font(.system(size: size * 0.54))
+                if let img = decodedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.6))
                 } else {
-                    // Expressive dark face inside luminous rim (matching Web/Desktop Personal Agent emblem)
                     Circle()
-                        .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(width: size * 0.76, height: size * 0.76)
+                        .fill(
+                            LinearGradient(
+                                colors: [accentTint.opacity(0.95), accentTint.opacity(0.72)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: size, height: size)
 
-                    HStack(spacing: size * 0.14) {
-                        Capsule()
-                            .fill(.white)
-                            .frame(width: max(2.2, size * 0.10), height: isWorking ? max(3, size * 0.14) : max(4.5, size * 0.22))
-                        Capsule()
-                            .fill(.white)
-                            .frame(width: max(2.2, size * 0.10), height: isWorking ? max(3, size * 0.14) : max(4.5, size * 0.22))
+                    if avatar.kind == "emoji", let emoji = avatar.emoji, !emoji.isEmpty {
+                        Text(emoji)
+                            .font(.system(size: size * 0.54))
+                    } else if avatar.kind == "monogram" {
+                        let letter = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+                        Text(letter.isEmpty ? "助" : letter)
+                            .font(.system(size: size * 0.46, weight: .bold))
+                            .foregroundStyle(.white)
+                    } else if let shapeSymbol = PABotAvatarCatalog.symbol(for: avatar.shape) {
+                        Circle()
+                            .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .frame(width: size * 0.78, height: size * 0.78)
+                        Image(systemName: shapeSymbol)
+                            .font(.system(size: size * 0.38, weight: .semibold))
+                            .foregroundStyle(accentTint)
+                    } else {
+                        // Expressive dark face inside luminous rim (primary ring emblem)
+                        Circle()
+                            .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .frame(width: size * 0.76, height: size * 0.76)
+
+                        HStack(spacing: size * 0.14) {
+                            Capsule()
+                                .fill(.white)
+                                .frame(width: max(2.2, size * 0.10), height: isWorking ? max(3, size * 0.14) : max(4.5, size * 0.22))
+                            Capsule()
+                                .fill(.white)
+                                .frame(width: max(2.2, size * 0.10), height: isWorking ? max(3, size * 0.14) : max(4.5, size * 0.22))
+                        }
+                        .offset(y: -size * 0.03)
                     }
-                    .offset(y: -size * 0.03)
                 }
             }
             .shadow(color: isWorking ? palette.accent.opacity(0.45) : .black.opacity(0.22), radius: isWorking ? 5 : 2, y: 1)
@@ -94,12 +120,21 @@ final class PersonalAgentSession: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     var onBotsChanged: (() -> Void)?
+    var onActivity: ((ActivitySignal) -> Void)?
 
     private var cursor: PATimelineCursor?
     private var socket: CodegEventSocket?
     private var keepaliveTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var stopped = false
+    private var wasTurnActive = false
+    private var activeTurnStartedAtMs: Int64?
+    private var lastLiveSummaryText: String = ""
+
+    var activitySessionId: String {
+        if isPrimary { return "pa:0" }
+        return "pa:\(resolvedBotId ?? botId ?? 0)"
+    }
 
     var resolvedBotId: Int? {
         botId ?? snapshot?.agent?.id
@@ -365,6 +400,7 @@ final class PersonalAgentSession: ObservableObject {
             if snapshot?.status.turn == nil {
                 Task { await refreshSnapshotOnly() }
             }
+            emitRunningActivity()
         case "timeline":
             if let rawRows = payload["rows"] as? [[String: Any]],
                let data = try? JSONSerialization.data(withJSONObject: rawRows),
@@ -415,6 +451,7 @@ final class PersonalAgentSession: ObservableObject {
     }
 
     private func applySnapshot(_ snap: PersonalAgentSnapshot) {
+        let prevActive = wasTurnActive
         snapshot = snap
         if let live = snap.status.liveReply {
             liveReplyRowId = live.rowId
@@ -436,6 +473,70 @@ final class PersonalAgentSession: ObservableObject {
             liveReplyText = ""
             liveActivityText = ""
         }
+
+        let nowActive = snap.status.turn != nil
+        wasTurnActive = nowActive
+        if nowActive {
+            if let startedIso = snap.status.turn?.startedAt, let d = ChineseTime.parseDate(startedIso) {
+                activeTurnStartedAtMs = Int64(d.timeIntervalSince1970 * 1000)
+            } else if activeTurnStartedAtMs == nil {
+                activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            }
+            emitRunningActivity(force: !prevActive)
+        } else if prevActive {
+            let lastReply = rows.last(where: { $0.kind == "reply" && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.body ?? lastLiveSummaryText
+            let summary = CodegPlainText.cleanSummary(lastReply, maxChars: 96)
+            let isErr = (snap.status.lastError?.isEmpty == false)
+            onActivity?(ActivitySignal(
+                sessionId: activitySessionId,
+                turnId: "pa-done-\(Int(Date().timeIntervalSince1970))",
+                state: isErr ? CodegActivityState.failed : CodegActivityState.completed,
+                sessionTitle: displayName,
+                agentName: "个人助手",
+                phaseLabel: isErr ? "执行异常" : "回复已完成",
+                summaryText: summary.isEmpty ? "\(displayName) 已回复" : summary,
+                pendingActionTitle: nil,
+                pendingRequestId: nil,
+                pendingAllowOptionId: nil,
+                pendingDenyOptionId: nil,
+                connectionId: activitySessionId,
+                startedAtMs: activeTurnStartedAtMs,
+                forceRefresh: true
+            ))
+            activeTurnStartedAtMs = nil
+            lastLiveSummaryText = ""
+        }
+    }
+
+    private func emitRunningActivity(force: Bool = false) {
+        let excerpt: String = {
+            let trimmed = liveReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                lastLiveSummaryText = trimmed
+                let lines = trimmed.components(separatedBy: .newlines)
+                    .map { CodegPlainText.cleanSummary($0, maxChars: 120) }
+                    .filter { !$0.isEmpty }
+                let latest = lines.last ?? trimmed
+                return latest.count <= 48 ? latest : String(latest.prefix(48))
+            }
+            return liveActivityText.isEmpty ? "正在处理你的消息…" : liveActivityText
+        }()
+        onActivity?(ActivitySignal(
+            sessionId: activitySessionId,
+            turnId: "pa-turn-\(activeTurnStartedAtMs ?? 0)",
+            state: CodegActivityState.running,
+            sessionTitle: displayName,
+            agentName: "个人助手",
+            phaseLabel: liveActivityText.isEmpty ? "正在回复" : liveActivityText,
+            summaryText: excerpt,
+            pendingActionTitle: nil,
+            pendingRequestId: nil,
+            pendingAllowOptionId: nil,
+            pendingDenyOptionId: nil,
+            connectionId: activitySessionId,
+            startedAtMs: activeTurnStartedAtMs,
+            forceRefresh: force
+        ))
     }
 
     private static func localizedStepKind(_ kind: String) -> String {
@@ -635,6 +736,9 @@ struct PersonalAgentView: View {
         )
         created.onBotsChanged = { [weak model] in
             Task { await model?.refreshPersonalBots() }
+        }
+        created.onActivity = { [weak model] signal in
+            model?.emitPersonalAgentActivity(signal)
         }
         session = created
         await created.start()
@@ -1756,18 +1860,11 @@ private struct PATimelineRowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 if !effectiveBody.isEmpty {
                     MarkdownText(effectiveBody)
-                } else if isStreamingThisRow {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini).tint(palette.accent)
-                        Text("正在思考并组织回复…")
-                            .font(CodegTheme.caption)
-                            .foregroundStyle(palette.textSecondary)
-                    }
                 }
                 if isStreamingThisRow {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini).tint(palette.accent)
-                        Text("正在回复…")
+                        Text(effectiveBody.isEmpty ? "正在思考并组织回复…" : "正在回复…")
                             .font(CodegTheme.micro)
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
@@ -2393,6 +2490,12 @@ private struct PersonalAgentComposerBar: View {
             text = text.isEmpty ? insertion : (text + "\n" + insertion)
             isFocused = true
         }
+        .onAppear {
+            handlePendingPAAction()
+        }
+        .onChange(of: model.pendingComposerAction) { _, _ in
+            handlePendingPAAction()
+        }
         .sheet(isPresented: $showAttachSheet) {
             AttachmentPickerSheet(
                 workspacePath: session.snapshot?.agent?.workdir,
@@ -2506,6 +2609,20 @@ private struct PersonalAgentComposerBar: View {
                 text = prefix + newTail
                 morphDimmedSuffixCount = 0
                 morphHighlightIndex = nil
+            }
+        }
+    }
+
+    private func handlePendingPAAction() {
+        guard let action = model.consumePendingComposerAction() else { return }
+        if action == "compose" {
+            isFocused = true
+        } else if action == "voice" {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                if model.isSpeechInputAvailable && !voiceUI.isRecording {
+                    toggleSpeech()
+                }
             }
         }
     }
@@ -2639,229 +2756,7 @@ private struct PersonalAgentComposerBar: View {
     }
 }
 
-// MARK: - New Personal Bot Sheet
-
-struct NewPersonalBotSheet: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.codegPalette) private var palette
-    @Environment(\.dismiss) private var dismiss
-
-    var onCreated: (Int?) -> Void
-
-    @State private var name = ""
-    @State private var persona = ""
-    @State private var useSameAsBrain = true
-    @State private var customAgentType = "grok"
-    @State private var creating = false
-    @State private var error: String?
-
-    private var enabledAgents: [AcpAgentInfo] {
-        model.agents.filter(\.enabled).sorted { $0.sortOrder < $1.sortOrder }
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    heroHeader
-                    formFields
-                    if let error {
-                        Text(error)
-                            .font(CodegTheme.caption)
-                            .foregroundStyle(palette.destructive)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    createButton
-                }
-                .padding(16)
-            }
-            .background(palette.sheetBackground.ignoresSafeArea())
-            .navigationTitle("新建个人助手")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private var heroHeader: some View {
-        VStack(spacing: 10) {
-            PersonalAgentAvatarView(
-                avatar: PABotAvatar(kind: "face", color: "sky"),
-                name: name.isEmpty ? "新助手" : name,
-                isPrimary: false,
-                size: 64
-            )
-            Text("创建专属个人助手")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(palette.text)
-            Text("每个助手拥有独立的工作区、记忆、例程与对话时间线，随时发话、后台静默处理。")
-                .font(CodegTheme.caption)
-                .foregroundStyle(palette.textSecondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(.top, 8)
-    }
-
-    private var formFields: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            fieldSection("助手名称") {
-                TextField("例如：代码审查助手、日报助手", text: $name)
-                    .font(.system(size: 15))
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 12)
-                    .frame(height: 44)
-                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-            }
-
-            fieldSection("职责 / 人设描述（可选）") {
-                TextEditor(text: $persona)
-                    .font(.system(size: 14))
-                    .foregroundStyle(palette.text)
-                    .scrollContentBackground(.hidden)
-                    .frame(minHeight: 88)
-                    .padding(10)
-                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-            }
-
-            fieldSection("执行引擎") {
-                engineSelector
-            }
-        }
-    }
-
-    private var engineSelector: some View {
-        VStack(spacing: 8) {
-            engineOption(
-                title: "与主助手相同（推荐）",
-                subtitle: "自动继承主个人助手的模型与底层引擎配置",
-                selected: useSameAsBrain
-            ) {
-                useSameAsBrain = true
-            }
-
-            engineOption(
-                title: "自定义智能体",
-                subtitle: "为该助手指定独立的底层智能体",
-                selected: !useSameAsBrain
-            ) {
-                useSameAsBrain = false
-                if let first = enabledAgents.first {
-                    customAgentType = first.agentType
-                }
-            }
-
-            if !useSameAsBrain && !enabledAgents.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(enabledAgents) { agent in
-                            agentChip(agent)
-                        }
-                    }
-                }
-                .padding(.top, 2)
-            }
-        }
-    }
-
-    private func agentChip(_ agent: AcpAgentInfo) -> some View {
-        let picked = customAgentType == agent.agentType
-        return Button {
-            customAgentType = agent.agentType
-        } label: {
-            Text(model.agentDisplayName(agent.agentType))
-                .font(CodegTheme.caption.weight(picked ? .semibold : .medium))
-                .foregroundStyle(picked ? palette.accentForeground : palette.text)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(picked ? palette.accent : palette.elevated, in: Capsule())
-                .overlay(Capsule().stroke(picked ? Color.clear : palette.border, lineWidth: 0.5))
-        }
-        .buttonStyle(CodegButtonStyle())
-    }
-
-    private var createButton: some View {
-        let isEmptyName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return Button {
-            Task { await createNow() }
-        } label: {
-            HStack(spacing: 8) {
-                if creating {
-                    ProgressView().controlSize(.small).tint(palette.accentForeground)
-                }
-                Text(creating ? "正在创建…" : "创建并进入对话")
-                    .font(.system(size: 15.5, weight: .semibold))
-            }
-            .foregroundStyle(palette.accentForeground)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background(palette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(CodegButtonStyle())
-        .disabled(creating || isEmptyName)
-        .opacity(isEmptyName ? 0.5 : 1)
-    }
-
-    private func fieldSection<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(CodegTheme.caption.weight(.semibold))
-                .foregroundStyle(palette.textSecondary)
-            content()
-        }
-    }
-
-    private func engineOption(title: String, subtitle: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 17))
-                    .foregroundStyle(selected ? palette.accent : palette.textTertiary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                    Text(subtitle)
-                        .font(CodegTheme.micro)
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Spacer()
-            }
-            .padding(12)
-            .background(selected ? palette.accentSoft : palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(selected ? palette.accent.opacity(0.45) : palette.border, lineWidth: 0.6))
-        }
-        .buttonStyle(CodegButtonStyle())
-    }
-
-    private func createNow() async {
-        guard let client = model.apiClient else { return }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
-        creating = true
-        error = nil
-        defer { creating = false }
-        do {
-            let made = try await client.createPersonalAgentBot(
-                name: trimmedName,
-                persona: persona,
-                workAgentType: useSameAsBrain ? nil : customAgentType
-            )
-            await model.refreshPersonalBots()
-            dismiss()
-            onCreated(made.bot?.id)
-        } catch let api as CodegAPIError {
-            error = api.message
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-}
+// `NewPersonalBotSheet` moved to `NewPersonalBotSheet.swift` with full Web/Desktop parity.
 
 // MARK: - Personal Agent History Search Sheet
 

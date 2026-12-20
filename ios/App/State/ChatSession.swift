@@ -172,17 +172,31 @@ final class ChatSession: ObservableObject {
         return modes.availableModes.first(where: { $0.id == modes.currentModeId })?.name ?? modes.currentModeId
     }
 
-    /// Most recent plan/checklist entries across live turn blocks and persisted turns.
+    /// Most recent plan/checklist entries across live turn blocks and persisted turns (including `update_steps` / `TodoWrite`).
     var latestPlanEntries: [PlanEntry] {
         for block in liveBlocks.reversed() {
-            if case .plan(let entries) = block.kind, !entries.isEmpty {
+            switch block.kind {
+            case .plan(let entries) where !entries.isEmpty:
                 return entries
+            case .toolCall(let info):
+                if let entries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput), !entries.isEmpty {
+                    return entries
+                }
+            default:
+                continue
             }
         }
         for turn in turns.reversed() {
             for block in turn.blocks.reversed() {
-                if case .plan(let entries) = block, !entries.isEmpty {
+                switch block {
+                case .plan(let entries) where !entries.isEmpty:
                     return entries
+                case .toolUse(_, let name, let input, _):
+                    if let entries = ToolPlanParser.parseEntries(toolName: name, input: input), !entries.isEmpty {
+                        return entries
+                    }
+                default:
+                    continue
                 }
             }
         }
@@ -1231,6 +1245,12 @@ final class ChatSession: ObservableObject {
             }
             appendText(text, thinking: true)
             isPrompting = true
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: "正在思考",
+                summaryText: currentSummaryExcerpt()
+            )
         case .toolCall(let info):
             upsertTool(info)
             if Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
@@ -1417,9 +1437,13 @@ final class ChatSession: ObservableObject {
 
     private func currentPhaseLabel() -> String {
         for block in liveBlocks.reversed() {
-            if case .text(let text) = block.kind,
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch block.kind {
+            case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 return "正在回复"
+            case .thinking(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                return "正在思考"
+            default:
+                continue
             }
         }
         return "正在处理中"
@@ -1427,12 +1451,34 @@ final class ChatSession: ObservableObject {
 
     private func currentSummaryExcerpt() -> String {
         for block in liveBlocks.reversed() {
-            if case .text(let text) = block.kind,
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return compactExcerpt(text)
+            switch block.kind {
+            case .text(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return rollingTailExcerpt(trimmed, maxChars: 52)
+                }
+            case .thinking(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return rollingTailExcerpt(trimmed, maxChars: 48)
+                }
+            default:
+                continue
             }
         }
         return ""
+    }
+
+    /// Keeps the latest live thought/reply line concise so the Dynamic Island fades cleanly without wrapping.
+    private func rollingTailExcerpt(_ raw: String, maxChars: Int) -> String {
+        let lines = raw.components(separatedBy: .newlines)
+            .map { CodegPlainText.cleanSummary($0, maxChars: 160) }
+            .filter { !$0.isEmpty }
+        guard let latest = lines.last else {
+            return CodegPlainText.cleanSummary(raw, maxChars: maxChars)
+        }
+        if latest.count <= maxChars { return latest }
+        return String(latest.prefix(maxChars))
     }
 
     private func compactExcerpt(_ raw: String) -> String {

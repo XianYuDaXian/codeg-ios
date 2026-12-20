@@ -282,22 +282,49 @@ final class CodegClient {
 
     func createPersonalAgentBot(
         name: String,
+        uid: String? = nil,
+        avatar: PABotAvatar? = nil,
         persona: String?,
-        workAgentType: String?
+        workAgentType: String?,
+        workAgentLabel: String? = nil,
+        workModeId: String? = nil,
+        workModeLabel: String? = nil,
+        workConfigValues: [String: String] = [:],
+        workOptionSnapshots: [[String: Any]] = []
     ) async throws -> PABotMade {
         var draft: [String: Any] = [
             "name": name,
             "locale": "zh-CN",
         ]
+        if let uid, !uid.isEmpty {
+            draft["uid"] = uid
+        }
+        if let avatar {
+            draft["avatar"] = avatar.toPayload()
+        }
         if let persona, !persona.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             draft["persona"] = persona.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let workAgentType, !workAgentType.isEmpty {
+            var agentOptions: [String: Any] = [
+                "config_values": workConfigValues,
+            ]
+            if let workModeId, !workModeId.isEmpty {
+                agentOptions["mode_id"] = workModeId
+            }
+            var labelSnapshot: [String: Any] = [
+                "agent": workAgentLabel ?? workAgentType,
+                "options": workOptionSnapshots,
+            ]
+            if let workModeLabel, !workModeLabel.isEmpty {
+                labelSnapshot["mode"] = workModeLabel
+            }
             draft["work"] = [
                 "kind": "config",
                 "config": [
                     "agent_type": workAgentType,
-                    "options": [String: Any](),
+                    "agent_options": agentOptions,
+                    "label_snapshot": labelSnapshot,
                 ],
             ]
         } else {

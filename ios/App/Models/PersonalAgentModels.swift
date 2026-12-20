@@ -68,13 +68,22 @@ struct PABotAvatar: Decodable, Equatable {
     let shape: String?
     let emoji: String?
     let glyph: String?
+    let dataUrl: String?
 
-    init(kind: String = "face", color: String? = nil, shape: String? = nil, emoji: String? = nil, glyph: String? = nil) {
+    init(
+        kind: String = "face",
+        color: String? = nil,
+        shape: String? = nil,
+        emoji: String? = nil,
+        glyph: String? = nil,
+        dataUrl: String? = nil
+    ) {
         self.kind = kind
         self.color = color
         self.shape = shape
         self.emoji = emoji
         self.glyph = glyph
+        self.dataUrl = dataUrl
     }
 
     init(from decoder: Decoder) throws {
@@ -84,10 +93,45 @@ struct PABotAvatar: Decodable, Equatable {
         self.shape = try? c.decode(String.self, forKey: .shape)
         self.emoji = try? c.decode(String.self, forKey: .emoji)
         self.glyph = try? c.decode(String.self, forKey: .glyph)
+        self.dataUrl = try? c.decode(String.self, forKey: .dataUrl)
     }
 
     enum CodingKeys: String, CodingKey {
         case kind, color, shape, emoji, glyph
+        case dataUrl = "data_url"
+    }
+
+    func toPayload() -> [String: Any] {
+        switch kind {
+        case "face":
+            return [
+                "kind": "face",
+                "shape": shape ?? "terminal",
+                "color": color ?? "blue",
+            ]
+        case "emoji":
+            return [
+                "kind": "emoji",
+                "emoji": emoji ?? "🤖",
+                "color": color ?? "blue",
+            ]
+        case "monogram":
+            return [
+                "kind": "monogram",
+                "color": color ?? "blue",
+            ]
+        case "image":
+            return [
+                "kind": "image",
+                "data_url": dataUrl ?? "",
+            ]
+        default:
+            return [
+                "kind": "face",
+                "shape": shape ?? "terminal",
+                "color": color ?? "blue",
+            ]
+        }
     }
 }
 

@@ -108,6 +108,14 @@ final class AppModel: ObservableObject {
     @Published var pendingOpenConversationId: Int?
     @Published var pendingOpenExternalSessionId: String?
     @Published var pendingOpenNonce = UUID()
+    /// Personal Agent deep-link target (`0` = primary bot, `> 0` = specific bot id).
+    @Published var pendingOpenPersonalBotId: Int?
+    @Published var pendingOpenPersonalNonce = UUID()
+    /// In-app bottom slide-up completion toast when App is in foreground (replaces system/Dynamic Island popup).
+    @Published var foregroundToast: ForegroundCompletionToast?
+
+    private var foregroundToastDismissTask: Task<Void, Never>?
+    private var previousBusyPersonalBotIds: Set<Int> = []
 
     // Isolated Voice & TTS state (not @Published on AppModel to avoid full-tree re-renders)
     let voiceUI = VoiceUIState()
@@ -199,6 +207,9 @@ final class AppModel: ObservableObject {
         }
         activity.onActiveCountChanged = { [weak self] count in
             self?.keepAlive.setActiveTaskCount(count)
+        }
+        activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
+            self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
         }
 
         openRelay.open = { [weak self] type, payload in
@@ -307,6 +318,15 @@ final class AppModel: ObservableObject {
         }
         CodegLiveActivityActionBridge.onCancel = { [weak self] serverId, connectionId in
             guard let self else { return }
+            if connectionId.hasPrefix("pa:") {
+                let raw = String(connectionId.dropFirst(3))
+                let parsed = Int(raw) ?? 0
+                let targetBotId: Int? = parsed > 0 ? parsed : nil
+                if let client = self.clientForServer(serverId) ?? self.client {
+                    try? await client.cancelPersonalAgent(botId: targetBotId)
+                }
+                return
+            }
             if let session = self.activeChatSession, session.connectionId == connectionId {
                 await session.cancel()
                 return
@@ -635,8 +655,62 @@ final class AppModel: ObservableObject {
     func refreshPersonalBots() async {
         guard let client else { return }
         if let list = try? await client.listPersonalAgentBots() {
+            let previousBusy = previousBusyPersonalBotIds
+            var nextBusy = Set<Int>()
+            for bot in list {
+                if bot.live.isBusy {
+                    nextBusy.insert(bot.id)
+                } else if previousBusy.contains(bot.id) {
+                    // Bot just finished working while user may be in another chat or background
+                    let sessionKey = bot.isPrimary ? "pa:0" : "pa:\(bot.id)"
+                    let excerpt = CodegPlainText.cleanSummary(bot.lastLine ?? "", maxChars: 96)
+                    activityUpdate(ActivitySignal(
+                        sessionId: sessionKey,
+                        turnId: "pa-done-\(bot.id)-\(Int(Date().timeIntervalSince1970))",
+                        state: CodegActivityState.completed,
+                        sessionTitle: bot.displayName,
+                        agentName: "个人助手",
+                        phaseLabel: "回复已完成",
+                        summaryText: excerpt.isEmpty ? "\(bot.displayName) 已回复" : excerpt,
+                        pendingActionTitle: nil,
+                        pendingRequestId: nil,
+                        pendingAllowOptionId: nil,
+                        pendingDenyOptionId: nil,
+                        connectionId: sessionKey,
+                        startedAtMs: nil,
+                        forceRefresh: true
+                    ))
+                }
+            }
+            previousBusyPersonalBotIds = nextBusy
             personalBots = list
         }
+    }
+
+    func emitPersonalAgentActivity(_ signal: ActivitySignal) {
+        activityUpdate(signal)
+    }
+
+    func presentForegroundToast(sessionId: String, title: String, subtitle: String, isError: Bool) {
+        foregroundToastDismissTask?.cancel()
+        foregroundToast = ForegroundCompletionToast(
+            sessionId: sessionId,
+            title: title,
+            subtitle: subtitle,
+            isError: isError,
+            isPersonalAgent: sessionId.hasPrefix("pa:")
+        )
+        foregroundToastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.foregroundToast = nil
+        }
+    }
+
+    func dismissForegroundToast() {
+        foregroundToastDismissTask?.cancel()
+        foregroundToastDismissTask = nil
+        foregroundToast = nil
     }
 
     func actPersonalBotRoster(botId: Int, act: String) async {
@@ -904,12 +978,21 @@ final class AppModel: ObservableObject {
             }
         }
         guard let target = CodegActivityLink.parse(url) else { return }
-        // Set target conversation BEFORE switching server so `.onChange(of: activeServerId)` preserves it!
-        if let numeric = Int(target.sessionId), numeric > 0 {
+        // Set target conversation / personal agent BEFORE switching server so `.onChange(of: activeServerId)` preserves it!
+        if target.sessionId.hasPrefix("pa:") {
+            let rawBot = String(target.sessionId.dropFirst(3))
+            let botNum = Int(rawBot) ?? 0
+            pendingOpenConversationId = nil
+            pendingOpenExternalSessionId = nil
+            pendingOpenPersonalBotId = botNum
+            pendingOpenPersonalNonce = UUID()
+        } else if let numeric = Int(target.sessionId), numeric > 0 {
+            pendingOpenPersonalBotId = nil
             pendingOpenExternalSessionId = nil
             pendingOpenConversationId = numeric
             pendingOpenNonce = UUID()
         } else if !target.sessionId.isEmpty {
+            pendingOpenPersonalBotId = nil
             if let matched = conversations.first(where: { $0.externalId == target.sessionId }) {
                 pendingOpenExternalSessionId = nil
                 pendingOpenConversationId = matched.id
@@ -975,10 +1058,20 @@ final class AppModel: ObservableObject {
 
     func clearPendingOpen() {
         pendingOpenConversationId = nil
+        pendingOpenPersonalBotId = nil
     }
 
     func setVisibleConversationId(_ id: Int?) {
         activity.setVisibleSessionId(id.map(String.init))
+    }
+
+    func setVisiblePersonalBotId(_ botId: Int?) {
+        if let botId, botId > 0 {
+            let isPrim = personalBots.first(where: { $0.id == botId })?.isPrimary == true
+            activity.setVisibleSessionId(isPrim ? "pa:0" : "pa:\(botId)")
+        } else {
+            activity.setVisibleSessionId("pa:0")
+        }
     }
 
     // MARK: - Active Turn Start & Last Viewed Window Persistence

@@ -107,6 +107,25 @@ struct JsonRenderSpecDocument {
             }
             return
         }
+        let nextKey = path[1]
+        if path.count == 2 && (nextKey == "-" || Int(nextKey) != nil) {
+            var arr = (dict[first] as? [Any]) ?? []
+            if nextKey == "-", let value {
+                arr.append(value)
+            } else if let idx = Int(nextKey), idx >= 0 {
+                if let value {
+                    if idx < arr.count {
+                        arr[idx] = value
+                    } else {
+                        arr.append(value)
+                    }
+                } else if idx < arr.count {
+                    arr.remove(at: idx)
+                }
+            }
+            dict[first] = arr
+            return
+        }
         var child = (dict[first] as? [String: Any]) ?? [:]
         setNested(&child, path: Array(path.dropFirst()), value: value)
         dict[first] = child
@@ -150,6 +169,22 @@ struct JsonRenderSpecView: View {
         if let parsed {
             for (k, v) in parsed.initialState where stateStore[k] == nil {
                 stateStore[k] = v
+            }
+            // Seed default active tab value into bound state paths so sibling/child panels gated on
+            // `visible: { "$state": "/tab", "eq": ... }` render immediately on first load (matching Web Tabs).
+            for el in parsed.elements.values where el.type == "Tabs" {
+                let tabs = (el.props["tabs"] as? [[String: Any]]) ?? []
+                let firstVal = (el.props["defaultValue"] as? String)
+                    ?? (tabs.first?["value"] as? String)
+                guard let seedVal = firstVal, !seedVal.isEmpty else { continue }
+                if let bp = bindStatePath(el.props["value"]) ?? (el.props["$bindState"] as? String) {
+                    if stateValue(at: bp) == nil {
+                        setStateValue(seedVal, at: bp)
+                    }
+                }
+                if localTabs[el.id] == nil {
+                    localTabs[el.id] = seedVal
+                }
             }
         }
     }
@@ -306,13 +341,13 @@ struct JsonRenderSpecView: View {
 
             ForEach(el.children, id: \.self) { childId in
                 if let child = doc.elements[childId] {
-                    // If child is a TabContent or declares a `value` prop matching tabs, only show the active tab
-                    if let tabVal = resolvedString(child.props["value"]), !tabs.isEmpty {
+                    // Match TabContent / panel by `value`, `tab`, or childId matching a declared tab value
+                    let childTabKey = resolvedString(child.props["value"] ?? child.props["tab"])
+                    if let tabVal = childTabKey, !tabs.isEmpty {
                         if tabVal == activeValue {
                             renderElement(id: childId, in: doc, depth: depth + 1)
                         }
                     } else if tabs.contains(where: { $0.value == childId }) {
-                        // Also support child id directly matching tab value (e.g. "domestic", "intl", "tech")
                         if childId == activeValue {
                             renderElement(id: childId, in: doc, depth: depth + 1)
                         }
@@ -445,9 +480,10 @@ struct JsonRenderSpecView: View {
         let title = resolvedString(el.props["title"])
         let message = resolvedString(el.props["message"] ?? el.props["description"] ?? el.props["text"])
         let variant = (resolvedString(el.props["variant"] ?? el.props["type"]) ?? "info").lowercased()
+        let infoBlue = Color(red: 0.34, green: 0.56, blue: 0.98)
         let tint: Color = variant.contains("error") || variant.contains("destructive")
             ? palette.destructive
-            : (variant.contains("warn") ? palette.warning : palette.accent)
+            : (variant.contains("warn") ? palette.warning : (variant.contains("success") ? palette.success : infoBlue))
 
         return VStack(alignment: .leading, spacing: 4) {
             if let title, !title.isEmpty {
@@ -616,28 +652,51 @@ struct JsonRenderSpecView: View {
     private func isVisible(_ raw: Any?) -> Bool {
         guard let raw else { return true }
         if let b = raw as? Bool { return b }
+        if let arr = raw as? [Any] {
+            return arr.allSatisfy { isVisible($0) }
+        }
         if let dict = raw as? [String: Any] {
-            if let statePath = dict["$state"] as? String {
+            if let statePath = (dict["$state"] as? String) ?? (dict["path"] as? String) {
                 let current = stateValue(at: statePath)
                 if let eq = dict["eq"] {
-                    return stringEqual(current, eq)
+                    return stringEqual(current, resolveOperand(eq))
                 }
                 if let neq = dict["neq"] {
-                    return !stringEqual(current, neq)
+                    return !stringEqual(current, resolveOperand(neq))
+                }
+                if let inList = dict["in"] as? [Any] {
+                    return inList.contains { stringEqual(current, resolveOperand($0)) }
                 }
                 if let notFlag = dict["not"] as? Bool, notFlag {
                     return !isTruthy(current)
                 }
                 return isTruthy(current)
             }
-            if let andList = dict["$and"] as? [Any] {
+            if let eqArr = dict["eq"] as? [Any], eqArr.count == 2 {
+                return stringEqual(resolveOperand(eqArr[0]), resolveOperand(eqArr[1]))
+            }
+            if let neqArr = dict["neq"] as? [Any], neqArr.count == 2 {
+                return !stringEqual(resolveOperand(neqArr[0]), resolveOperand(neqArr[1]))
+            }
+            if let andList = (dict["$and"] as? [Any]) ?? (dict["and"] as? [Any]) {
                 return andList.allSatisfy { isVisible($0) }
             }
-            if let orList = dict["$or"] as? [Any] {
+            if let orList = (dict["$or"] as? [Any]) ?? (dict["or"] as? [Any]) {
                 return orList.contains { isVisible($0) }
+            }
+            if let notCond = dict["not"] {
+                return !isVisible(notCond)
             }
         }
         return true
+    }
+
+    private func resolveOperand(_ raw: Any) -> Any? {
+        if let dict = raw as? [String: Any],
+           let path = (dict["$state"] as? String) ?? (dict["$bindState"] as? String) ?? (dict["path"] as? String) {
+            return stateValue(at: path)
+        }
+        return raw
     }
 
     private func bindStatePath(_ raw: Any?) -> String? {
@@ -672,17 +731,18 @@ struct JsonRenderSpecView: View {
     private func setStateValue(_ value: Any, at pointer: String) {
         let comps = pointer.split(separator: "/").map(String.init)
         guard !comps.isEmpty else { return }
-        if comps.count == 1 {
-            stateStore[comps[0]] = value
-        } else {
-            var root = (stateStore[comps[0]] as? [String: Any]) ?? [:]
-            var sub = root
-            if comps.count == 2 {
-                sub[comps[1]] = value
-            }
-            root = sub
-            stateStore[comps[0]] = root
+        Self.assignNested(&stateStore, path: comps, value: value)
+    }
+
+    private static func assignNested(_ dict: inout [String: Any], path: [String], value: Any) {
+        guard let first = path.first else { return }
+        if path.count == 1 {
+            dict[first] = value
+            return
         }
+        var child = (dict[first] as? [String: Any]) ?? [:]
+        assignNested(&child, path: Array(path.dropFirst()), value: value)
+        dict[first] = child
     }
 
     private func stringEqual(_ a: Any?, _ b: Any?) -> Bool {

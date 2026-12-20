@@ -162,6 +162,25 @@ struct RootView: View {
             }
         )
         .background(palette.background.ignoresSafeArea())
+        .overlay(alignment: .bottom) {
+            if let toast = model.foregroundToast {
+                ForegroundToastBannerView(
+                    toast: toast,
+                    onTap: {
+                        model.dismissForegroundToast()
+                        openSessionFromToast(toast.sessionId)
+                    },
+                    onDismiss: {
+                        model.dismissForegroundToast()
+                    }
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 74)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(90)
+            }
+        }
+        .animation(.interactiveSpring(response: 0.30, dampingFraction: 0.84), value: model.foregroundToast?.id)
         .tint(palette.accent)
         .task {
             guard !didLoad else { return }
@@ -233,6 +252,10 @@ struct RootView: View {
             guard model.pendingOpenConversationId != nil else { return }
             Task { @MainActor in _ = openPending() }
         }
+        .onChange(of: model.pendingOpenPersonalNonce) { _, _ in
+            guard model.pendingOpenPersonalBotId != nil else { return }
+            Task { @MainActor in _ = openPendingPersonalAgent() }
+        }
         .onChange(of: model.activeServerId) { previous, next in
             guard previous != next else { return }
             if model.pendingOpenConversationId != nil {
@@ -258,13 +281,21 @@ struct RootView: View {
             }
         }
         .onChange(of: activeRoute) { _, next in
-            model.setVisibleConversationId(scenePhase == .active && !isViewingPersonalAgent ? next.conversationId : nil)
+            if scenePhase == .active && !isViewingPersonalAgent {
+                model.setVisibleConversationId(next.conversationId)
+            }
             if !isViewingPersonalAgent, let cid = next.conversationId {
                 model.saveLastViewedChat(conversationId: cid)
             }
         }
         .onChange(of: isViewingPersonalAgent) { _, viewingPA in
-            model.setVisibleConversationId(scenePhase == .active && !viewingPA ? activeRoute.conversationId : nil)
+            if scenePhase == .active {
+                if viewingPA {
+                    model.setVisiblePersonalBotId(activePersonalBotId)
+                } else {
+                    model.setVisibleConversationId(activeRoute.conversationId)
+                }
+            }
             if viewingPA {
                 model.saveLastViewedPersonalAgent(botId: activePersonalBotId)
             } else if let cid = activeRoute.conversationId {
@@ -273,6 +304,9 @@ struct RootView: View {
         }
         .onChange(of: activePersonalBotId) { _, nextBotId in
             if isViewingPersonalAgent {
+                if scenePhase == .active {
+                    model.setVisiblePersonalBotId(nextBotId)
+                }
                 model.saveLastViewedPersonalAgent(botId: nextBotId)
             }
         }
@@ -282,7 +316,11 @@ struct RootView: View {
                 model.setVisibleConversationId(nil)
                 model.cancelSpeech()
             } else if phase == .active {
-                model.setVisibleConversationId(activeRoute.conversationId)
+                if isViewingPersonalAgent {
+                    model.setVisiblePersonalBotId(activePersonalBotId)
+                } else {
+                    model.setVisibleConversationId(activeRoute.conversationId)
+                }
                 if leftBackground {
                     leftBackground = false
                     model.refreshInbox()
@@ -417,7 +455,37 @@ struct RootView: View {
     }
 
     @discardableResult
+    private func openPendingPersonalAgent() -> Bool {
+        guard let botNum = model.pendingOpenPersonalBotId else { return false }
+        let targetId: Int? = botNum > 0 ? botNum : nil
+        activePersonalBotId = targetId
+        isViewingPersonalAgent = true
+        setDrawer(false)
+        model.clearPendingOpen()
+        return true
+    }
+
+    private func openSessionFromToast(_ sessionId: String) {
+        if sessionId.hasPrefix("pa:") {
+            let num = Int(sessionId.dropFirst(3)) ?? 0
+            activePersonalBotId = num > 0 ? num : nil
+            isViewingPersonalAgent = true
+            setDrawer(false)
+        } else if let cid = Int(sessionId), cid > 0 {
+            isViewingPersonalAgent = false
+            let conv = model.conversations.first { $0.id == cid }
+            activeRoute = ChatRoute(
+                conversationId: cid,
+                agentType: conv?.agentType ?? model.draftAgentType,
+                folderId: conv?.folderId
+            )
+            setDrawer(false)
+        }
+    }
+
+    @discardableResult
     private func openPending() -> Bool {
+        if openPendingPersonalAgent() { return true }
         guard let id = model.pendingOpenConversationId else { return false }
         isViewingPersonalAgent = false
         if activeRoute.conversationId == id {
@@ -751,5 +819,84 @@ struct BannerBar: View {
                 Rectangle().fill(palette.border).frame(height: 0.5)
             }
         }
+    }
+}
+
+// MARK: - Foreground In-App Bottom Completion Banner (Web/Desktop Toast Parity)
+
+struct ForegroundCompletionToast: Identifiable, Equatable {
+    let id = UUID()
+    let sessionId: String
+    let title: String
+    let subtitle: String
+    let isError: Bool
+    let isPersonalAgent: Bool
+}
+
+struct ForegroundToastBannerView: View {
+    @Environment(\.codegPalette) private var palette
+    let toast: ForegroundCompletionToast
+    var onTap: () -> Void
+    var onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill((toast.isError ? palette.destructive : palette.accent).opacity(0.16))
+                    .frame(width: 34, height: 34)
+                Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : (toast.isPersonalAgent ? "face.smiling.inverse" : "checkmark.circle.fill"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(toast.isError ? palette.destructive : palette.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(toast.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Text(toast.subtitle)
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                Text("查看")
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(palette.accentSoft, in: Capsule())
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CodegButtonStyle())
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.borderStrong, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture(perform: onTap)
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    if value.translation.height > 20 {
+                        onDismiss()
+                    }
+                }
+        )
     }
 }

@@ -328,6 +328,69 @@ struct ChatContent: View {
         return nil
     }
 
+    /// Mirrors Web `mergeConsecutiveAssistantTurns` + `extractTextFromParts` so `messageFingerprint`
+    /// matches checks created on Web/Desktop even when an assistant reply spans multiple sub-turns.
+    private func mergedAssistantRunText(for turnId: String) -> (isLastInRun: Bool, mergedText: String) {
+        let turns = session.turns
+        guard let idx = turns.firstIndex(where: { $0.id == turnId }),
+              turns[idx].role == "assistant" else {
+            return (false, "")
+        }
+        // Check if any subsequent non-empty turn before a non-assistant turn is also assistant
+        var nextIdx = idx + 1
+        while nextIdx < turns.count {
+            let candidate = turns[nextIdx]
+            if candidate.role == "assistant" {
+                let hasContent = !candidate.blocks.isEmpty
+                if hasContent {
+                    return (false, assistantPlainText(turns[idx].blocks))
+                }
+                nextIdx += 1
+            } else {
+                break
+            }
+        }
+        // Walk backwards to the start of this consecutive assistant run
+        var startIdx = idx
+        while startIdx > 0 {
+            let prev = turns[startIdx - 1]
+            if prev.role == "assistant" {
+                startIdx -= 1
+            } else {
+                break
+            }
+        }
+        var parts: [String] = []
+        for i in startIdx...idx {
+            for block in turns[i].blocks {
+                if case .text(let text) = block, !text.isEmpty {
+                    parts.append(text)
+                }
+            }
+        }
+        return (true, parts.joined(separator: "\n"))
+    }
+
+    private func resolvedChecksForTurn(_ turn: MessageTurn) -> (checks: [MessageCheckView], canonicalText: String) {
+        guard turn.role == "assistant" else { return ([], "") }
+        let singleText = assistantPlainText(turn.blocks)
+        let run = mergedAssistantRunText(for: turn.id)
+        let canonical = run.isLastInRun && !run.mergedText.isEmpty ? run.mergedText : singleText
+        var combined: [MessageCheckView] = []
+        var seen = Set<Int>()
+        if run.isLastInRun && !run.mergedText.isEmpty {
+            for c in session.checksForMessage(run.mergedText) where seen.insert(c.id).inserted {
+                combined.append(c)
+            }
+        }
+        if !singleText.isEmpty && singleText != run.mergedText {
+            for c in session.checksForMessage(singleText) where seen.insert(c.id).inserted {
+                combined.append(c)
+            }
+        }
+        return (combined, canonical)
+    }
+
     private var visibleTurns: ArraySlice<MessageTurn> {
         let total = session.turns.count
         let start = max(0, total - visibleTurnLimit)
@@ -402,12 +465,13 @@ struct ChatContent: View {
                                     }
                                     ForEach(visibleTurns) { turn in
                                         let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
-                                        let turnChecks = turn.role == "assistant" ? session.checksForMessage(assistantPlainText(turn.blocks)) : []
+                                        let resolved = resolvedChecksForTurn(turn)
                                         TurnView(
                                             turn: turn,
                                             previousUserTurnId: prevUser?.id,
                                             previousUserText: prevUser?.text,
-                                            messageChecks: turnChecks
+                                            canonicalCheckText: resolved.canonicalText,
+                                            messageChecks: resolved.checks
                                         )
                                         .id(turn.id)
                                     }
@@ -584,6 +648,9 @@ struct ChatContent: View {
                             }
                             if session.connectionId != nil, case .idle = session.phase {
                                 Task { await session.start() }
+                            }
+                            if session.conversationId != nil {
+                                Task { await session.loadMessageChecks() }
                             }
                         }
                         .onChange(of: session.conversationId) { _, nextId in

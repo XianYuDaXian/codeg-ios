@@ -113,6 +113,12 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         switch block {
         case .toolUse(let id, let name, let input, let status):
             flushImages(index)
+            if let planEntries = ToolPlanParser.parseEntries(toolName: name, input: input) {
+                flushTools(index)
+                if let id, !id.isEmpty { used.insert(id) }
+                rawPieces.append(TurnPiece(id: "plan-tool-\(index)", body: .plan(planEntries)))
+                continue
+            }
             let matched = id.flatMap { results[$0] }
             if let id, !id.isEmpty { used.insert(id) }
             let isErr = matched?.1 ?? (status == "failed")
@@ -235,7 +241,7 @@ enum UserMessageSanitizer {
 
 func assistantPlainText(_ blocks: [ContentBlock]) -> String {
     blocks.compactMap { block in
-        if case .text(let text) = block { return text }
+        if case .text(let text) = block, !text.isEmpty { return text }
         return nil
     }.joined(separator: "\n")
 }
@@ -247,6 +253,7 @@ struct TurnView: View {
     let turn: MessageTurn
     var previousUserTurnId: String? = nil
     var previousUserText: String? = nil
+    var canonicalCheckText: String? = nil
     var messageChecks: [MessageCheckView] = []
     @State private var copied = false
     @State private var shareItem: ShareTextItem?
@@ -319,9 +326,13 @@ struct TurnView: View {
             ForEach(split.finalOutputs) { piece in
                 pieceView(piece)
             }
+            let changedFiles = ToolDiffParser.aggregateTurnDiffs(from: turn.blocks)
+            if !changedFiles.isEmpty {
+                TurnChangedFilesCard(files: changedFiles)
+            }
             if !messageChecks.isEmpty {
                 MessageCheckMarksStrip(checks: messageChecks) { check in
-                    messageActions.onOpenCheckDetail?(check, plain, previousUserText)
+                    messageActions.onOpenCheckDetail?(check, checkTargetText, previousUserText)
                 }
             }
             if !plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil {
@@ -411,9 +422,9 @@ struct TurnView: View {
                         let wholeCheck = messageChecks.first { $0.quoteFp.isEmpty }
                         Button {
                             if let wholeCheck, let onOpen = messageActions.onOpenCheckDetail {
-                                onOpen(wholeCheck, plain, previousUserText)
+                                onOpen(wholeCheck, checkTargetText, previousUserText)
                             } else {
-                                onCheckMessage(plain, previousUserText, nil)
+                                onCheckMessage(checkTargetText, previousUserText, nil)
                             }
                         } label: {
                             Image(systemName: wholeCheck != nil ? "checkmark.shield.fill" : "checkmark.shield")
@@ -591,7 +602,7 @@ struct TurnView: View {
         }
         if let onCheckMessage = messageActions.onCheckMessage {
             Button {
-                onCheckMessage(content, previousUserText, nil)
+                onCheckMessage(checkTargetText, previousUserText, nil)
             } label: {
                 Label("让助手核查", systemImage: "checkmark.shield")
             }
@@ -717,6 +728,11 @@ struct TurnView: View {
     }
 
     private var plain: String { assistantPlainText(turn.blocks) }
+
+    private var checkTargetText: String {
+        if let c = canonicalCheckText, !c.isEmpty { return c }
+        return plain
+    }
 
     private var joinedText: String? {
         let text = plain.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1036,14 +1052,19 @@ struct LiveTurnView: View {
         for (index, block) in blocks.enumerated() {
             switch block.kind {
             case .toolCall(let info):
-                pending.append(ToolPieceData(
-                    id: info.id,
-                    name: info.title.isEmpty ? "工具" : info.title,
-                    status: info.status.isEmpty ? "in_progress" : info.status,
-                    input: info.rawInput,
-                    output: info.rawOutput ?? info.content,
-                    isError: info.isError
-                ))
+                if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
+                    flush(index)
+                    result.append(TurnPiece(id: "live-plan-\(info.id)", body: .plan(planEntries)))
+                } else {
+                    pending.append(ToolPieceData(
+                        id: info.id,
+                        name: info.title.isEmpty ? "工具" : info.title,
+                        status: info.status.isEmpty ? "in_progress" : info.status,
+                        input: info.rawInput,
+                        output: info.rawOutput ?? info.content,
+                        isError: info.isError
+                    ))
+                }
             case .text(let text):
                 flush(index)
                 result.append(TurnPiece(id: block.id, body: .text(text)))
@@ -1366,6 +1387,7 @@ struct ToolGroupCard: View {
 
     private func toolRow(_ tool: ToolPieceData) -> some View {
         let isOpen = expandedToolIds.contains(tool.id)
+        let parsedDiff = ToolDiffParser.parse(toolName: tool.name, input: tool.input, output: tool.output)
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 if isOpen {
@@ -1391,20 +1413,35 @@ struct ToolGroupCard: View {
                             .foregroundStyle(palette.success)
                     }
 
-                    Text(tool.name)
+                    Text(parsedDiff != nil ? "编辑" : tool.name)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(palette.inlineCodeBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
 
-                    if !tool.summaryLine.isEmpty {
-                        Text(tool.summaryLine)
+                    let rowSummary = parsedDiff?.shortPath ?? tool.summaryLine
+                    if !rowSummary.isEmpty {
+                        Text(rowSummary)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(palette.text)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Spacer(minLength: 4)
+                    if let diff = parsedDiff, (diff.additions > 0 || diff.deletions > 0) {
+                        HStack(spacing: 4) {
+                            if diff.additions > 0 {
+                                Text("+\(diff.additions)")
+                                    .foregroundStyle(palette.success)
+                            }
+                            if diff.deletions > 0 {
+                                Text("-\(diff.deletions)")
+                                    .foregroundStyle(palette.destructive)
+                            }
+                        }
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    }
                     Image(systemName: isOpen ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10))
                         .foregroundStyle(palette.textTertiary)
@@ -1416,33 +1453,39 @@ struct ToolGroupCard: View {
             .buttonStyle(CodegButtonStyle())
 
             if isOpen {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let input = tool.input, !input.isEmpty {
-                            Text("输入")
-                                .font(CodegTheme.micro.weight(.semibold))
-                                .foregroundStyle(palette.textTertiary)
-                            Text(input)
-                                .font(CodegTheme.code)
-                                .foregroundStyle(palette.textSecondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                if let diff = parsedDiff, !diff.lines.isEmpty {
+                    InlineDiffCodeView(lines: diff.lines)
+                        .frame(maxHeight: 280)
+                        .background(palette.codeBackground)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let input = tool.input, !input.isEmpty {
+                                Text("输入")
+                                    .font(CodegTheme.micro.weight(.semibold))
+                                    .foregroundStyle(palette.textTertiary)
+                                Text(input)
+                                    .font(CodegTheme.code)
+                                    .foregroundStyle(palette.textSecondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if let output = tool.output, !output.isEmpty {
+                                Text("输出")
+                                    .font(CodegTheme.micro.weight(.semibold))
+                                    .foregroundStyle(palette.textTertiary)
+                                Text(output)
+                                    .font(CodegTheme.code)
+                                    .foregroundStyle(tool.isError ? palette.destructive : palette.text)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
-                        if let output = tool.output, !output.isEmpty {
-                            Text("输出")
-                                .font(CodegTheme.micro.weight(.semibold))
-                                .foregroundStyle(palette.textTertiary)
-                            Text(output)
-                                .font(CodegTheme.code)
-                                .foregroundStyle(tool.isError ? palette.destructive : palette.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                        .padding(10)
                     }
-                    .padding(10)
+                    .frame(maxHeight: 240)
+                    .background(palette.codeBackground)
                 }
-                .frame(maxHeight: 240)
-                .background(palette.codeBackground)
             }
         }
     }
@@ -1451,25 +1494,76 @@ struct ToolGroupCard: View {
 struct PlanBlock: View {
     @Environment(\.codegPalette) private var palette
     let entries: [PlanEntry]
+    @State private var expanded = true
+
+    private var completedCount: Int {
+        entries.filter { $0.status == "completed" || $0.status == "done" }.count
+    }
+
+    private var activeSummary: String {
+        if let active = entries.first(where: { $0.status == "in_progress" }) {
+            return active.content
+        }
+        return entries.last?.content ?? ""
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: CodegTheme.s8) {
-            Label("执行计划", systemImage: "list.bullet")
-                .font(CodegTheme.secondary.weight(.semibold))
-                .foregroundStyle(palette.text)
-            ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
-                HStack(alignment: .top, spacing: CodegTheme.s8) {
-                    Image(systemName: symbol(entry.status))
-                        .foregroundStyle(entry.status == "completed" ? palette.success : palette.accent)
-                        .padding(.top, 2)
-                    Text(entry.content)
-                        .font(CodegTheme.secondary)
-                        .foregroundStyle(palette.text)
-                        .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expanded.toggle()
                 }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("更新了计划")
+                        .font(CodegTheme.secondary.weight(.semibold))
+                        .foregroundStyle(palette.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if !activeSummary.isEmpty {
+                        Text(activeSummary)
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(completedCount)/\(entries.count)")
+                        .font(CodegTheme.micro.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CodegButtonStyle())
+
+            if expanded {
+                Divider().overlay(palette.border.opacity(0.65))
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                        let isDone = entry.status == "completed" || entry.status == "done"
+                        let isRunning = entry.status == "in_progress"
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: symbol(entry.status))
+                                .font(.system(size: 13, weight: isRunning ? .semibold : .regular))
+                                .foregroundStyle(iconColor(entry.status))
+                                .padding(.top, 1.5)
+                            Text(entry.content)
+                                .font(.system(size: 13.5, weight: isRunning ? .semibold : .regular))
+                                .foregroundStyle(isDone ? palette.textSecondary : palette.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(12)
             }
         }
-        .padding(12)
         .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1479,10 +1573,20 @@ struct PlanBlock: View {
 
     private func symbol(_ status: String?) -> String {
         switch status {
-        case "completed": return "checkmark.circle.fill"
-        case "in_progress": return "ellipsis.circle"
-        case "cancelled": return "xmark.circle"
-        default: return "circle"
+        case "completed", "done": return "checkmark.circle"
+        case "in_progress": return "record.circle"
+        case "failed": return "xmark.circle"
+        case "skipped", "cancelled": return "minus.circle"
+        default: return "circle.dashed"
+        }
+    }
+
+    private func iconColor(_ status: String?) -> Color {
+        switch status {
+        case "completed", "done": return palette.success
+        case "in_progress": return palette.accent
+        case "failed": return palette.destructive
+        default: return palette.textTertiary
         }
     }
 }
