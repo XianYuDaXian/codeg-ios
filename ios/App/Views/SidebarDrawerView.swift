@@ -786,10 +786,8 @@ struct SidebarDrawerView: View {
             HStack(spacing: 8) {
                 // Agent emblem + status dot
                 ZStack(alignment: .bottomTrailing) {
-                    Image(systemName: agentIcon(conversation.agentType))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(agentColor(conversation.agentType))
-                        .frame(width: 18, height: 18)
+                    DesktopAgentIcon(agent: conversation.agentType, size: 18)
+                        .foregroundStyle(palette.text)
                     Circle()
                         .fill(statusDotColor(conversation.status))
                         .frame(width: 5.5, height: 5.5)
@@ -1319,25 +1317,6 @@ struct SidebarDrawerView: View {
     private func displayTitle(_ conversation: DbConversationSummary) -> String {
         let raw = conversation.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return raw.isEmpty ? "未命名会话" : raw
-    }
-
-    private func agentIcon(_ agentType: String) -> String {
-        switch agentType.lowercased() {
-        case "grok": return "circle.slash"
-        case "codex": return "cpu"
-        case "claude_code": return "sparkles"
-        case "antigravity": return "location.north.fill"
-        case "gemini": return "sparkle"
-        default: return "bubble.left.fill"
-        }
-    }
-
-    private func agentColor(_ agentType: String) -> Color {
-        switch agentType.lowercased() {
-        case "codex": return Color(red: 0.45, green: 0.56, blue: 0.96)
-        case "claude_code": return palette.accent
-        default: return palette.text
-        }
     }
 
     private func statusDotColor(_ status: String?) -> Color {

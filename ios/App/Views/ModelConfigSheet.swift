@@ -146,6 +146,7 @@ struct ModelConfigSheet: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
+                                DesktopAgentIcon(agent: agent.agentType, size: 17).foregroundStyle(palette.text)
                                 Text(agent.name.isEmpty ? agent.agentType : agent.name)
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(palette.text)

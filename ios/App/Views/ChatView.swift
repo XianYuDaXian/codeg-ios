@@ -1284,9 +1284,12 @@ private struct ChatTopModelPill: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(session.isPrompting ? palette.accent : (session.isConnected ? palette.accent : palette.warning))
-                    .frame(width: 7, height: 7)
+                DesktopAgentIcon(agent: session.agentType, size: 16)
+                    .foregroundStyle(palette.text)
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle().fill(session.isConnected || session.isPrompting ? palette.accent : palette.warning)
+                            .frame(width: 5, height: 5).offset(x: 1, y: 1)
+                    }
                 Text(session.agentDisplayName)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(palette.text)

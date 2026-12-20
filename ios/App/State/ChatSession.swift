@@ -87,6 +87,8 @@ struct ActivitySignal {
     var forceRefresh: Bool = false
     var promptSuggestion: String? = nil
     var newTurn = false
+    var agentType: String? = nil
+    var commandDescription: String? = nil
 }
 
 /// One agent conversation: history, live stream, config options, Keysmith toggles, and pending cards.
@@ -122,6 +124,7 @@ final class ChatSession: ObservableObject {
     /// Turns above the loaded history window (message navigator outline).
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
     private var completedSummary: String?
+    private var activityCommand: String?
     var isCompacting: Bool {
         isPrompting && liveBlocks.contains { block in
             guard case .toolCall(let tool) = block.kind else { return false }
@@ -1323,6 +1326,7 @@ final class ChatSession: ObservableObject {
         reconcileTerminalSnapshot = false
         isPrompting = false
         liveBlocks = []
+        activityCommand = nil
         pendingPermission = nil
         pendingQuestion = nil
         pendingPlanApproval = nil
@@ -1348,6 +1352,7 @@ final class ChatSession: ObservableObject {
         reconcileTerminalSnapshot = false
         lastAppliedSeq = snapshot.eventSeq
         liveBlocks = snapshot.liveBlocks
+        activityCommand = ActivityPreview.command(in: liveBlocks)
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
@@ -1483,6 +1488,7 @@ final class ChatSession: ObservableObject {
                 upsertInlineSubagent(from: info)
             }
             isPrompting = true
+            refreshActivityCommand()
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
             updateTool(
                 id: toolCallId,
@@ -1504,6 +1510,7 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
+            if rawInput != nil || status != nil { refreshActivityCommand() }
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
@@ -1692,6 +1699,15 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live Activity Excerpt Helpers
 
+    private func refreshActivityCommand() {
+        let next = ActivityPreview.command(in: liveBlocks)
+        guard next != activityCommand else { return }
+        activityCommand = next
+        guard isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
+        emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(),
+                     summaryText: currentSummaryExcerpt(), forceRefresh: true)
+    }
+
     private func currentPhaseLabel() -> String {
         for block in liveBlocks.reversed() {
             switch block.kind {
@@ -1709,33 +1725,13 @@ final class ChatSession: ObservableObject {
     private func currentSummaryExcerpt() -> String {
         for block in liveBlocks.reversed() {
             switch block.kind {
-            case .text(let text):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return rollingTailExcerpt(trimmed, maxChars: 52)
-                }
-            case .thinking(let text):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return rollingTailExcerpt(trimmed, maxChars: 48)
-                }
-            default:
-                continue
+            case .text(let text), .thinking(let text):
+                let line = ActivityPreview.latestLine(text, limit: 72)
+                if !line.isEmpty { return line }
+            default: continue
             }
         }
         return ""
-    }
-
-    /// Keeps the latest live thought/reply line concise so the Dynamic Island fades cleanly without wrapping.
-    private func rollingTailExcerpt(_ raw: String, maxChars: Int) -> String {
-        let lines = raw.components(separatedBy: .newlines)
-            .map { CodegPlainText.cleanSummary($0, maxChars: 160) }
-            .filter { !$0.isEmpty }
-        guard let latest = lines.last else {
-            return CodegPlainText.cleanSummary(raw, maxChars: maxChars)
-        }
-        if latest.count <= maxChars { return latest }
-        return String(latest.prefix(maxChars))
     }
 
     private func compactExcerpt(_ raw: String) -> String {
@@ -2225,7 +2221,9 @@ final class ChatSession: ObservableObject {
             startedAtMs: turnStartedAtMs,
             forceRefresh: forceRefresh,
             promptSuggestion: state == CodegActivityState.completed ? promptSuggestion : nil,
-            newTurn: newTurn
+            newTurn: newTurn,
+            agentType: agentType,
+            commandDescription: state == CodegActivityState.running ? activityCommand : nil
         ))
     }
 

@@ -863,8 +863,7 @@ private struct PersonalAgentAuxPanelView: View {
                 // Engine + Segment Card
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
-                        Image(systemName: "circle.slash")
-                            .font(.system(size: 16, weight: .semibold))
+                        DesktopAgentIcon(agent: seg?.agentType ?? agent?.agentType ?? "grok", size: 19)
                             .foregroundStyle(palette.text)
                             .frame(width: 36, height: 36)
                             .background(palette.surface, in: Circle())

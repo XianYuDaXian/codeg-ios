@@ -17,6 +17,8 @@ struct CodegActivityAttributes: ActivityAttributes {
         var agentName: String
         var phaseLabel: String
         var summaryText: String
+        var agentType: String?
+        var commandDescription: String?
         var promptSuggestion: String?
         var pendingActionTitle: String?
         var pendingRequestId: String?
@@ -24,6 +26,21 @@ struct CodegActivityAttributes: ActivityAttributes {
         var pendingDenyOptionId: String?
         var connectionId: String?
         var isRecordingVoice: Bool
+
+        var usableSuggestion: String? {
+            guard activityState == CodegActivityState.completed, connectionId?.isEmpty == false,
+                  let promptSuggestion, !promptSuggestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return promptSuggestion
+        }
+
+        var compactPhase: String {
+            if isRecordingVoice { return "语音" }
+            guard activityState == CodegActivityState.running else { return CodegActivityState.compact(for: activityState) }
+            if commandDescription != nil { return "命令" }
+            if phaseLabel.contains("思考") { return "思考" }
+            if phaseLabel.contains("回复") { return "回复" }
+            return "执行"
+        }
 
         init(
             turnId: String,
@@ -34,6 +51,8 @@ struct CodegActivityAttributes: ActivityAttributes {
             agentName: String = "",
             phaseLabel: String = "",
             summaryText: String = "",
+            agentType: String? = nil,
+            commandDescription: String? = nil,
             promptSuggestion: String? = nil,
             pendingActionTitle: String? = nil,
             pendingRequestId: String? = nil,
@@ -50,6 +69,8 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.agentName = CodegActivityAttributes.badgeName(agentName)
             self.phaseLabel = phaseLabel
             self.summaryText = summaryText
+            self.agentType = agentType
+            self.commandDescription = commandDescription
             self.promptSuggestion = promptSuggestion
             self.pendingActionTitle = pendingActionTitle
             self.pendingRequestId = pendingRequestId

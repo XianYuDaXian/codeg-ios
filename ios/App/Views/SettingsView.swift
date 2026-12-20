@@ -212,6 +212,7 @@ private struct ServerAgentsSettingsPage: View {
             Section("已检测到的智能体") {
                 ForEach(model.agents) { agent in
                     HStack(spacing: 12) {
+                        DesktopAgentIcon(agent: agent.agentType, size: 21).foregroundStyle(palette.text)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(agent.name.isEmpty ? agent.agentType : agent.name)
                                 .font(.system(size: 15, weight: .semibold))

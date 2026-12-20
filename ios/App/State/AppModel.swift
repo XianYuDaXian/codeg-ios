@@ -1618,6 +1618,8 @@ final class AppModel: ObservableObject {
             "forceRefresh": signal.forceRefresh,
             "newTurn": signal.newTurn,
         ]
+        if let type = signal.agentType { payload["agentType"] = type }
+        if let command = signal.commandDescription { payload["commandDescription"] = command }
         if let started = signal.startedAtMs, started > 0 {
             payload["startedAt"] = NSNumber(value: started)
         }

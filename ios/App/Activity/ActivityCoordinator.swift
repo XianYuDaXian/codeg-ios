@@ -24,6 +24,9 @@ final class ActivityCoordinator {
     private var syncing = false
     private var askedNotificationAuth = false
     private var lastSummaryPushAt: [String: Date] = [:]
+    private var pendingSummaries: [String: ActivityUpdate] = [:]
+    private var summaryTasks: [String: Task<Void, Never>] = [:]
+    private var lastExpansion: [String: Date] = [:]
     private var visibleSessionId: String?
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
@@ -82,19 +85,13 @@ final class ActivityCoordinator {
         switch type {
         case "activity.update":
             guard let update = ActivityUpdate(payload: payload) else { return }
-            enqueue { [weak self] in
-                await self?.apply(update, source: .live)
-            }
+            submitLive(update)
         case "activity.configure":
             guard let next = ServerCredentials(payload: payload) else { return }
             credentials = next
-            enqueue { [weak self] in
-                await self?.syncFromServer()
-            }
+            Task { [weak self] in await self?.syncFromServer() }
         case "activity.sync":
-            enqueue { [weak self] in
-                await self?.syncFromServer()
-            }
+            Task { [weak self] in await self?.syncFromServer() }
         case "activity.suspend":
             enqueue { [weak self] in
                 await self?.markStale()
@@ -112,6 +109,10 @@ final class ActivityCoordinator {
         known.removeAll()
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
+        lastExpansion.removeAll()
+        for task in summaryTasks.values { task.cancel() }
+        summaryTasks.removeAll()
+        pendingSummaries.removeAll()
         let live = activities
         activities.removeAll()
         onActiveCountChanged?(0)
@@ -155,6 +156,33 @@ final class ActivityCoordinator {
         }
     }
 
+    /// Coalesce text before the serial ActivityKit queue. A quiet stream still delivers its final chunk.
+    private func submitLive(_ update: ActivityUpdate) {
+        let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
+        let interval = Date().timeIntervalSince(lastSummaryPushAt[key] ?? .distantPast)
+        if update.state == CodegActivityState.running, !update.newTurn, !update.forceRefresh,
+           known[key]?.state == update.state, interval < 0.5 {
+            pendingSummaries[key] = update
+            if summaryTasks[key] == nil {
+                summaryTasks[key] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(min(0.5, 0.5 - interval) * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.summaryTasks[key] = nil
+                    if let latest = self.pendingSummaries.removeValue(forKey: key) { self.pushLive(latest, key: key) }
+                }
+            }
+            return
+        }
+        summaryTasks.removeValue(forKey: key)?.cancel()
+        pendingSummaries[key] = nil
+        pushLive(update, key: key)
+    }
+
+    private func pushLive(_ update: ActivityUpdate, key: String) {
+        lastSummaryPushAt[key] = Date()
+        enqueue { [weak self] in await self?.apply(update, source: .live) }
+    }
+
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
         let previous = chain
         let captured = generation
@@ -177,7 +205,7 @@ final class ActivityCoordinator {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.isDeviceLocked = false
-                self?.enqueue { await self?.syncFromServer() }
+                await self?.syncFromServer()
             }
         })
         observers.append(center.addObserver(
@@ -229,17 +257,13 @@ final class ActivityCoordinator {
             return
         }
         let stateChanged = previous?.turnId != update.turnId || previous?.state != update.state
-        let timingDrift = source == .live
-            && !CodegActivityState.isTerminal(update.state)
-            && update.startedAt > 0
-            && (previous == nil || abs(update.startedAt - (previous?.startedAt ?? 0)) > 2_000)
         let now = Date()
-
-        // Throttle high-frequency streaming summary updates to ~1/sec when state & start-time didn't change.
-        if !stateChanged, !timingDrift, !update.forceRefresh, let last = lastSummaryPushAt[key], now.timeIntervalSince(last) < 0.9 {
+        let current = activities[key]?.content.state
+        if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
+           current?.phaseLabel == update.phaseLabel, current?.summaryText == update.summaryText,
+           current?.commandDescription == update.commandDescription, current?.sessionTitle == update.sessionTitle {
             return
         }
-        lastSummaryPushAt[key] = now
 
         var resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
         var resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
@@ -269,9 +293,17 @@ final class ActivityCoordinator {
         }
 
         var enriched = update
-        if source == .reconcile, update.state == CodegActivityState.completed,
-           previous?.state == CodegActivityState.completed, !changedServerTurn {
-            enriched.promptSuggestion = activities[key]?.content.state.promptSuggestion
+        // The server activity index carries timestamps and status only.
+        if source == .reconcile, let current, !changedServerTurn, current.activityState == update.state {
+            enriched.agentType = current.agentType
+            enriched.summaryText = current.summaryText
+            enriched.phaseLabel = current.phaseLabel
+            enriched.commandDescription = current.commandDescription
+            enriched.promptSuggestion = current.promptSuggestion
+            enriched.pendingActionTitle = current.pendingActionTitle
+            enriched.pendingRequestId = current.pendingRequestId
+            enriched.pendingAllowOptionId = current.pendingAllowOptionId
+            enriched.pendingDenyOptionId = current.pendingDenyOptionId
         }
         enriched.sessionTitle = resolvedTitle
         enriched.agentName = resolvedAgent
@@ -296,9 +328,13 @@ final class ActivityCoordinator {
             && (visibleSessionId?.isEmpty == false)
             && visibleSessionId == enriched.sessionId
         let wantsAlert = stateChanged && shouldAnnounce(source, previous: previous, update: enriched) && !isViewingThisInForeground
-        // When the App is actively in foreground, never pop Dynamic Island AlertConfiguration or system notification;
-        // deliver via the in-app bottom slide-up banner instead (matching Web/Desktop).
-        let alertConfig: AlertConfiguration? = (wantsAlert && !isAppForeground) ? Self.alertConfiguration(for: enriched) : nil
+        let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
+        let progressAlert = source == .live && !isDeviceLocked && !isAppForeground &&
+            ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
+                                         newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
+                                         elapsed: elapsed)
+        let alertConfig = (progressAlert || (wantsAlert && !isAppForeground)) ? Self.alertConfiguration(for: enriched) : nil
+        if alertConfig != nil { lastExpansion[key] = now }
 
         // Cancel any pending terminal auto-dismiss if the same session resumes running
         if !CodegActivityState.isTerminal(enriched.state) {
@@ -308,24 +344,17 @@ final class ActivityCoordinator {
         var deliveredViaLiveActivity = false
         if CodegActivityState.isTerminal(enriched.state) {
             if let activity = activities[key] {
-                if isAppForeground {
-                    // End quietly in foreground without popping the Dynamic Island
-                    activities.removeValue(forKey: key)
-                    deferredEndTasks.removeValue(forKey: key)?.cancel()
-                    await activity.end(content, dismissalPolicy: .immediate)
-                } else {
-                    // Keep the Live Activity interactive for 5 minutes AND pop the Dynamic Island via AlertConfiguration
-                    await activity.update(content, alertConfiguration: alertConfig)
-                    deliveredViaLiveActivity = true
-                    deferredEndTasks[key]?.cancel()
-                    deferredEndTasks[key] = Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 300_000_000_000)
-                        guard !Task.isCancelled, let self, self.generation == gen else { return }
-                        guard let current = self.activities[key],
-                              CodegActivityState.isTerminal(current.content.state.activityState) else { return }
-                        self.activities.removeValue(forKey: key)
-                        await current.end(current.content, dismissalPolicy: .immediate)
-                    }
+                // Keep the activity interactive for a late suggestion even when the turn ended in-app.
+                await activity.update(content, alertConfiguration: alertConfig)
+                deliveredViaLiveActivity = true
+                deferredEndTasks[key]?.cancel()
+                deferredEndTasks[key] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 300_000_000_000)
+                    guard !Task.isCancelled, let self, self.generation == gen else { return }
+                    guard let current = self.activities[key],
+                          CodegActivityState.isTerminal(current.content.state.activityState) else { return }
+                    self.activities.removeValue(forKey: key)
+                    await current.end(current.content, dismissalPolicy: .immediate)
                 }
             }
         } else if let activity = activities[key] {
@@ -392,6 +421,8 @@ final class ActivityCoordinator {
         let body: String
         if let pending = update.pendingActionTitle, !pending.isEmpty {
             body = "等待确认：\(CodegPlainText.cleanSummary(pending, maxChars: 100))"
+        } else if let command = update.commandDescription {
+            body = "命令：\(command)"
         } else if !update.summaryText.isEmpty {
             body = "\(CodegActivityState.title(for: update.state))：\(CodegPlainText.cleanSummary(update.summaryText, maxChars: 120))"
         } else {
@@ -438,6 +469,7 @@ final class ActivityCoordinator {
         defer { syncing = false }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.timeoutInterval = 8
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let gen = generation
@@ -450,6 +482,13 @@ final class ActivityCoordinator {
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
             return
         }
+        enqueue { [weak self] in
+            guard let self, self.credentials?.serverId == credentials.serverId else { return }
+            await self.reconcile(rows: rows, credentials: credentials, gen: gen)
+        }
+    }
+
+    private func reconcile(rows: [Any], credentials: ServerCredentials, gen: Int) async {
         let serverKey = Self.serverKey(credentials.serverId)
         var seen = Set<String>()
         for row in rows {
@@ -575,6 +614,8 @@ final class ActivityCoordinator {
                 agentName: update.agentName,
                 phaseLabel: update.phaseLabel,
                 summaryText: update.summaryText,
+                agentType: update.agentType,
+                commandDescription: update.commandDescription,
                 promptSuggestion: update.promptSuggestion,
                 pendingActionTitle: update.pendingActionTitle,
                 pendingRequestId: update.pendingRequestId,
@@ -583,7 +624,8 @@ final class ActivityCoordinator {
                 connectionId: update.connectionId,
                 isRecordingVoice: update.isRecordingVoice
             ),
-            staleDate: staleDate
+            staleDate: staleDate,
+            relevanceScore: CodegActivityState.isTerminal(update.state) ? 0.6 : 1.0
         )
     }
 
@@ -643,6 +685,8 @@ private struct ActivityUpdate {
     var agentName: String
     var phaseLabel: String
     var summaryText: String
+    var agentType: String?
+    var commandDescription: String?
     var promptSuggestion: String?
     var pendingActionTitle: String?
     var pendingRequestId: String?
@@ -676,6 +720,8 @@ private struct ActivityUpdate {
         self.agentName = (payload["agentName"] as? String) ?? ""
         self.phaseLabel = (payload["phaseLabel"] as? String) ?? ""
         self.summaryText = CodegPlainText.cleanSummary((payload["summaryText"] as? String) ?? "", maxChars: 150)
+        self.agentType = payload["agentType"] as? String
+        self.commandDescription = payload["commandDescription"] as? String
         self.promptSuggestion = payload["promptSuggestion"] as? String
         self.pendingActionTitle = payload["pendingActionTitle"] as? String
         self.pendingRequestId = payload["pendingRequestId"] as? String
