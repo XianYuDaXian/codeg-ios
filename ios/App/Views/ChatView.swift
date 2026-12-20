@@ -154,7 +154,7 @@ struct ChatView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 2) {
-                Button { showModelConfig = true } {
+                Button(action: { showModelConfig = true }) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 17.5, weight: .medium))
                         .foregroundStyle(palette.text)
