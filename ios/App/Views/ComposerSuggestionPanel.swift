@@ -13,6 +13,8 @@ struct ComposerSuggestionLayout: Equatable {
     let panelListMaxHeight: CGFloat
     let maxInputHeight: CGFloat
     let compactAttachments: Bool
+    let hideSecondaryRows: Bool
+    let hideAttachments: Bool
 
     static func compute(
         viewportHeight: CGFloat,
@@ -27,7 +29,9 @@ struct ComposerSuggestionLayout: Equatable {
                 panelListMinHeight: 0,
                 panelListMaxHeight: 200,
                 maxInputHeight: defaultMaxInputHeight,
-                compactAttachments: false
+                compactAttachments: false,
+                hideSecondaryRows: false,
+                hideAttachments: false
             )
         }
 
@@ -43,14 +47,18 @@ struct ComposerSuggestionLayout: Equatable {
         // Check whether normal attachments + full input still leave comfortable room (>= 156pt list)
         let normalAttachHeight: CGFloat = hasAttachments ? 72 : 0
         let compactAttachHeight: CGFloat = hasAttachments ? 34 : 0
+        // While picking a reference, give its list priority over the parameter and preview rows.
+        let hideSecondaryRows = usableViewport - fixedChrome - compactAttachHeight - mentionHeaderHeight - 10 < 176
+        if hideSecondaryRows { fixedChrome = 98 + (hasAuxiliaryBanners ? 28 : 0) }
         let spaceWithNormalChrome = usableViewport - fixedChrome - normalAttachHeight - mentionHeaderHeight - 10
         let compactAttachments = hasAttachments && (spaceWithNormalChrome - defaultMaxInputHeight < 156)
-        let attachHeight = compactAttachments ? compactAttachHeight : normalAttachHeight
+        let hideAttachments = hasAttachments && usableViewport - fixedChrome - compactAttachHeight - mentionHeaderHeight - 10 < 120
+        let attachHeight = hideAttachments ? 0 : (compactAttachments ? compactAttachHeight : normalAttachHeight)
 
         let availableForInputAndList = max(120, usableViewport - fixedChrome - attachHeight - mentionHeaderHeight - 10)
 
         // Guarantee at least ~3 rows of scrollable suggestion list (120pt when possible, >= 84pt on very small screens)
-        let desiredMinList: CGFloat = availableForInputAndList >= 176 ? 128 : max(84, floor(availableForInputAndList * 0.62))
+        let desiredMinList = min(128, availableForInputAndList - minInputHeight)
         let maxInputBudget = max(minInputHeight, min(defaultMaxInputHeight, availableForInputAndList - desiredMinList))
         let listMax = max(desiredMinList, min(220, availableForInputAndList - maxInputBudget))
         let listMin = min(desiredMinList, listMax)
@@ -59,7 +67,9 @@ struct ComposerSuggestionLayout: Equatable {
             panelListMinHeight: listMin,
             panelListMaxHeight: listMax,
             maxInputHeight: maxInputBudget,
-            compactAttachments: compactAttachments
+            compactAttachments: compactAttachments,
+            hideSecondaryRows: hideSecondaryRows,
+            hideAttachments: hideAttachments
         )
     }
 }

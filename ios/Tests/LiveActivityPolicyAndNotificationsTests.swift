@@ -2,6 +2,18 @@ import XCTest
 @testable import Codeg
 
 final class LiveActivityPolicyAndNotificationsTests: XCTestCase {
+    func testReopenedChatCanReuseLocalTurnNumber() {
+        var dedup = ActivityNotificationDeduplicator()
+        for _ in 0..<2 {
+            dedup.noteRunning(sessionKey: "srv|42", newTurn: true)
+            XCTAssertTrue(dedup.shouldAnnounce(
+                sessionKey: "srv|42", turnId: "turn-1", state: CodegActivityState.completed,
+                pendingRequestId: nil, isReconcile: false, hadPreviousKnown: true,
+                previousTurnId: "turn-1", previousState: CodegActivityState.running, previousPendingRequestId: nil
+            ))
+        }
+    }
+
     // MARK: - Item 2: Live Activity Master Switch Persistence & Lab Gating
 
     @MainActor

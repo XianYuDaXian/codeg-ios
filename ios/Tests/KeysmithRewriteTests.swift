@@ -81,6 +81,12 @@ final class KeysmithRewriteTests: XCTestCase {
         XCTAssertEqual(candidates[1].count, 2)
     }
 
+    func testLiteralUnicodeMatchDoesNotConsumeAdjacentText() {
+        let rules = [KsPreviewRule(from: "e\u{301}", to: "A"), KsPreviewRule(from: "✅", to: "B")]
+        let hits = KeysmithRewriteEngine.findRewriteHits(in: "é✅", rules: rules)
+        XCTAssertEqual(hits, [KsRewriteHit(from: "✅", to: "B", start: 1, end: 2)])
+    }
+
     // MARK: - Default-Unselected & Skipped Sync Semantics
 
     func testSelectionDefaultsToUnselectedAndComputesSkippedTermsForBackend() {

@@ -235,6 +235,7 @@ final class AppModel: ObservableObject {
 
     private var foregroundToastDismissTask: Task<Void, Never>?
     private var previousBusyPersonalBotIds: Set<Int> = []
+    private weak var observedAssistant: PersonalAgentSession?
     private var windowDrafts: [String: ComposerWindowDraft] = [:]
 
     // Isolated Voice & TTS state (not @Published on AppModel to avoid full-tree re-renders)
@@ -259,6 +260,10 @@ final class AppModel: ObservableObject {
     private var client: CodegClient? {
         didSet {
             activeChatSession = nil
+            observedAssistant = nil
+            previousBusyPersonalBotIds.removeAll()
+            personalBots = []
+            ksRulesByAgent = [:]
             keepAlive.endTurn(reason: "client_reset")
             setWorkspaceSyncEnabled(workspaceSyncEnabled)
         }
@@ -886,7 +891,7 @@ final class AppModel: ObservableObject {
 
     func loadKsRules(for agentType: String) async {
         guard agentType == "grok" || agentType == "codex", let client else { return }
-        if let rules = try? await client.ksRulesList(agentType: agentType) {
+        if let rules = try? await client.ksRulesList(agentType: agentType), self.client === client {
             ksRulesByAgent[agentType] = rules
         }
     }
@@ -912,7 +917,7 @@ final class AppModel: ObservableObject {
 
     func refreshPersonalBots() async {
         guard let client else { return }
-        if let list = try? await client.listPersonalAgentBots() {
+        if let list = try? await client.listPersonalAgentBots(), self.client === client {
             let previousBusy = previousBusyPersonalBotIds
             var nextBusy = Set<Int>()
             for bot in list {
@@ -921,6 +926,8 @@ final class AppModel: ObservableObject {
                 } else if previousBusy.contains(bot.id) {
                     // Bot just finished working while user may be in another chat or background
                     let sessionKey = bot.isPrimary ? "pa:0" : "pa:\(bot.id)"
+                    // The open assistant already reports its own terminal event from its snapshot.
+                    if observedAssistant?.activitySessionId == sessionKey { continue }
                     let excerpt = CodegPlainText.cleanSummary(bot.live.lastLine?.text ?? "", maxChars: 96)
                     activityUpdate(ActivitySignal(
                         sessionId: sessionKey,
@@ -945,7 +952,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func emitPersonalAgentActivity(_ signal: ActivitySignal) {
+    func observeAssistant(_ session: PersonalAgentSession) {
+        observedAssistant = session
+        session.onActivity = { [weak self, weak session] signal in
+            guard let self, let session, self.observedAssistant === session else { return }
+            self.emitPersonalAgentActivity(signal)
+        }
+        session.onStopped = { [weak self, weak session] in
+            guard let self, let session, self.observedAssistant === session else { return }
+            self.observedAssistant = nil
+            self.keepAlive.endTurn(reason: "pa_session_stop")
+        }
+    }
+
+    private func emitPersonalAgentActivity(_ signal: ActivitySignal) {
         if signal.state == CodegActivityState.running {
             keepAlive.beginTurn(key: "pa:\(signal.sessionId)", reason: "pa_turn_start")
             Task { await activity.requestNotificationAuthorizationIfNeeded() }
@@ -1233,6 +1253,7 @@ final class AppModel: ObservableObject {
             self.keepAlive.endTurn(reason: "session_stop")
         }
         if activeChatSession !== session {
+            observedAssistant = nil
             keepAlive.endTurn(reason: "session_switched")
         }
         activeChatSession = session

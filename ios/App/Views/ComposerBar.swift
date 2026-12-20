@@ -65,12 +65,12 @@ struct ComposerBar: View {
         let layout = suggestionLayout
         // Floating Island Input Card
         return VStack(alignment: .leading, spacing: 8) {
-            if let quoted = quotedText, !quoted.isEmpty {
+            if !layout.hideSecondaryRows, let quoted = quotedText, !quoted.isEmpty {
                 quotedReplyBanner(quoted)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            if !attachments.isEmpty {
+            if !attachments.isEmpty && !layout.hideAttachments {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(attachments) { item in
@@ -179,12 +179,12 @@ struct ComposerBar: View {
 
     private var attachmentContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !session.backgroundTasks.isEmpty {
+            let layout = suggestionLayout
+            if !layout.hideSecondaryRows && !session.backgroundTasks.isEmpty {
                 AsyncTaskBannerStrip(tasks: session.backgroundTasks, onTap: onOpenAsyncTasks)
             }
 
             // Slash ("/") command panel or Mention ("@") panel floating right above composer
-            let layout = suggestionLayout
             if let slashQuery = activeSlashQuery {
                 let cmds = session.availableCommands.isEmpty
                     ? (model.agentOptionsByType[session.agentType]?.availableCommands ?? [])
@@ -227,7 +227,7 @@ struct ComposerBar: View {
                 )
             }
 
-            parameterStrip
+            if !layout.hideSecondaryRows { parameterStrip }
 
             if voiceUI.isRecording {
                 HStack(spacing: 8) {

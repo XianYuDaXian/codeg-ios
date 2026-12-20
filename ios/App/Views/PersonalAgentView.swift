@@ -124,6 +124,7 @@ final class PersonalAgentSession: ObservableObject {
 
     var onBotsChanged: (() -> Void)?
     var onActivity: ((ActivitySignal) -> Void)?
+    var onStopped: (() -> Void)?
 
     private var cursor: PATimelineCursor?
     private var socket: CodegEventSocket?
@@ -180,6 +181,7 @@ final class PersonalAgentSession: ObservableObject {
 
     func stop() {
         stopped = true
+        onStopped?()
         keepaliveTask?.cancel()
         keepaliveTask = nil
         pollTask?.cancel()
@@ -802,9 +804,7 @@ struct PersonalAgentView: View {
         created.onBotsChanged = { [weak model] in
             Task { await model?.refreshPersonalBots() }
         }
-        created.onActivity = { [weak model] signal in
-            model?.emitPersonalAgentActivity(signal)
-        }
+        model.observeAssistant(created)
         session = created
         await created.start()
     }

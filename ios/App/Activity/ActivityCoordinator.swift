@@ -92,8 +92,14 @@ struct ActivityNotificationDeduplicator {
         return true
     }
 
-    mutating func noteRunning(sessionKey: String) {
+    mutating func noteRunning(sessionKey: String, newTurn: Bool = false) {
         lastAnnouncedStateBySession.removeValue(forKey: sessionKey)
+        // A reopened ChatSession starts its local turn numbering from one again.
+        if newTurn {
+            let prefix = sessionKey + "|"
+            announcedOrder.removeAll { $0.hasPrefix(prefix) }
+            announcedKeys = Set(announcedOrder)
+        }
     }
 
     mutating func reset() {
@@ -453,7 +459,7 @@ final class ActivityCoordinator {
             return
         }
         if update.state == CodegActivityState.running {
-            deduplicator.noteRunning(sessionKey: key)
+            deduplicator.noteRunning(sessionKey: key, newTurn: update.newTurn)
         }
         let stateChanged = previous?.turnId != update.turnId
             || previous?.state != update.state

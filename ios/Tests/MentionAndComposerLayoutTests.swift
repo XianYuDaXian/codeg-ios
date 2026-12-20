@@ -170,6 +170,8 @@ final class MentionAndComposerLayoutTests: XCTestCase {
             hasBackgroundTasks: false
         )
         XCTAssertTrue(tight.compactAttachments)
+        XCTAssertTrue(tight.hideSecondaryRows)
+        XCTAssertFalse(tight.hideAttachments)
         XCTAssertGreaterThanOrEqual(tight.panelListMinHeight, 100)
         XCTAssertGreaterThanOrEqual(tight.panelListMaxHeight, tight.panelListMinHeight)
         XCTAssertGreaterThanOrEqual(tight.maxInputHeight, ComposerSuggestionLayout.minInputHeight)
@@ -184,6 +186,9 @@ final class MentionAndComposerLayoutTests: XCTestCase {
             hasBackgroundTasks: false
         )
         XCTAssertTrue(se.compactAttachments)
+        XCTAssertTrue(se.hideSecondaryRows)
+        XCTAssertTrue(se.hideAttachments)
+        XCTAssertLessThanOrEqual(se.maxInputHeight + se.panelListMaxHeight + 98 + 42 + 10, 290)
         XCTAssertGreaterThanOrEqual(se.panelListMinHeight, 84)
         XCTAssertGreaterThanOrEqual(se.maxInputHeight, ComposerSuggestionLayout.minInputHeight)
 
@@ -196,6 +201,7 @@ final class MentionAndComposerLayoutTests: XCTestCase {
             hasBackgroundTasks: false
         )
         XCTAssertFalse(tall.compactAttachments)
+        XCTAssertFalse(tall.hideSecondaryRows)
         XCTAssertEqual(tall.maxInputHeight, ComposerSuggestionLayout.defaultMaxInputHeight)
         XCTAssertEqual(tall.panelListMaxHeight, 220)
     }

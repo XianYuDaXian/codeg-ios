@@ -97,14 +97,16 @@ enum KeysmithRewriteEngine {
             .filter { !$0.from.isEmpty }
             .sorted { $0.from.utf8.count > $1.from.utf8.count }
         guard !ordered.isEmpty else { return [] }
+        let byInitial = Dictionary(grouping: ordered) { $0.from.unicodeScalars.first! }
 
         var hits: [KsRewriteHit] = []
         var idx = text.startIndex
         var consumedUTF16 = 0
 
         while idx < text.endIndex {
-            let tail = text[idx...]
-            if let matched = ordered.first(where: { tail.hasPrefix($0.from) }) {
+            let scalar = text.unicodeScalars[idx]
+            // Compare the same bytes we advance over; Swift String prefixes also match canonical equivalents.
+            if let matched = byInitial[scalar]?.first(where: { text.utf8[idx...].starts(with: $0.from.utf8) }) {
                 let fromUTF16 = matched.from.utf16.count
                 hits.append(KsRewriteHit(
                     from: matched.from,
@@ -115,7 +117,6 @@ enum KeysmithRewriteEngine {
                 idx = text.utf8.index(idx, offsetBy: matched.from.utf8.count)
                 consumedUTF16 += fromUTF16
             } else {
-                let scalar = text.unicodeScalars[idx]
                 consumedUTF16 += scalar.utf16.count
                 idx = text.unicodeScalars.index(after: idx)
             }

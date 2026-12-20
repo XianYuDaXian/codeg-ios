@@ -102,7 +102,7 @@ struct SettingsView: View {
                             Text("灵动岛 / 实时活动")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("默认关闭。关闭后将立即结束存量灵动岛活动并禁用实验室，继续保留后台保活与 App 内/系统通知。")
+                            Text("关闭后结束正在显示的实时活动。回合结束或需要你回应时，前台显示应用内提醒，后台发送系统通知。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }
@@ -113,7 +113,7 @@ struct SettingsView: View {
                             Text("任务期后台按需保活")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("仅在有 Agent 运行时保持连接，实时送达系统通知（开启灵动岛时同步刷新）；结束后自动释放。")
+                            Text("回合进行时申请后台执行时间，结束后自动释放。后台提醒受系统限制。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }
