@@ -446,7 +446,9 @@ final class AppModel: ObservableObject {
             guard let client = self.clientForServer(serverId) ?? self.client else { return }
             // If Live Activity fell back to numeric conversationId, look up the live ACP connection first
             if let convId = Int(connectionId), convId > 0,
-               let liveConn = try? await client.findConnectionForConversation(conversationId: convId) {
+               let row = self.conversationSummaries.first(where: { $0.id == convId }),
+               let liveConn = try? await client.findConnectionForConversation(
+                   conversationId: convId, agentType: row.agentType, sessionId: row.externalId) {
                 try? await client.cancel(connectionId: liveConn)
                 return
             }
@@ -1332,8 +1334,9 @@ final class AppModel: ObservableObject {
            active.conversationId == matchedId,
            let cid = active.connectionId, !cid.isEmpty {
             liveConnId = cid
-        } else if let matchedId = matched?.id, let client {
-            liveConnId = try? await client.findConnectionForConversation(conversationId: matchedId)
+        } else if let matched, let client {
+            liveConnId = try? await client.findConnectionForConversation(
+                conversationId: matched.id, agentType: matched.agentType, sessionId: matched.externalId)
         }
         return (
             (title?.isEmpty == false) ? title : nil,

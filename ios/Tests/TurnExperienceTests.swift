@@ -2,6 +2,20 @@ import XCTest
 @testable import Codeg
 
 final class TurnExperienceTests: XCTestCase {
+    func testRestoringRunningSessionBeforeFirstDelta() {
+        let pending: [String: Any] = ["message_id": "p", "blocks": [["type": "text", "text": "go"]]]
+        for agent in ["grok", "codex", "antigravity"] {
+            func active(_ data: [String: Any]) -> Bool {
+                CodegSnapshotParser.parse(data, eventSeq: 17, agentType: agent).hasActiveTurn
+            }
+            XCTAssertTrue(active(["status": "prompting"]))
+            XCTAssertTrue(active(["status": "connected", "pending_user_message": pending]))
+            XCTAssertTrue(active(["status": "connected", "live_message": ["started_at": 1_800_000_000]]))
+            XCTAssertFalse(active(["status": "connected", "started_at": 1_800_000_000]))
+            XCTAssertFalse(active(["status": "disconnected", "pending_user_message": pending]))
+        }
+    }
+
     func testActivityBadge() {
         for name in ["Google AntiGravity", "Google Anti Gravity", "anti-gravity", "AGY"] {
             XCTAssertEqual(CodegActivityAttributes.badgeName(name), "AGY")

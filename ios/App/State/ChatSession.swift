@@ -322,9 +322,7 @@ final class ChatSession: ObservableObject {
 
     func reconnect() async {
         stopped = false
-        if let cid = connectionIdValue {
-            try? await client.disconnect(connectionId: cid)
-        }
+        // Other clients may still be using this connection. Only detach our subscription.
         socket?.detach(subscriptionId: subscriptionId)
         socket?.disconnect()
         socket = nil
@@ -354,6 +352,10 @@ final class ChatSession: ObservableObject {
             ])
             let detail = history.detail
             guard !stopped, conversationId == id else { return }
+            if let external = detail.summary.externalId, !external.isEmpty, connectionIdValue == nil {
+                resumeSessionId = external
+                agentSessionId = external
+            }
             // Let any in-flight sidebar drawer close transition finish smoothly before committing a heavy turn batch
             if isInitialLoad && detail.turns.count > 12 {
                 let elapsed = Date().timeIntervalSince(startedAt)
@@ -1097,13 +1099,31 @@ final class ChatSession: ObservableObject {
         phase = .connecting
         errorMessage = nil
         do {
-            let cid = try await client.connect(
-                agentType: agentType,
-                workingDir: workingDir,
-                sessionId: resumeSessionId,
-                preferredModeId: preferredModeId,
-                preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues
-            )
+            let existing: String?
+            if let conversationId {
+                do {
+                    existing = try await client.findConnectionForConversation(
+                        conversationId: conversationId, agentType: agentType, sessionId: resumeSessionId)
+                } catch let error as CodegAPIError where error.status == 404 {
+                    existing = nil
+                }
+            } else {
+                existing = nil
+            }
+            guard !stopped, !Task.isCancelled else { return }
+            let cid: String
+            if let existing {
+                cid = existing
+            } else {
+                cid = try await client.connect(
+                    agentType: agentType,
+                    workingDir: workingDir,
+                    sessionId: resumeSessionId,
+                    preferredModeId: preferredModeId,
+                    preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues
+                )
+            }
+            guard !stopped, !Task.isCancelled else { return }
             connectionIdValue = cid
             openSocket()
             if isKeysmithEligible {
@@ -1140,7 +1160,7 @@ final class ChatSession: ObservableObject {
         switch socket?.state {
         case .open:
             attach(sinceSeq: hasOpened ? lastAppliedSeq : nil)
-            phase = .connected
+            phase = .connecting
             errorMessage = nil
         case .connecting:
             phase = .connecting
@@ -1168,12 +1188,11 @@ final class ChatSession: ObservableObject {
         switch state {
         case .open:
             let since: Int? = hasOpened ? lastAppliedSeq : nil
-            hasOpened = true
             attach(sinceSeq: since)
-            phase = .connected
+            phase = .connecting
             errorMessage = nil
         case .connecting, .idle, .closed:
-            break
+            phase = .connecting
         }
     }
 
@@ -1186,6 +1205,8 @@ final class ChatSession: ObservableObject {
 
     private func handleFrame(_ frame: [String: Any]) {
         guard !stopped, let type = frame["type"] as? String else { return }
+        if let id = frame["connection_id"] as? String, id != connectionIdValue { return }
+        if let sub = frame["subscription_id"] as? String, sub != subscriptionId { return }
         switch type {
         case "snapshot":
             applySnapshot(frame)
@@ -1204,6 +1225,9 @@ final class ChatSession: ObservableObject {
 
     private func applySnapshot(_ frame: [String: Any]) {
         guard let raw = dictionary(frame["snapshot"]) else { return }
+        if let id = raw["connection_id"] as? String, id != connectionIdValue { return }
+        hasOpened = true
+        phase = .connected
         let seq = intValue(frame["event_seq"]) ?? 0
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
         if seq >= lastAppliedSeq {
@@ -1223,10 +1247,10 @@ final class ChatSession: ObservableObject {
             pendingUserText = nil
         }
         let snapImages = extractedUserImages(snapshot.pendingUserMessage)
-        if !snapImages.isEmpty {
+        if !snapImages.isEmpty || (optimisticUserText == nil && !snapshot.hasActiveTurn) {
             pendingUserImages = snapImages
         }
-        isPrompting = !snapshot.liveBlocks.isEmpty || snapshot.status == "prompting" || optimisticUserText != nil || !pendingUserImages.isEmpty
+        isPrompting = snapshot.hasActiveTurn || optimisticUserText != nil || !pendingUserImages.isEmpty
         if conversationId == nil { conversationId = snapshot.conversationId }
         if folderId == nil { folderId = snapshot.folderId }
         if let snapModes = snapshot.modes { modes = snapModes }
@@ -1237,6 +1261,7 @@ final class ChatSession: ObservableObject {
         asyncTasks = snapshot.asyncTasks
         syncLiveSubagentsFromBlocks()
         if isPrompting {
+            completedSummary = nil
             if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
                 turnStartedAtMs = TurnClock.resolve(previous: turnStartedAtMs, incoming: snapStart,
                                                     now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -1270,6 +1295,7 @@ final class ChatSession: ObservableObject {
     }
 
     private func applyReplay(_ frame: [String: Any]) {
+        phase = .connected
         let events = arrayOfDictionaries(frame["events"])
         for envelope in events {
             apply(envelope)

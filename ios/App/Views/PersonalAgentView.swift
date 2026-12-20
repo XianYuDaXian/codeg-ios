@@ -2637,10 +2637,14 @@ private struct PersonalAgentComposerBar: View {
             .padding(.top, 10)
             .padding(.bottom, 10)
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(palette.borderStrong, lineWidth: 0.6)
-            )
+            .overlay {
+                if session.isTurnActive && !isFocused {
+                    ComposerFlowRing(radius: 24)
+                } else {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(palette.borderStrong, lineWidth: 0.6)
+                }
+            }
         }
         .onChange(of: voiceUI.speechTranscript) { _, transcript in
             guard applySpeech else { return }

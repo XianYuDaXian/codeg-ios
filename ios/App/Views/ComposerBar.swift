@@ -120,10 +120,14 @@ struct ComposerBar: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(palette.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous)
-                .stroke(palette.borderStrong, lineWidth: 0.6)
-        )
+        .overlay {
+            if session.isPrompting && !isInputFocused && !session.isCompacting {
+                ComposerFlowRing(radius: CodegTheme.radiusInput)
+            } else {
+                RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous)
+                    .stroke(palette.borderStrong, lineWidth: 0.6)
+            }
+        }
     }
 
     private var attachmentContent: some View {

@@ -175,6 +175,14 @@ enum AcpEvent: Equatable {
     }
 }
 
+extension LiveSnapshotState {
+    var hasActiveTurn: Bool {
+        guard status != "error", status != "disconnected" else { return false }
+        return status == "prompting" || liveStartedAtMs != nil || pendingUserMessage != nil || pendingPermission != nil
+            || pendingQuestion != nil || pendingPlanApproval != nil || !liveBlocks.isEmpty
+    }
+}
+
 enum CodegSnapshotParser {
     static func parse(_ raw: [String: Any], eventSeq: Int, agentType: String? = nil) -> LiveSnapshotState {
         let tools = CodegJSONRead.array(raw["active_tool_calls"]).compactMap(CodegJSONRead.snapshotTool)

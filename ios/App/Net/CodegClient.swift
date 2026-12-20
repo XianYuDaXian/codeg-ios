@@ -717,24 +717,16 @@ final class CodegClient {
         try await callVoid("acp_cancel", args: ["connectionId": connectionId])
     }
 
-    func findConnectionForConversation(conversationId: Int) async throws -> String? {
-        struct ResultBox: Decodable {
-            let connectionId: String?
-            enum CodingKeys: String, CodingKey {
-                case connectionId = "connection_id"
-            }
-        }
-        let data = try await perform("acp_find_connection_for_conversation", args: ["conversationId": conversationId])
+    func findConnectionForConversation(conversationId: Int, agentType: String, sessionId: String?) async throws -> String? {
+        var args: [String: Any] = ["conversationId": conversationId, "agentType": agentType]
+        if let sessionId, !sessionId.isEmpty { args["sessionId"] = sessionId }
+        let data = try await perform("acp_find_connection_for_conversation", args: args)
         if isJSONNull(data) { return nil }
-        if let decoded = try? CodegJSON.plainDecoder.decode(ResultBox.self, from: data),
-           let cid = decoded.connectionId, !cid.isEmpty {
-            return cid
+        let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let id = (response?["connection_id"] ?? response?["connectionId"]) as? String, !id.isEmpty else {
+            throw CodegAPIError(code: "invalid_connection", message: "无法识别当前会话连接", status: nil)
         }
-        if let decoded = try? CodegJSON.decoder.decode(ResultBox.self, from: data),
-           let cid = decoded.connectionId, !cid.isEmpty {
-            return cid
-        }
-        return nil
+        return id
     }
 
     func stopAsyncTask(connectionId: String, taskId: String) async throws {
