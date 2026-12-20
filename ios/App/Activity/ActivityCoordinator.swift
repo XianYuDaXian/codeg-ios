@@ -28,6 +28,7 @@ final class ActivityCoordinator {
     private var summaryTasks: [String: Task<Void, Never>] = [:]
     private var lastExpansion: [String: Date] = [:]
     private var visibleSessionId: String?
+    private var focus = ActivityFocus()
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
 
@@ -35,6 +36,24 @@ final class ActivityCoordinator {
     var onActiveCountChanged: ((Int) -> Void)?
     var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool) -> Void)?
     var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
+
+    // ActivityAttributes (including the deep-link target) are immutable. Retire the old
+    // presentation without cancelling its ACP connection or changing the turn clock.
+    func selectActivity(serverId: UUID, sessionId: String?) {
+        let target = sessionId.map { Self.activityKey(serverId: serverId.uuidString, sessionId: $0) }
+        guard focus.select(target) else { return }
+        for key in Array(activities.keys) where !focus.accepts(key) {
+            deferredEndTasks.removeValue(forKey: key)?.cancel()
+            summaryTasks.removeValue(forKey: key)?.cancel()
+            pendingSummaries[key] = nil
+            lastSummaryPushAt[key] = nil
+            lastExpansion[key] = nil
+            if let old = activities.removeValue(forKey: key) {
+                Task { await old.end(nil, dismissalPolicy: .immediate) }
+            }
+        }
+        notifyActiveCount()
+    }
 
     func setVisibleSessionId(_ sessionId: String?) {
         visibleSessionId = sessionId
@@ -107,6 +126,7 @@ final class ActivityCoordinator {
         chain = nil
         credentials = nil
         known.removeAll()
+        focus = ActivityFocus()
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
         lastExpansion.removeAll()
@@ -253,6 +273,7 @@ final class ActivityCoordinator {
     private func apply(_ update: ActivityUpdate, source: UpdateSource) async {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         let previous = known[key]
+        if !focus.accepts(key), !CodegActivityState.isTerminal(update.state) { return }
         if let previous, update.updatedAt < previous.updatedAt {
             return
         }
@@ -329,7 +350,7 @@ final class ActivityCoordinator {
             && visibleSessionId == enriched.sessionId
         let wantsAlert = stateChanged && shouldAnnounce(source, previous: previous, update: enriched) && !isViewingThisInForeground
         let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
-        let progressAlert = source == .live && !isDeviceLocked && !isAppForeground &&
+        let progressAlert = focus.accepts(key) && source == .live && !isDeviceLocked && !isAppForeground &&
             ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
                                          newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
                                          elapsed: elapsed)
@@ -361,7 +382,7 @@ final class ActivityCoordinator {
             await activity.update(content, alertConfiguration: alertConfig)
             deliveredViaLiveActivity = true
             guard generation == gen else { return }
-        } else if ActivityAuthorizationInfo().areActivitiesEnabled {
+        } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
             let attributes = CodegActivityAttributes(
                 sessionId: enriched.sessionId,
                 serverId: enriched.serverId

@@ -130,12 +130,29 @@ struct AsyncTaskBannerStrip: View {
     }
 }
 
+struct TaskLogSnapshot {
+    let text: String
+    let lineCount: Int
+    let byteCount: Int
+
+    init(_ text: String) {
+        self.text = text
+        byteCount = text.utf8.count
+        let finalLine = text.isEmpty || text.last?.isNewline == true ? 0 : 1
+        lineCount = text.reduce(into: finalLine) { count, character in
+            if character.isNewline { count += 1 }
+        }
+    }
+}
+
 struct AsyncTaskOutputSheet: View {
     @ObservedObject var session: ChatSession
     @Environment(\.codegPalette) private var palette
     @Environment(\.dismiss) private var dismiss
 
-    @State private var fullOutputByTask: [String: String] = [:]
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var fullOutputByTask: [String: TaskLogSnapshot] = [:]
+    @State private var logErrors: [String: String] = [:]
     @State private var loadingFileTaskIds: Set<String> = []
 
     var body: some View {
@@ -152,6 +169,10 @@ struct AsyncTaskOutputSheet: View {
                     } else {
                         ForEach(session.backgroundTasks) { task in
                             taskCard(task)
+                                .task(id: "\(scenePhase)-\(task.state)-\(task.outputFilePath ?? "")") {
+                                    guard scenePhase == .active, fullOutputByTask[task.taskId] != nil else { return }
+                                    await reloadLog(task)
+                                }
                         }
                     }
                 }
@@ -178,8 +199,22 @@ struct AsyncTaskOutputSheet: View {
         }
     }
 
+    private func reloadLog(_ task: AsyncTaskRecord) async {
+        guard let path = task.outputFilePath, loadingFileTaskIds.insert(task.taskId).inserted else { return }
+        defer { loadingFileTaskIds.remove(task.taskId) }
+        do {
+            let content = try await session.loadTaskOutputFile(path: path)
+            guard !Task.isCancelled else { return }
+            fullOutputByTask[task.taskId] = await Task.detached { TaskLogSnapshot(content) }.value
+            logErrors[task.taskId] = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            logErrors[task.taskId] = "读取日志失败（单文件上限 16 MB）：\(error.localizedDescription)"
+        }
+    }
+
     private func taskCard(_ task: AsyncTaskRecord) -> some View {
-        let displayedOutput = fullOutputByTask[task.taskId] ?? task.outputTail ?? ""
+        let displayedOutput = fullOutputByTask[task.taskId]?.text ?? task.outputTail ?? ""
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 statusIcon(task)
@@ -240,10 +275,21 @@ struct AsyncTaskOutputSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let error = logErrors[task.taskId] {
+                Text(error).font(CodegTheme.caption).foregroundStyle(palette.destructive)
+            }
+            if let full = fullOutputByTask[task.taskId] {
+                Text("\(task.taskType == "monitor" ? "监控脚本输出" : "任务日志") · \(full.lineCount) 行 · \(full.byteCount) 字节")
+                    .font(CodegTheme.micro).foregroundStyle(palette.textTertiary)
+                if task.taskType == "monitor" && full.lineCount <= 1 {
+                    Text("此文件只记录监控脚本打印的内容。详细执行日志请查看被监控的任务。")
+                        .font(CodegTheme.caption).foregroundStyle(palette.textSecondary)
+                }
+            }
             if !displayedOutput.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(fullOutputByTask[task.taskId] != nil ? "完整输出" : "实时输出")
+                        Text(fullOutputByTask[task.taskId] != nil ? (task.isRunning ? "已加载的日志" : "完整输出") : "实时输出")
                             .font(CodegTheme.micro.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
                         Spacer()
@@ -282,13 +328,7 @@ struct AsyncTaskOutputSheet: View {
                         .truncationMode(.middle)
                     Spacer()
                     Button {
-                        Task {
-                            loadingFileTaskIds.insert(task.taskId)
-                            defer { loadingFileTaskIds.remove(task.taskId) }
-                            if let content = await session.loadTaskOutputFile(path: path) {
-                                fullOutputByTask[task.taskId] = content
-                            }
-                        }
+                        Task { await reloadLog(task) }
                     } label: {
                         if loadingFileTaskIds.contains(task.taskId) {
                             ProgressView().controlSize(.mini).tint(palette.accent)

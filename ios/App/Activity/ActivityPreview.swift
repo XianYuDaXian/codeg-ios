@@ -1,5 +1,20 @@
 import Foundation
 
+/// A blank draft has an explicit empty selection; it must not adopt another session's island.
+struct ActivityFocus {
+    private var selected = false
+    private var key: String?
+
+    mutating func select(_ next: String?) -> Bool {
+        guard !selected || next != key else { return false }
+        selected = true
+        key = next
+        return true
+    }
+
+    func accepts(_ candidate: String) -> Bool { !selected || key == candidate }
+}
+
 enum ActivityPreview {
     static func shouldExpand(state: String, newTurn: Bool, newCommand: Bool, elapsed: TimeInterval) -> Bool {
         guard state == CodegActivityState.running else { return false }

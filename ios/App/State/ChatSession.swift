@@ -500,18 +500,11 @@ final class ChatSession: ObservableObject {
         asyncTasks.removeAll { ids.contains($0.taskId) }
     }
 
-    func loadTaskOutputFile(path: String) async -> String? {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let b64 = try? await client.readFileBase64(path: trimmed, maxBytes: 512_000),
-           let data = Data(base64Encoded: b64),
-           let text = String(data: data, encoding: .utf8) {
-            return text
-        }
-        if let root = folderPath, !root.isEmpty {
-            return try? await client.readFilePreview(rootPath: root, path: trimmed).content
-        }
-        return nil
+    func loadTaskOutputFile(path: String) async throws -> String {
+        // The preview endpoint can silently truncate a log. Request the actual file or surface its error.
+        let encoded = try await client.readFileBase64(path: path, maxBytes: 16 * 1024 * 1024)
+        guard let data = Data(base64Encoded: encoded) else { throw CocoaError(.fileReadCorruptFile) }
+        return String(decoding: data, as: UTF8.self)
     }
 
     func send(text: String, attachments: [PromptAttachment]) async {

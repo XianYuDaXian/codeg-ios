@@ -1137,8 +1137,13 @@ final class AppModel: ObservableObject {
                 await self?.refresh()
             }
         }
-        session.onActivity = { [weak self] signal in
-            self?.activityUpdate(signal)
+        activity.selectActivity(serverId: server.id, sessionId: conversation.map { String($0.id) })
+        session.onActivity = { [weak self, weak session] signal in
+            guard let self, let session, self.activeChatSession === session, self.activeServerId == server.id else { return }
+            if signal.newTurn || (conversation == nil && session.conversationId != nil) {
+                self.activity.selectActivity(serverId: server.id, sessionId: signal.sessionId)
+            }
+            self.activityUpdate(signal)
         }
         session.onTurnStartedChanged = { [weak self] convId, ms in
             self?.saveTurnStartedAtMs(ms, conversationId: convId)
@@ -1293,12 +1298,11 @@ final class AppModel: ObservableObject {
     }
 
     func setVisiblePersonalBotId(_ botId: Int?) {
-        if let botId, botId > 0 {
-            let isPrim = personalBots.first(where: { $0.id == botId })?.isPrimary == true
-            activity.setVisibleSessionId(isPrim ? "pa:0" : "pa:\(botId)")
-        } else {
-            activity.setVisibleSessionId("pa:0")
-        }
+        let id = botId ?? 0
+        let primary = id <= 0 || personalBots.first(where: { $0.id == id })?.isPrimary == true
+        let sessionId = primary ? "pa:0" : "pa:\(id)"
+        if let activeServerId { activity.selectActivity(serverId: activeServerId, sessionId: sessionId) }
+        activity.setVisibleSessionId(sessionId)
     }
 
     // MARK: - Active Turn Start & Last Viewed Window Persistence

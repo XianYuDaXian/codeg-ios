@@ -3,6 +3,28 @@ import UIKit
 @testable import Codeg
 
 final class ActivityPreviewTests: XCTestCase {
+    func testChangingFocusRejectsLateUpdatesFromOldChat() {
+        var focus = ActivityFocus()
+        XCTAssertTrue(focus.select("server|1"))
+        XCTAssertTrue(focus.accepts("server|1"))
+        XCTAssertTrue(focus.select(nil))
+        XCTAssertFalse(focus.accepts("server|1"))
+        XCTAssertTrue(focus.select("server|2"))
+        XCTAssertFalse(focus.accepts("server|1"))
+        XCTAssertFalse(focus.accepts("other|2"))
+        XCTAssertTrue(focus.accepts("server|2"))
+    }
+
+    func testTaskLogIncludesLinesBeyondPreview() {
+        XCTAssertEqual(TaskLogSnapshot("success\r\n").lineCount, 1)
+        XCTAssertEqual(TaskLogSnapshot("").lineCount, 0)
+        let text = String(repeating: "监控输出\n", count: 50_000) + "最后一行"
+        let log = TaskLogSnapshot(text)
+        XCTAssertGreaterThan(log.byteCount, 512_000)
+        XCTAssertEqual(log.lineCount, 50_001)
+        XCTAssertTrue(log.text.hasSuffix("最后一行"))
+    }
+
     @MainActor
     func testDesktopIconsAreBundled() async {
         XCTAssertEqual(DesktopAgentIcon.types.count, 20)
