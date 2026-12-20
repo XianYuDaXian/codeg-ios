@@ -362,7 +362,7 @@ struct RootView: View {
                     isViewingPersonalAgent = true
                 }
             case .agentPicker(let folderId):
-                AgentPickerSheet(folderId: folderId) { agent in
+                AgentPickerSheet { agent in
                     isViewingPersonalAgent = false
                     model.draftAgentType = agent
                     model.draftModeId = nil
