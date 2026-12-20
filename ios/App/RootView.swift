@@ -116,7 +116,7 @@ struct RootView: View {
                         setDrawer(false)
                     },
                     onMentionConversation: { conv in
-                        let clean = (conv.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "浼氳瘽 #\(conv.id)"
+                        let clean = (conv.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "会话 #\(conv.id)"
                         model.queueComposerInsert("[\(clean)](codeg://session/\(conv.id)) ")
                         setDrawer(false)
                     },
@@ -554,7 +554,7 @@ private struct InteractiveDrawerHost<Main: View, Drawer: View>: View {
                 .offset(x: progress * 72)
                 .allowsHitTesting(!isOpen && dragTranslation == 0)
 
-            // Dimmed scrim 鈥?always mounted to avoid view-tree insert/remove hitch on drag start
+            // Dimmed scrim — always mounted to avoid view-tree insert/remove hitch on drag start
             Color.black
                 .opacity(0.46 * Double(progress))
                 .ignoresSafeArea()
@@ -765,7 +765,7 @@ struct ServerMenuButton: View {
                     .fill(CodegTheme.phaseColor(model.phase))
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text(model.activeServer?.name ?? "閫夋嫨鏈嶅姟鍣?)
+                Text(model.activeServer?.name ?? "选择服务器")
                     .font(CodegTheme.secondary.weight(.semibold))
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
@@ -801,18 +801,18 @@ struct BannerBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if banner.retry {
-                    Button("閲嶈瘯") {
+                    Button("重试") {
                         model.banner = nil
                         Task { await model.refresh() }
                     }
                     .frame(minHeight: 44)
                 }
                 if banner.edit {
-                    Button("缂栬緫", action: onEdit)
+                    Button("编辑", action: onEdit)
                         .frame(minHeight: 44)
                 }
                 if banner.back {
-                    Button("杩斿洖") { model.banner = nil }
+                    Button("返回") { model.banner = nil }
                         .frame(minHeight: 44)
                 }
                 Button {
@@ -874,7 +874,7 @@ struct ForegroundToastBannerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
-                Text("鏌ョ湅")
+                Text("查看")
                     .font(CodegTheme.micro.weight(.semibold))
                     .foregroundStyle(palette.accent)
                     .padding(.horizontal, 9)
