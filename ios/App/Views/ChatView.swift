@@ -313,6 +313,7 @@ struct ChatContent: View {
     @Binding var scrollTargetTurnId: String?
 
     @State private var isNearBottom = true
+    @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
     @State private var visibleTurnLimit = 24
     @State private var selectingTextItem: ShareTextItem?
