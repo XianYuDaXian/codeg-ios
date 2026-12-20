@@ -48,7 +48,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let folderId: Int
     let title: String?
     let agentType: String
-    let status: String?
+    var status: String?
     let kind: String?
     let model: String?
     let gitBranch: String?

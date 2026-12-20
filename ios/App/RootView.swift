@@ -308,6 +308,7 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 leftBackground = true
+                model.setWorkspaceSyncEnabled(false)
                 model.setVisibleConversationId(nil)
                 model.cancelSpeech()
             } else if phase == .active {
@@ -318,6 +319,7 @@ struct RootView: View {
                 }
                 if leftBackground {
                     leftBackground = false
+                    model.setWorkspaceSyncEnabled(true)
                     model.refreshInbox()
                     Task { await model.refresh() }
                 }

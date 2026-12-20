@@ -25,7 +25,9 @@ struct ConversationListing {
         var included = Set<Int>()
         if !needle.isEmpty {
             for hit in hits where byId[hit.id].map(Self.isAssistantConversation) == false {
-                byId[hit.id] = hit
+                var match = hit
+                match.status = byId[hit.id]?.status
+                byId[hit.id] = match
             }
             let hitIds = Set(hits.map(\.id))
             for item in byId.values where hitIds.contains(item.id)
@@ -240,7 +242,16 @@ final class AppModel: ObservableObject {
     private let keepAlive = BackgroundKeepAlive()
     private let openRelay: ActivityOpenRelay
     private let activity: ActivityCoordinator
-    private var client: CodegClient?
+    private var client: CodegClient? {
+        didSet {
+            activeChatSession = nil
+            setWorkspaceSyncEnabled(workspaceSyncEnabled)
+        }
+    }
+    private var workspaceSyncEnabled = true
+    private var workspaceSocket: CodegEventSocket?
+    private var workspaceReload: Task<Void, Never>?
+    private var workspaceRevision = 0
     private weak var activeChatSession: ChatSession?
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
@@ -568,6 +579,79 @@ final class AppModel: ObservableObject {
         refreshTask = Task { await refresh() }
     }
 
+    func setWorkspaceSyncEnabled(_ enabled: Bool) {
+        workspaceSyncEnabled = enabled
+        workspaceRevision += 1
+        workspaceReload?.cancel()
+        workspaceSocket?.disconnect()
+        workspaceSocket = nil
+        guard enabled, let client else { return }
+        let socket = CodegEventSocket(baseURL: client.baseURL, token: client.token)
+        workspaceSocket = socket
+        socket.onFrame = { [weak self, weak socket] frame in
+            guard let self, self.workspaceSocket === socket, let change = ConversationChange(frame: frame) else { return }
+            self.receiveWorkspaceChange(change)
+        }
+        socket.onState = { [weak self, weak socket] state in
+            guard let self, self.workspaceSocket === socket, state == .open else { return }
+            // The global channel has no replay. Reconcile after subscribing, including first open.
+            self.scheduleWorkspaceReload()
+        }
+        socket.connect()
+    }
+
+    private func receiveWorkspaceChange(_ change: ConversationChange) {
+        workspaceRevision += 1
+        var rows = conversationSummaries
+        guard change.apply(to: &rows) else {
+            scheduleWorkspaceReload()
+            return
+        }
+        if rows != conversationSummaries { conversationSummaries = rows }
+        switch change {
+        case .upsert(let row):
+            if !folders.contains(where: { $0.id == row.folderId }) { scheduleWorkspaceReload() }
+            activeChatSession?.syncWorkspaceStatus(id: row.id, status: row.status)
+        case .status(let id, let status):
+            activeChatSession?.syncWorkspaceStatus(id: id, status: status)
+        default: break
+        }
+    }
+
+    private func scheduleWorkspaceReload() {
+        workspaceReload?.cancel()
+        workspaceReload = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self, let client = self.client else { return }
+            let revision = self.workspaceRevision
+            do {
+                async let list = client.listAllConversations()
+                async let directories = client.listAllFolderDetails()
+                let (rows, folders) = try await (list, directories)
+                guard !Task.isCancelled, self.client === client else { return }
+                self.installWorkspace(rows, folders: folders, revision: revision)
+            } catch {
+                guard !Task.isCancelled, self.client === client else { return }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if !Task.isCancelled { self.scheduleWorkspaceReload() }
+            }
+        }
+    }
+
+    private func installWorkspace(_ rows: [DbConversationSummary], folders: [FolderDetail], revision: Int) {
+        // A response started before a broadcast must not restore the old status.
+        guard revision == workspaceRevision else {
+            if workspaceSyncEnabled { scheduleWorkspaceReload() }
+            return
+        }
+        if folders != self.folders { self.folders = folders }
+        if let id = activeChatSession?.conversationId, let row = rows.first(where: { $0.id == id }) {
+            let changed = conversationSummaries.first(where: { $0.id == id }) != row
+            activeChatSession?.syncWorkspaceStatus(id: id, status: row.status, detailChanged: changed)
+        }
+        if rows != conversationSummaries { conversationSummaries = rows }
+    }
+
     func refresh() async {
         refreshInbox()
         guard let client else {
@@ -575,9 +659,10 @@ final class AppModel: ObservableObject {
             isLoadingList = false
             return
         }
+        let revision = workspaceRevision
         phase = .connecting
         isLoadingList = true
-        defer { isLoadingList = false }
+        defer { if self.client === client { isLoadingList = false } }
         let started = Date()
         do {
             async let folderList = client.listAllFolderDetails()
@@ -591,9 +676,8 @@ final class AppModel: ObservableObject {
             let (nextFolders, nextConversations, nextAgents, nextAssistants, nextPersonalBots, nextTags, healthInfo, loadedIosCfg) = try await (
                 folderList, conversationList, agentList, assistantList, personalBotList, tagList, health, iosCfg
             )
-            if Task.isCancelled { return }
-            folders = nextFolders
-            conversationSummaries = nextConversations
+            guard !Task.isCancelled, self.client === client else { return }
+            installWorkspace(nextConversations, folders: nextFolders, revision: revision)
             agents = nextAgents
             if let nextAssistants {
                 assistants = nextAssistants.sorted { $0.sortOrder < $1.sortOrder }
@@ -619,7 +703,7 @@ final class AppModel: ObservableObject {
                 ?? agents.filter(\.enabled).sorted(by: { $0.sortOrder < $1.sortOrder }).first {
                 draftAgentType = firstEnabled.agentType
             }
-            if let savedFolderId = draftFolderId, !folders.contains(where: { $0.id == savedFolderId }) {
+            if let savedFolderId = draftFolderId, !nextFolders.contains(where: { $0.id == savedFolderId }) {
                 draftFolderId = nil
             }
             phase = .online
@@ -635,7 +719,7 @@ final class AppModel: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, self.client === client else { return }
             phase = .failed
             listError = readable(error)
         }
@@ -1044,8 +1128,8 @@ final class AppModel: ObservableObject {
                 preferredConfigValues: draftConfigValues,
                 initialModes: cached?.modes,
                 initialConfigOptions: cached?.configOptions ?? [],
-                initialKeysmithInject: nil,
-                initialKeysmithRewrite: nil
+                initialKeysmithInject: UserDefaults.standard.object(forKey: Self.ksInjectKey) == nil ? nil : draftKeysmithInject,
+                initialKeysmithRewrite: UserDefaults.standard.object(forKey: Self.ksRewriteKey) == nil ? nil : draftKeysmithRewrite
             )
         }
         session.onConversationChanged = { [weak self] in

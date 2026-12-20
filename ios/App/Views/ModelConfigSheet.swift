@@ -82,7 +82,7 @@ struct ModelConfigSheet: View {
                 .padding(16)
             }
             .background(palette.sheetBackground.ignoresSafeArea())
-            .navigationTitle("会话配置")
+            .navigationTitle(isLiveLockedAgent ? "会话配置" : "新会话配置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -337,71 +337,13 @@ struct ModelConfigSheet: View {
         }
     }
 
+    @ViewBuilder
     private var keysmithSection: some View {
-        let injectOn = liveSession?.keysmithStatus?.inject ?? false
-        let rewriteOn = liveSession?.keysmithStatus?.rewrite ?? false
-        let canToggleInject = liveSession == nil || liveSession?.isDraft == true
-        let ready = liveSession == nil || liveSession?.keysmithStatus != nil
-        let busy = !ready || liveSession?.keysmithBusy == true
-
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Keysmith (KS)")
-                .font(CodegTheme.caption.weight(.semibold))
-                .foregroundStyle(palette.textSecondary)
-                .padding(.leading, 4)
-
-            VStack(spacing: 0) {
-                Toggle(isOn: Binding(
-                    get: { injectOn },
-                    set: { next in
-                        if let live = liveSession {
-                            Task { await live.toggleKeysmithInject(next) }
-                        }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("KS 提示词启用")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(palette.text)
-                        Text(canToggleInject ? "在会话建立时注入 Keysmith 提示词覆盖" : "会话已开始，提示词开关不可再变更")
-                            .font(CodegTheme.micro)
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                }
-                .disabled(!canToggleInject || busy)
-                .tint(palette.accent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-
-                Divider().overlay(palette.border).padding(.leading, 12)
-
-                Toggle(isOn: Binding(
-                    get: { rewriteOn },
-                    set: { next in
-                        if let live = liveSession {
-                            Task { await live.toggleKeysmithRewrite(next) }
-                        }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("KS 输入替换")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(palette.text)
-                        Text("发送消息时按规则表自动替换输入内容")
-                            .font(CodegTheme.micro)
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                }
-                .disabled(busy)
-                .tint(palette.accent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-            }
-            .background(palette.groupedCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(palette.border, lineWidth: 0.5)
-            )
+        if let liveSession {
+            LiveKeysmithControls(session: liveSession)
+        } else {
+            KeysmithControls(inject: $model.draftKeysmithInject, rewrite: $model.draftKeysmithRewrite,
+                             canToggleInject: true, busy: false)
         }
     }
 
@@ -490,6 +432,79 @@ struct ModelConfigSheet: View {
                     force: true
                 )
             }
+        }
+    }
+}
+
+private struct LiveKeysmithControls: View {
+    @ObservedObject var session: ChatSession
+
+    var body: some View {
+        KeysmithControls(
+            inject: Binding(get: { session.keysmithStatus?.inject ?? false }, set: { value in
+                Task { await session.toggleKeysmithInject(value) }
+            }),
+            rewrite: Binding(get: { session.keysmithStatus?.rewrite ?? false }, set: { value in
+                Task { await session.toggleKeysmithRewrite(value) }
+            }),
+            canToggleInject: session.isDraft,
+            busy: session.keysmithStatus == nil || session.keysmithBusy
+        )
+    }
+}
+
+private struct KeysmithControls: View {
+    @Environment(\.codegPalette) private var palette
+    @Binding var inject: Bool
+    @Binding var rewrite: Bool
+    let canToggleInject: Bool
+    let busy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Keysmith (KS)")
+                .font(CodegTheme.caption.weight(.semibold))
+                .foregroundStyle(palette.textSecondary)
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                Toggle(isOn: $inject) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("KS 提示词启用")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.text)
+                        Text(canToggleInject ? "在会话建立时注入 Keysmith 提示词覆盖" : "会话已开始，提示词开关不可再变更")
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                }
+                .disabled(!canToggleInject || busy)
+                .tint(palette.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                Divider().overlay(palette.border).padding(.leading, 12)
+
+                Toggle(isOn: $rewrite) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("KS 输入替换")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.text)
+                        Text("发送消息时按规则表自动替换输入内容")
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                }
+                .disabled(busy)
+                .tint(palette.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .background(palette.groupedCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.border, lineWidth: 0.5)
+            )
         }
     }
 }

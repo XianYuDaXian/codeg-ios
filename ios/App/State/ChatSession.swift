@@ -171,6 +171,8 @@ final class ChatSession: ObservableObject {
     private var stopped = false
     private var optimisticUserText: String?
     private var checkPollTask: Task<Void, Never>?
+    private var workspaceSyncTask: Task<Void, Never>?
+    private var reconcileTerminalSnapshot = false
     @Published private(set) var turnStartedAtMs: Int64?
 
     var isConnected: Bool {
@@ -291,8 +293,7 @@ final class ChatSession: ObservableObject {
             if let rew = initialKeysmithRewrite {
                 merged["codeg.keysmith.rewrite"] = rew ? "true" : "false"
             }
-            // Leave `keysmithStatus` nil until the server responds to `keysmith_session`
-            // so the UI never displays a stale/fake enabled state before real server confirmation.
+            // An unset option inherits the server policy; wait for its confirmed value.
             if let inj = initialKeysmithInject, let rew = initialKeysmithRewrite {
                 self.keysmithStatus = KeysmithSessionStatus(inject: inj, rewrite: rew)
             }
@@ -514,6 +515,8 @@ final class ChatSession: ObservableObject {
         guard !isCompacting else { return }
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
         if blocks.isEmpty { return }
+        reconcileTerminalSnapshot = false
+        workspaceSyncTask?.cancel()
         promptSuggestion = nil
         completedSummary = nil
         let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1105,8 +1108,55 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    /// The sidebar may refer to a different live owner after a desktop reconnect.
+    func syncWorkspaceStatus(id: Int, status: String?, detailChanged: Bool = true) {
+        guard !stopped, conversationId == id, let status else { return }
+        let running = status == "in_progress"
+        guard detailChanged || running != isPrompting else { return }
+        workspaceSyncTask?.cancel()
+        let start = turnStartedAtMs
+        workspaceSyncTask = Task { [weak self] in
+            // Give the chat's own ordered stream a chance to deliver turn_complete first.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !Task.isCancelled, !self.stopped, self.conversationId == id,
+                  self.turnStartedAtMs == start, !self.connecting else { return }
+            if running != self.isPrompting {
+                do {
+                    let owner = try await self.client.findConnectionForConversation(
+                        conversationId: id, agentType: self.agentType, sessionId: self.resumeSessionId)
+                    guard !Task.isCancelled, !self.stopped, self.conversationId == id,
+                          self.turnStartedAtMs == start, running != self.isPrompting else { return }
+                    if let owner {
+                        self.reconcileTerminalSnapshot = !running
+                        if self.connectionIdValue != owner {
+                            self.socket?.disconnect()
+                            self.socket = nil
+                            self.connectionIdValue = owner
+                            self.lastAppliedSeq = 0
+                            self.hasOpened = false
+                            self.openSocket()
+                        } else if self.socket?.state == .open {
+                            self.attach(sinceSeq: nil)
+                        } else {
+                            self.hasOpened = false
+                            self.resumeSocket()
+                        }
+                    } else if !running {
+                        self.clearTurnState()
+                        self.turnStartedAtMs = nil
+                        self.onTurnStartedChanged?(id, nil)
+                    }
+                } catch { return }
+            }
+            if !running, detailChanged || self.isPrompting, !self.isLoadingHistory {
+                await self.loadHistory()
+            }
+        }
+    }
+
     func stop() {
         stopped = true
+        workspaceSyncTask?.cancel()
         checkPollTask?.cancel()
         checkPollTask = nil
         if let socket {
@@ -1269,6 +1319,19 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private func clearTurnState() {
+        reconcileTerminalSnapshot = false
+        isPrompting = false
+        liveBlocks = []
+        pendingPermission = nil
+        pendingQuestion = nil
+        pendingPlanApproval = nil
+        pendingUserText = nil
+        pendingUserImages = []
+        promptMessageId = nil
+        optimisticUserText = nil
+    }
+
     private func applySnapshot(_ frame: [String: Any]) {
         guard let raw = dictionary(frame["snapshot"]) else { return }
         if let id = raw["connection_id"] as? String, id != connectionIdValue { return }
@@ -1281,6 +1344,8 @@ final class ChatSession: ObservableObject {
             let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             promptSuggestion = suggested?.isEmpty == false ? suggested : nil
         }
+        if reconcileTerminalSnapshot && !snapshot.hasActiveTurn { clearTurnState() }
+        reconcileTerminalSnapshot = false
         lastAppliedSeq = snapshot.eventSeq
         liveBlocks = snapshot.liveBlocks
         pendingPermission = snapshot.pendingPermission
@@ -1498,15 +1563,7 @@ final class ChatSession: ObservableObject {
             let finalSummary = currentSummaryExcerpt()
             completedSummary = stopReason == "end_turn" ? finalSummary : nil
             if completedSummary == nil { promptSuggestion = nil }
-            isPrompting = false
-            liveBlocks = []
-            pendingPermission = nil
-            pendingQuestion = nil
-            pendingPlanApproval = nil
-            pendingUserText = nil
-            pendingUserImages = []
-            promptMessageId = nil
-            optimisticUserText = nil
+            clearTurnState()
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)
             let state: String
