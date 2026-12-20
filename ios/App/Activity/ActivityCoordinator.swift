@@ -33,6 +33,7 @@ final class ActivityCoordinator {
     private var visibleSessionId: String?
     private var focus = ActivityFocus()
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
+    private var observation: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
 
     var onTurnClock: ((String, String, Int64) -> Void)?
@@ -46,6 +47,7 @@ final class ActivityCoordinator {
         let target = sessionId.map { Self.activityKey(serverId: serverId.uuidString, sessionId: $0) }
         guard focus.select(target) else { return }
         for key in Array(activities.keys) where !focus.accepts(key) {
+            observation.removeValue(forKey: key)?.cancel()
             deferredEndTasks.removeValue(forKey: key)?.cancel()
             summaryTasks.removeValue(forKey: key)?.cancel()
             pendingSummaries[key] = nil
@@ -138,6 +140,8 @@ final class ActivityCoordinator {
         for task in summaryTasks.values { task.cancel() }
         summaryTasks.removeAll()
         pendingSummaries.removeAll()
+        for task in observation.values { task.cancel() }
+        observation.removeAll()
         let live = activities
         activities.removeAll()
         onActiveCountChanged?(0)
@@ -204,6 +208,7 @@ final class ActivityCoordinator {
     }
 
     private func pushLive(_ update: ActivityUpdate, key: String) {
+        ClientLog.shared.record("activity", "queue state=\(update.state) revision=\(update.updatedAt)")
         lastSummaryPushAt[key] = ProcessInfo.processInfo.systemUptime
         lastPhase[key] = update.phase
         activityLog.info("Queued state=\(update.state, privacy: .public) revision=\(update.updatedAt) command=\(update.commandDescription != nil)")
@@ -266,7 +271,15 @@ final class ActivityCoordinator {
     private func apply(_ update: ActivityUpdate, source: UpdateSource) async {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         let previous = known[key]
-        if !focus.accepts(key), !CodegActivityState.isTerminal(update.state) { return }
+        if !focus.accepts(key), !CodegActivityState.isTerminal(update.state) {
+            ClientLog.shared.record("activity", "skip unfocused")
+            return
+        }
+        if let active = activities[key], active.activityState == .dismissed || active.activityState == .ended {
+            observation.removeValue(forKey: key)?.cancel()
+            activities[key] = nil
+            ClientLog.shared.record("activity", "detached expired instance")
+        }
         if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
             return
         }
@@ -284,7 +297,7 @@ final class ActivityCoordinator {
         var resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
         var resolvedConnId = (update.connectionId?.isEmpty == false) ? update.connectionId : previous?.connectionId
 
-        if (resolvedTitle.isEmpty || resolvedTitle == "Codeg" || resolvedAgent.isEmpty || resolvedConnId == nil),
+        if source == .reconcile, (resolvedTitle.isEmpty || resolvedTitle == "Codeg" || resolvedAgent.isEmpty || resolvedConnId == nil),
            let enricher = onEnrichActivity,
            let extra = await enricher(update.sessionId) {
             if (resolvedTitle.isEmpty || resolvedTitle == "Codeg"), let t = extra.title, !t.isEmpty {
@@ -369,6 +382,7 @@ final class ActivityCoordinator {
                     guard let current = self.activities[key],
                           CodegActivityState.isTerminal(current.content.state.activityState) else { return }
                     self.activities.removeValue(forKey: key)
+                    self.observation.removeValue(forKey: key)?.cancel()
                     await current.end(current.content, dismissalPolicy: .immediate)
                 }
             }
@@ -381,20 +395,30 @@ final class ActivityCoordinator {
                 sessionId: enriched.sessionId,
                 serverId: enriched.serverId
             )
-            if let activity = try? Activity.request(
+            do {
+                let activity = try Activity.request(
                 attributes: attributes,
                 content: content,
                 pushType: nil
-            ) {
+                )
                 guard generation == gen else {
                     await activity.end(nil, dismissalPolicy: .immediate)
                     return
                 }
                 activities[key] = activity
+                ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
+                observation[key] = Task { @MainActor in
+                    for await observed in activity.contentUpdates {
+                        guard !Task.isCancelled else { break }
+                        ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
+                    }
+                }
                 deliveredViaLiveActivity = true
                 if let alertConfig {
                     await activity.update(content, alertConfiguration: alertConfig)
                 }
+            } catch {
+                ClientLog.shared.record("activity", "request failed code=\((error as NSError).code)")
             }
         }
 
@@ -432,18 +456,22 @@ final class ActivityCoordinator {
 
     private func publish(_ content: ActivityContent<CodegActivityAttributes.ContentState>,
                          to activity: Activity<CodegActivityAttributes>, alert: AlertConfiguration?) async {
-        await activity.update(content, alertConfiguration: alert)
         let expected = content.state
+        ClientLog.shared.record("activity", "submit revision=\(Int64(expected.updatedAt)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil)")
+        if let alert { await activity.update(content, alertConfiguration: alert) }
+        else { await activity.update(content) }
+        ClientLog.shared.record("activity", "returned revision=\(Int64(activity.content.state.updatedAt)) matches=\(activity.content.state == expected)")
         activityLog.info("ActivityKit revision=\(expected.updatedAt) readback=\(activity.content.state.updatedAt) terminal=\(CodegActivityState.isTerminal(expected.activityState))")
-        guard activity.content.state != expected else { return }
         let key = Self.activityKey(serverId: activity.attributes.serverId, sessionId: activity.attributes.sessionId)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, self.activities[key]?.id == activity.id,
-                  self.known[key]?.updatedAt == Int64(expected.updatedAt),
-                  activity.content.state != expected, activity.content.state.updatedAt <= expected.updatedAt else { return }
+                  self.known[key]?.updatedAt == Int64(expected.updatedAt) else { return }
+            let observed = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
+            ClientLog.shared.record("activity", "check revision=\(Int64(observed.content.state.updatedAt)) matches=\(observed.content.state == expected)")
+            guard observed.content.state != expected, observed.content.state.updatedAt <= expected.updatedAt else { return }
             self.activityLog.notice("Retry unconfirmed revision=\(expected.updatedAt)")
-            await activity.update(content)
+            await observed.update(content)
         }
     }
 
@@ -553,6 +581,7 @@ final class ActivityCoordinator {
     }
 
     private func notify(_ update: ActivityUpdate) async {
+        ClientLog.shared.record("activity", "notification state=\(update.state)")
         // Suppress local notification banner/sound if user is actively viewing this exact conversation in foreground.
         if UIApplication.shared.applicationState == .active,
            let visible = visibleSessionId,

@@ -308,6 +308,7 @@ final class ChatSession: ObservableObject {
     }
 
     func start() async {
+        ClientLog.shared.record("chat", "open id=\(conversationId ?? 0) agent=\(DesktopAgentIcon.type(for: agentType) ?? "custom")")
         stopped = false
         if case .closed = phase {
             await reconnect()
@@ -509,6 +510,7 @@ final class ChatSession: ObservableObject {
     }
 
     func send(text: String, attachments: [PromptAttachment]) async {
+        ClientLog.shared.record("chat", "send id=\(conversationId ?? 0) chars=\(text.count) files=\(attachments.count)")
         guard !isCompacting else { return }
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
         if blocks.isEmpty { return }
@@ -1152,6 +1154,7 @@ final class ChatSession: ObservableObject {
     }
 
     func stop() {
+        ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
         workspaceSyncTask?.cancel()
         checkPollTask?.cancel()
@@ -1337,6 +1340,7 @@ final class ChatSession: ObservableObject {
         phase = .connected
         let seq = intValue(frame["event_seq"]) ?? 0
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
+        ClientLog.shared.record("snapshot", "seq=\(seq) active=\(snapshot.hasActiveTurn) blocks=\(snapshot.liveBlocks.count)")
         if seq >= lastAppliedSeq {
             contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
             let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1448,7 +1452,12 @@ final class ChatSession: ObservableObject {
             if seq <= lastAppliedSeq { return }
             lastAppliedSeq = seq
         }
-        switch AcpEvent.parse(envelope) {
+        let event = AcpEvent.parse(envelope)
+        if ClientLog.shared.collecting {
+            let kind = Mirror(reflecting: event).children.first?.label ?? "event"
+            ClientLog.shared.record("acp", "seq=\(lastAppliedSeq) id=\(conversationId ?? 0) \(kind)")
+        }
+        switch event {
         case .contentDelta(let text, let parent):
             if let parent, !parent.isEmpty {
                 appendSubagentText(toolCallId: parent, text: text, thinking: false)

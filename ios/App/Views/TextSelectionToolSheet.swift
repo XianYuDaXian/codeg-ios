@@ -44,7 +44,7 @@ struct FileLinkTarget: Identifiable, Equatable {
                 rawPath = String(rawPath.dropFirst())
             }
         } else if scheme == nil || scheme == "" {
-            rawPath = url.path.removingPercentEncoding ?? url.path
+            rawPath = url.path
         } else if let s = scheme, s.count == 1, s.first?.isLetter == true {
             // Bare Windows path parsed as single-letter scheme like "C:/Users/..."
             let full = url.absoluteString.removingPercentEncoding ?? url.absoluteString
@@ -58,7 +58,7 @@ struct FileLinkTarget: Identifiable, Equatable {
             return nil
         }
 
-        rawPath = rawPath.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        rawPath = Self.normalizePath(rawPath.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !rawPath.isEmpty else { return nil }
 
         var lineStart: Int? = nil
@@ -97,35 +97,35 @@ struct FileLinkTarget: Identifiable, Equatable {
         let isAbsolute = normPath.hasPrefix("/") || Self.isWindowsAbsolute(normPath)
 
         if let root = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty {
-            let normRoot = Self.normalizePath(root).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let compareRoot = Self.isWindowsAbsolute(normRoot) ? normRoot.lowercased() : normRoot
-            let comparePath = Self.isWindowsAbsolute(normPath) ? normPath.lowercased() : normPath
+            let normRoot = Self.normalizePath(root)
+            let prefix = normRoot.hasSuffix("/") ? normRoot : normRoot + "/"
+            let windows = Self.isWindowsAbsolute(normRoot) || normRoot.hasPrefix("//")
 
             if !isAbsolute {
                 let rel = normPath.hasPrefix("./") ? String(normPath.dropFirst(2)) : normPath
-                return (rootPath: root, relPath: rel, isInsideWorkspace: true)
+                return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
             }
 
-            if comparePath.hasPrefix(compareRoot + "/") {
-                let dropLen = normRoot.count + 1
-                let rel = String(normPath.dropFirst(dropLen))
+            if let match = normPath.range(of: prefix, options: windows ? [.anchored, .caseInsensitive] : [.anchored]) {
+                let rel = String(normPath[match.upperBound...])
                 if !rel.isEmpty {
-                    return (rootPath: root, relPath: rel, isInsideWorkspace: true)
+                    return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
                 }
             }
         }
 
         // Outside active workspace (or chat mode without workspace): split into (parentDir, fileName)
         guard isAbsolute else { return nil }
-        let ns = normPath as NSString
-        let dir = ns.deletingLastPathComponent
-        let file = ns.lastPathComponent
+        guard let separator = normPath.lastIndex(of: "/") else { return nil }
+        let dir = String(normPath[...separator])
+        let file = String(normPath[normPath.index(after: separator)...])
         guard !dir.isEmpty, !file.isEmpty else { return nil }
         return (rootPath: dir, relPath: file, isInsideWorkspace: false)
     }
 
-    private static func normalizePath(_ p: String) -> String {
+    static func normalizePath(_ p: String) -> String {
         var s = p.replacingOccurrences(of: "\\", with: "/")
+        if s.hasPrefix("/"), isWindowsAbsolute(String(s.dropFirst())) { s.removeFirst() }
         while s.contains("//") && !s.hasPrefix("//") {
             s = s.replacingOccurrences(of: "//", with: "/")
         }

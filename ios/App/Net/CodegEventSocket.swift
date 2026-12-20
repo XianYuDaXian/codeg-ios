@@ -230,6 +230,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func setState(_ next: State) {
         guard state != next else { return }
+        ClientLog.shared.record("socket", "\(ObjectIdentifier(self).hashValue) \(state) -> \(next) generation=\(generation)")
         state = next
         onState?(next)
     }

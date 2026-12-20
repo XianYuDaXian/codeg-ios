@@ -1,0 +1,11 @@
+{
+  "agent": "grok",
+  "title": "灵动岛联调",
+  "style": { "fontSize": 13, "iconSize": 20, "fadeStart": 0.75 },
+  "steps": [
+    { "action": "think", "seconds": 6, "text": "第一帧：准备读取工作区" },
+    { "action": "command", "seconds": 6, "text": "第二帧：核对文件和目录", "alert": true },
+    { "action": "reply", "seconds": 6, "text": "第三帧：生成测试报告" },
+    { "action": "complete", "seconds": 12, "text": "第四帧：测试完成", "suggestion": "查看结果", "alert": true }
+  ]
+}

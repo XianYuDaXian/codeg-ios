@@ -3,12 +3,21 @@ import Foundation
 
 /// Live Activity content shared by the host app and the widget extension.
 struct CodegActivityAttributes: ActivityAttributes {
+    struct LabStyle: Codable, Hashable {
+        let fontSize: Double?
+        let iconSize: Double?
+        let fadeStart: Double?
+        var font: CGFloat { CGFloat(min(16, max(10, fontSize ?? 12))) }
+        var icon: CGFloat { CGFloat(min(24, max(14, iconSize ?? 19))) }
+        var fade: CGFloat { CGFloat(min(1, max(0.25, fadeStart ?? 0.8))) }
+    }
     static func badgeName(_ name: String) -> String {
         let compact = name.lowercased().filter { $0.isLetter }
         return compact.contains("antigravity") || compact == "agy" ? "AGY" : name
     }
 
     struct ContentState: Codable, Hashable {
+        var labStyle: LabStyle?
         var turnId: String
         var activityState: String
         var startedAt: Double

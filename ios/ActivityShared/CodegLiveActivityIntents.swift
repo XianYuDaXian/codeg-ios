@@ -4,10 +4,25 @@ import Foundation
 /// Host-app dispatcher invoked by `LiveActivityIntent` actions executed inside the main app process.
 @MainActor
 enum CodegLiveActivityActionBridge {
+    static var onLabAction: ((Bool) -> Void)?
     static var onRespondPermission: ((_ serverId: String, _ connectionId: String, _ requestId: String, _ optionId: String) async -> Void)?
     static var onCancel: ((_ serverId: String, _ connectionId: String) async -> Void)?
     static var onQuickPrompt: ((_ serverId: String, _ sessionId: String, _ connectionId: String, _ text: String) async -> Void)?
     static var onToggleVoice: ((_ serverId: String, _ sessionId: String, _ connectionId: String) async -> Void)?
+}
+
+struct IslandLabIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "灵动岛测试"
+    @Parameter(title: "停止测试") var stop: Bool
+
+    init() { stop = false }
+    init(stop: Bool) { self.stop = stop }
+
+    func perform() async throws -> some IntentResult {
+        let shouldStop = stop
+        await MainActor.run { CodegLiveActivityActionBridge.onLabAction?(shouldStop) }
+        return .result()
+    }
 }
 
 @available(iOS 17.0, *)

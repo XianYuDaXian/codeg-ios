@@ -777,15 +777,33 @@ final class CodegClient {
         return try JSONDecoder().decode(String.self, from: data)
     }
 
+    static func downloadPaths(rootPath: String, path: String) throws -> (root: String, relative: String) {
+        let root = FileLinkTarget.normalizePath(rootPath)
+        var relative = FileLinkTarget.normalizePath(path)
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        let windows = root.hasPrefix("//") || root.dropFirst().hasPrefix(":/")
+        if let range = relative.range(of: prefix, options: windows ? [.anchored, .caseInsensitive] : [.anchored]) {
+            relative.removeSubrange(range)
+        }
+        if relative.hasPrefix("./") { relative.removeFirst(2) }
+        guard !root.isEmpty, !relative.hasPrefix("/"), !relative.dropFirst().hasPrefix(":/"),
+              !relative.split(separator: "/").contains("..") else {
+            throw CodegAPIError(code: "bad_path", message: "文件路径与工作区不匹配", status: nil)
+        }
+        return (root, relative)
+    }
+
     func downloadWorkspaceFile(rootPath: String, path: String) async throws -> Data {
+        let target = try Self.downloadPaths(rootPath: rootPath, path: path)
         do {
             return try await perform("download_workspace_file", args: [
-                "rootPath": rootPath,
-                "path": path,
+                "rootPath": target.root,
+                "path": target.relative,
             ])
-        } catch {
+        } catch let error as CodegAPIError where error.status == 405 || (error.status == 404 && error.code == nil) {
             // Fallback for older servers without `/api/download_workspace_file`
-            let b64 = try await readWorkspaceFileBase64(rootPath: rootPath, path: path, maxBytes: 32_000_000)
+            ClientLog.shared.record("download", "base64 fallback")
+            let b64 = try await readWorkspaceFileBase64(rootPath: target.root, path: target.relative, maxBytes: 32_000_000)
             guard let decoded = Data(base64Encoded: b64) else {
                 throw CodegAPIError(code: nil, message: "文件解码失败", status: nil)
             }
@@ -794,9 +812,10 @@ final class CodegClient {
     }
 
     func downloadWorkspaceDir(rootPath: String, path: String) async throws -> Data {
-        try await perform("download_workspace_dir", args: [
-            "rootPath": rootPath,
-            "path": path,
+        let target = try Self.downloadPaths(rootPath: rootPath, path: path)
+        return try await perform("download_workspace_dir", args: [
+            "rootPath": target.root,
+            "path": target.relative,
         ])
     }
 
@@ -920,17 +939,34 @@ final class CodegClient {
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let start = ProcessInfo.processInfo.systemUptime
+        let route = request.url?.pathComponents.drop(while: { $0 != "api" }).dropFirst().first ?? "request"
+        let operation = route.range(of: "^[a-z_]+$", options: .regularExpression) != nil ? route : "other"
+        let trace = String(UUID().uuidString.prefix(6))
+        ClientLog.shared.record("http", "\(trace) start \(operation)")
+        var status = 0
+        var bytes = 0
+        var networkError = 0
+        defer {
+            let duration = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            ClientLog.shared.record("http", "\(trace) \(operation) status=\(status) network=\(networkError) bytes=\(bytes) ms=\(duration)")
+        }
         let body: Data
         let response: URLResponse
         do {
             (body, response) = try await session.data(for: request)
         } catch is CancellationError {
+            networkError = NSURLErrorCancelled
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
+            networkError = NSURLErrorCancelled
             throw CancellationError()
         } catch {
+            networkError = (error as NSError).code
             throw CodegAPIError(code: "network", message: "网络请求失败", status: nil)
         }
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        bytes = body.count
         try throwIfNeeded(body: body, response: response)
         return (body, response)
     }

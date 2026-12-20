@@ -88,6 +88,11 @@ struct SettingsView: View {
 
                 // 3. Local iOS Client Settings
                 Section("本机 iOS 客户端") {
+                    NavigationLink {
+                        DiagnosticsView()
+                    } label: {
+                        settingsRow(icon: "waveform.path.ecg", title: "调试日志", detail: "灵动岛实验室")
+                    }
                     Toggle(isOn: $model.bgKeepAliveEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("任务期后台按需保活")

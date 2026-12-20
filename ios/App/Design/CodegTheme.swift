@@ -254,6 +254,9 @@ struct CodegButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
             .opacity(configuration.isPressed ? 0.78 : 1)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { ClientLog.shared.record("ui", "button press") }
+            }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }

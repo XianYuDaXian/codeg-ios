@@ -23,7 +23,7 @@ struct CodegLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
-                        ActivityAgentMark(state: state, size: 19)
+                        ActivityAgentMark(state: state, size: state.labStyle?.icon ?? 19)
                         Text(shortAgentLabel(state.agentName))
                             .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     }
@@ -77,7 +77,7 @@ struct CodegLiveActivityWidget: Widget {
         let state = context.state
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                ActivityAgentMark(state: state, size: 23)
+                ActivityAgentMark(state: state, size: state.labStyle?.icon ?? 23)
                 Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
                     .foregroundStyle(.white).font(.system(size: 15, weight: .semibold))
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
@@ -115,7 +115,15 @@ struct CodegLiveActivityWidget: Widget {
             || state.agentName == "助手"
 
         HStack(spacing: 10) {
-            if state.activityState == CodegActivityState.waiting,
+            if attrs.sessionId == "island-lab" {
+                Button(intent: IslandLabIntent(stop: false)) {
+                    Text(state.promptSuggestion ?? "重播测试").lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 36).background(.blue.opacity(0.35), in: Capsule())
+                }.buttonStyle(.plain)
+                Button(intent: IslandLabIntent(stop: true)) {
+                    Text("结束测试").frame(maxWidth: .infinity, minHeight: 36).background(.red.opacity(0.24), in: Capsule())
+                }.buttonStyle(.plain)
+            } else if state.activityState == CodegActivityState.waiting,
                let cid = state.connectionId,
                let reqId = state.pendingRequestId,
                let allowId = state.pendingAllowOptionId {
@@ -190,8 +198,10 @@ struct CodegLiveActivityWidget: Widget {
                         .background(.white.opacity(0.08), in: Capsule())
                 }
             }
-            voiceJumpLink(context: context, label: "语音")
-                .frame(minWidth: 70)
+            if attrs.sessionId != "island-lab" {
+                voiceJumpLink(context: context, label: "语音")
+                    .frame(minWidth: 70)
+            }
         }
         .frame(height: 36)
     }
@@ -236,7 +246,8 @@ struct CodegLiveActivityWidget: Widget {
         for context: ActivityViewContext<CodegActivityAttributes>,
         action: String? = nil
     ) -> URL? {
-        CodegActivityLink.url(
+        guard context.attributes.sessionId != "island-lab" else { return nil }
+        return CodegActivityLink.url(
             sessionId: context.attributes.sessionId,
             serverId: context.attributes.serverId,
             turnId: context.state.turnId,
@@ -306,9 +317,9 @@ private struct ActivityLines: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .clipped()
-                .mask(LinearGradient(stops: [.init(color: .white, location: 0.8), .init(color: .clear, location: 1)],
+                .mask(LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.8), .init(color: .clear, location: 1)],
                                      startPoint: .leading, endPoint: .trailing))
         }
-        .font(.system(size: 12)).lineLimit(1).frame(height: 16)
+        .font(.system(size: state.labStyle?.font ?? 12)).lineLimit(1).frame(height: (state.labStyle?.font ?? 12) + 4)
     }
 }

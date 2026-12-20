@@ -174,6 +174,7 @@ struct AuxiliaryPanelView: View {
     @State private var showImageFullscreen = false
     @State private var loadingPreview = false
     @State private var downloadingFile = false
+    @State private var downloadFailure: String?
     @State private var shareFileItem: ShareURLItem?
     @State private var fileActionFeedback: String?
     @State private var copiedPreviewPath = false
@@ -317,8 +318,12 @@ struct AuxiliaryPanelView: View {
         .onChange(of: fileSearch) { _, _ in
             rebuildFlatRows()
         }
+        .alert("下载失败", isPresented: Binding(get: { downloadFailure != nil }, set: { if !$0 { downloadFailure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(downloadFailure ?? "") }
         .sheet(item: $shareFileItem) { item in
             ShareFileActivitySheet(url: item.url)
+                .onAppear { ClientLog.shared.record("download", "share sheet opened") }
         }
         .environment(\.openURL, OpenURLAction { url in
             if url.scheme?.lowercased() == "codeg" {
@@ -392,6 +397,7 @@ struct AuxiliaryPanelView: View {
                     let selected = activeTab == tab
                     let badge = tabBadge(tab)
                     Button {
+                        ClientLog.shared.record("panel", "select \(tab.rawValue)")
                         controller.activeTab = tab
                     } label: {
                         HStack(spacing: 5) {
@@ -1671,6 +1677,8 @@ struct AuxiliaryPanelView: View {
     private func downloadAndShare(rootPath: String, relPath: String, isDir: Bool) async {
         guard let client = model.apiClient, !downloadingFile else { return }
         downloadingFile = true
+        let windows = FileLinkTarget.normalizePath(rootPath).dropFirst().hasPrefix(":/")
+        ClientLog.shared.record("download", "start dir=\(isDir) windows=\(windows) driveSlash=\(rootPath.hasPrefix("/") && windows) depth=\(relPath.split(separator: "/").count)")
         defer { downloadingFile = false }
         do {
             let data: Data
@@ -1683,13 +1691,18 @@ struct AuxiliaryPanelView: View {
                 data = try await client.downloadWorkspaceFile(rootPath: rootPath, path: relPath)
                 fileName = rawName.isEmpty ? "download.bin" : rawName
             }
+            ClientLog.shared.record("download", "received bytes=\(data.count)")
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-downloads", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let localURL = dir.appendingPathComponent(fileName)
             try data.write(to: localURL, options: .atomic)
+            ClientLog.shared.record("download", "local write complete")
             shareFileItem = ShareURLItem(url: localURL)
+        } catch is CancellationError {
+            ClientLog.shared.record("download", "cancelled")
         } catch {
-            showFileFeedback("下载失败：\(error.localizedDescription)")
+            ClientLog.shared.record("download", "failed status=\((error as? CodegAPIError)?.status ?? 0) code=\((error as NSError).code)")
+            downloadFailure = error.localizedDescription
         }
     }
 

@@ -51,6 +51,7 @@ final class BackgroundKeepAlive {
 
     private func reconcile() {
         let shouldRun = isEnabled && activeTaskCount > 0 && !suspendedForAudio
+        ClientLog.shared.record("background", "keepAlive=\(shouldRun) tasks=\(activeTaskCount) audio=\(suspendedForAudio)")
         if shouldRun {
             startInternal()
         } else {

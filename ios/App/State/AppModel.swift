@@ -244,6 +244,13 @@ final class AppModel: ObservableObject {
     private let store = ServerStore()
     private let voice = VoiceController()
     private let keepAlive = BackgroundKeepAlive()
+    private var liveCount = 0
+    private var testingIsland = false
+
+    func setLabActive(_ active: Bool) {
+        testingIsland = active
+        keepAlive.setActiveTaskCount(liveCount + (active ? 1 : 0))
+    }
     private let openRelay: ActivityOpenRelay
     private let activity: ActivityCoordinator
     private var client: CodegClient? {
@@ -329,7 +336,9 @@ final class AppModel: ObservableObject {
             relay.open?(type, payload)
         }
         activity.onActiveCountChanged = { [weak self] count in
-            self?.keepAlive.setActiveTaskCount(count)
+            guard let self else { return }
+            self.liveCount = count
+            self.keepAlive.setActiveTaskCount(count + (self.testingIsland ? 1 : 0))
         }
         activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError in
             self?.presentForegroundToast(sessionId: sessionId, title: title, subtitle: subtitle, isError: isError)
@@ -605,6 +614,7 @@ final class AppModel: ObservableObject {
     }
 
     private func receiveWorkspaceChange(_ change: ConversationChange) {
+        ClientLog.shared.record("workspace", Mirror(reflecting: change).children.first?.label ?? "reload")
         workspaceRevision += 1
         var rows = conversationSummaries
         guard change.apply(to: &rows) else {
@@ -1512,6 +1522,7 @@ final class AppModel: ObservableObject {
     // MARK: - Voice & TTS
 
     func startSpeech(sessionId: String?) {
+        ClientLog.shared.record("voice", "start")
         guard let server = activeServer, let token = store.token(for: server.id) else {
             voiceUI.speechError = "还没有可用的服务器令牌"
             return
@@ -1533,6 +1544,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopSpeech() {
+        ClientLog.shared.record("voice", "stop")
         // Flip UI state immediately so the waveform button animates back on the very first frame (120fps)
         voiceUI.isRecording = false
         voiceUI.isStoppingSpeech = true
@@ -1631,6 +1643,7 @@ final class AppModel: ObservableObject {
     }
 
     private func activityUpdate(_ signal: ActivitySignal) {
+        ClientLog.shared.record("activity", "event state=\(signal.state) chars=\(signal.summaryText.count) command=\(signal.commandDescription != nil)")
         guard let server = activeServer else { return }
         guard CodegActivityLink.isSessionToken(signal.sessionId), CodegActivityLink.isSessionToken(signal.turnId) else {
             return
