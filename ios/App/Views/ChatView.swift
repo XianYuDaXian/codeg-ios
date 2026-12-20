@@ -20,6 +20,7 @@ struct ChatView: View {
     @State private var showFolderPicker = false
     @State private var showAsyncTaskSheet = false
     @State private var scrollTargetTurnId: String? = nil
+    @State private var expandedPendingUser = false
 
     // Isolated controller (NOT @ObservedObject on ChatView) so aux panel transitions never re-render ChatView
     @State private var auxController = AuxPanelController()
@@ -500,7 +501,7 @@ struct ChatContent: View {
                                                 BlockImage(rawData: only.data, mimeType: only.mimeType)
                                             }
                                             if let pending = session.pendingUserText, !pending.isEmpty {
-                                                UserBubble(text: pending)
+                                                UserBubble(text: pending, isCollapsible: true, expanded: $expandedPendingUser)
                                             }
                                         }
                                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -606,6 +607,9 @@ struct ChatContent: View {
                         .onChange(of: session.pendingUserImages.count) { _, _ in
                             scroll(proxy, animated: true)
                         }
+                        .onChange(of: session.pendingUserText) { _, _ in
+                            expandedPendingUser = false
+                        }
                         .onChange(of: scrollTargetTurnId) { _, target in
                             guard let target else { return }
                             isNearBottom = false
@@ -646,6 +650,22 @@ struct ChatContent: View {
                                 model.setVisibleConversationId(nextId)
                             }
                         }
+                    }
+
+                    if expandedPendingUser {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { expandedPendingUser = false }
+                        } label: {
+                            Label("收起长消息", systemImage: "chevron.down")
+                                .font(CodegTheme.caption.weight(.semibold))
+                                .foregroundStyle(palette.text)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(palette.elevated, in: Capsule())
+                                .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 8)
+                        .zIndex(3)
                     }
 
                     // Bottom-centered floating "Scroll to Latest" button

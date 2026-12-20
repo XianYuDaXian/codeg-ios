@@ -307,6 +307,16 @@ struct TurnView: View {
                 copied = false
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if isCollapsible && text.count > 420 && !expanded {
+                Button("展开") { expanded = true }
+                    .font(CodegTheme.micro.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(palette.surface, in: Capsule())
+                    .padding(6)
+            }
+        }
         .sheet(item: $shareItem) { item in
             ShareActivitySheet(text: item.text)
         }
@@ -971,7 +981,8 @@ struct TurnStepsCollapseGroup: View {
                         stepPieceView(piece)
                     }
                 }
-                .padding(.leading, 14)
+                .padding(.leading, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .leading) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1194,13 +1205,24 @@ struct UserBubble: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.messageActions) private var messageActions
     let text: String
+    var isCollapsible: Bool = false
+    @Binding var expanded: Bool
     @State private var shareItem: ShareTextItem?
+
+    init(text: String, isCollapsible: Bool = false, expanded: Binding<Bool> = .constant(false)) {
+        self.text = text
+        self.isCollapsible = isCollapsible
+        _expanded = expanded
+    }
 
     var body: some View {
         HStack {
             Spacer(minLength: 48)
             Text(text)
                 .font(CodegTheme.body)
+                .lineLimit(isCollapsible && !expanded ? 8 : nil)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(palette.userBubbleText)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 10)

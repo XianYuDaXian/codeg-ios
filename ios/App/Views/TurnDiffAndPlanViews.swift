@@ -1208,7 +1208,9 @@ struct ActivityToolRow: View {
                     Text(desc.verb)
                         .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
                         .foregroundStyle(palette.text)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(2)
+                        .layoutPriority(1)
 
                     if !desc.target.isEmpty {
                         Text(desc.target)
