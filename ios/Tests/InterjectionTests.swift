@@ -41,9 +41,9 @@ final class InterjectionTests: XCTestCase {
         ]
         let active: [String: Any] = ["status": "prompting", "feedback": notes]
         XCTAssertEqual(CodegSnapshotParser.parse(active, eventSeq: 1, agentType: "grok").liveBlocks.map(\.id),
-                       ["steering-2", "steering-3"])
+                       ["steering-1", "steering-2", "steering-3"])
         XCTAssertEqual(CodegSnapshotParser.parse(active, eventSeq: 1, agentType: "codex").liveBlocks.map(\.id),
-                       ["steering-3"])
+                       ["steering-1", "steering-2", "steering-3"])
         XCTAssertTrue(CodegSnapshotParser.parse(["feedback": notes], eventSeq: 2).liveBlocks.isEmpty)
     }
 
@@ -66,6 +66,16 @@ final class InterjectionTests: XCTestCase {
         XCTAssertEqual(blocks.map(\.id), ["steering-f", "later"])
         let bubble = try XCTUnwrap(LiveTurnSegment.split(blocks).first?.feedback)
         XCTAssertEqual(bubble.images.first?.data, Data([1, 2]))
+    }
+
+    func testAntigravityAndCodexNativeFeedback() {
+        for agent in ["antigravity", "codex"] {
+            let snapshot = CodegSnapshotParser.parse(["status": "prompting", "feedback": [
+                ["id": "n", "text": "新增要求", "status": "sent"]
+            ]], eventSeq: 2, agentType: agent)
+            XCTAssertEqual(snapshot.liveBlocks.map(\.id), ["steering-n"])
+        }
+        XCTAssertEqual(AcpEvent.parse(["type": "feedback_consumed", "ids": ["n"]]), .feedbackConsumed(["n"]))
     }
 
     func testNativeCommandAndRefusal() {

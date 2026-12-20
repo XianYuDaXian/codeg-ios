@@ -2,6 +2,13 @@ import XCTest
 @testable import Codeg
 
 final class TurnExperienceTests: XCTestCase {
+    func testActivityBadge() {
+        for name in ["Google AntiGravity", "Google Anti Gravity", "anti-gravity", "AGY"] {
+            XCTAssertEqual(CodegActivityAttributes.badgeName(name), "AGY")
+        }
+        XCTAssertEqual(CodegActivityAttributes.badgeName("Codex"), "Codex")
+    }
+
     func testClockDoesNotRestartOnResumeButAllowsNewPrompt() {
         let initial: Int64 = 1_800_000_000_000
         let later = initial + 90_000

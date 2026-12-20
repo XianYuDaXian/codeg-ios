@@ -11,7 +11,7 @@ struct LiveFeedbackBubble: Identifiable, Equatable {
     let id: String
     let text: String
     let images: [PendingUserImage]
-    let status: String
+    var status: String
 
     init(id: String, text: String, images: [PendingUserImage] = [], status: String) {
         self.id = id
@@ -37,8 +37,8 @@ struct LiveFeedbackBubble: Identifiable, Equatable {
         self.init(id: id, text: text, images: images, status: CodegJSONRead.string(raw["status"]) ?? "delivered")
     }
 
-    func isVisible(grok: Bool) -> Bool {
-        status == "delivered" || status == "sent" || (grok && status == "queued")
+    var isVisible: Bool {
+        ["delivered", "sent", "pending", "queued", "submitted", "completed"].contains(status)
     }
 }
 
@@ -46,10 +46,10 @@ extension Array where Element == LiveBlock {
     mutating func adoptFeedback(_ item: LiveFeedbackBubble) {
         let key = "steering-\(item.id)"
         if let i = firstIndex(where: { $0.id == key }) {
-            // An interaction acknowledgement can precede the hydrated feedback event.
-            if case .steering(let old) = self[i].kind, old.images.isEmpty, !item.images.isEmpty {
-                self[i].kind = .steering(item)
-            }
+            guard case .steering(let old) = self[i].kind else { return }
+            let status = old.status == "delivered" ? old.status : item.status
+            self[i].kind = .steering(LiveFeedbackBubble(id: item.id, text: item.text,
+                images: item.images.isEmpty ? old.images : item.images, status: status))
         } else {
             append(LiveBlock(id: key, kind: .steering(item)))
         }
@@ -179,10 +179,6 @@ final class ChatSession: ObservableObject {
     }
 
     /// Antigravity does not support image/file interjection mid-turn; queue and auto-send on turn finish or stop.
-    var supportsImageInterjection: Bool {
-        agentType.lowercased() != "antigravity"
-    }
-
     var canFork: Bool {
         (isConnected || isPrompting) && conversationId != nil && supportsFork && connectionIdValue != nil
     }
@@ -559,8 +555,7 @@ final class ChatSession: ObservableObject {
     }
 
     /// Mid-turn interjection ("插话") while the agent is actively prompting.
-    /// If the agent (e.g. Antigravity) does not support image/attachment interjection,
-    /// queues the message and automatically sends it once the turn completes or is manually stopped.
+    /// Negotiate attachments through the active connection; only queue a definite refusal.
     @discardableResult
     func sendFeedback(text: String, attachments: [PromptAttachment]) async -> Bool {
         guard !isCompacting else { return false }
@@ -568,14 +563,6 @@ final class ChatSession: ObservableObject {
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         guard isPrompting, let cid = connectionIdValue else {
             await send(text: text, attachments: attachments)
-            return true
-        }
-        if !supportsImageInterjection && !attachments.isEmpty {
-            enqueueFollowup(
-                text: trimmed,
-                attachments: attachments,
-                reason: "Antigravity 不支持带图插话，已转为排队（回合结束或手动停止后自动发出）"
-            )
             return true
         }
         let blocks = attachments.isEmpty ? nil : PromptBlocks.blocks(text: trimmed, attachments: attachments)
@@ -601,13 +588,24 @@ final class ChatSession: ObservableObject {
                 return true
             }
             let outcome = try await client.submitSessionFeedback(connectionId: cid, text: apiText, blocks: blocks)
-            if outcome == "rerouted" {
+            if outcome.kind == "rerouted" {
+                if isPrompting {
+                    enqueueFollowup(text: trimmed, attachments: attachments, reason: "当前回合无法接收插话，已排队")
+                    return true
+                }
                 await send(text: text, attachments: attachments)
                 return true
             }
-            guard outcome == "submitted" else {
+            guard outcome.kind == "submitted" else {
                 showTransientNotice("插话未被接受")
                 return false
+            }
+            if let item = outcome.item, isPrompting, connectionIdValue == cid, started == turnStartedAtMs {
+                guard item.isVisible else {
+                    showTransientNotice("插话未确认：\(item.status)")
+                    return false
+                }
+                liveBlocks.adoptFeedback(item)
             }
             showTransientNotice("已提交插话")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
@@ -624,16 +622,8 @@ final class ChatSession: ObservableObject {
                 return false
             }
         } catch {
-            if !attachments.isEmpty && isPrompting {
-                enqueueFollowup(
-                    text: trimmed,
-                    attachments: attachments,
-                    reason: "带附件插话受限，已自动转为排队发送"
-                )
-            } else {
-                showTransientNotice("插话失败：\(readable(error))")
-                return false
-            }
+            showTransientNotice("插话未确认：\(readable(error))")
+            return false
         }
         return true
     }
@@ -1486,7 +1476,13 @@ final class ChatSession: ObservableObject {
                 Task { [weak self] in await self?.loadMessageChecks() }
             }
         case .feedbackSubmitted(let item):
-            if item.isVisible(grok: agentType.lowercased() == "grok") { liveBlocks.adoptFeedback(item) }
+            if item.isVisible { liveBlocks.adoptFeedback(item) }
+        case .feedbackConsumed(let ids):
+            for index in liveBlocks.indices {
+                guard case .steering(var item) = liveBlocks[index].kind, ids.contains(item.id) else { continue }
+                item.status = "delivered"
+                liveBlocks[index].kind = .steering(item)
+            }
         case .feedbackFailed(let id, let message):
             liveBlocks.removeAll { $0.id == "steering-\(id)" }
             showTransientNotice("插话失败：\(message)")

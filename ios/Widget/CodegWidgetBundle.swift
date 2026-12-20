@@ -51,7 +51,7 @@ struct CodegLiveActivityWidget: Widget {
                                 .padding(.vertical, 3)
                                 .background(.white.opacity(0.12), in: Capsule())
                         }
-                        if isLive(state.activityState) && !context.isStale {
+                        if isLive(state.activityState) {
                             Text(timerStartDate(timerOrigin), style: .timer)
                                 .font(.caption.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.9))
@@ -105,7 +105,7 @@ struct CodegLiveActivityWidget: Widget {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(state.isRecordingVoice ? Color.red : accentColor(for: state.activityState))
             } compactTrailing: {
-                if isLive(state.activityState) && !context.isStale {
+                if isLive(state.activityState) {
                     Text(timerStartDate(timerOrigin), style: .timer)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
@@ -272,10 +272,9 @@ struct CodegLiveActivityWidget: Widget {
     }
 
     private func shortAgentLabel(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = CodegActivityAttributes.badgeName(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let lower = trimmed.lowercased()
-        if lower.contains("antigravity") || lower.contains("anti gravity") { return "AGY" }
         if lower.contains("claude") { return "Claude" }
         if lower.contains("codex") { return "Codex" }
         if lower.contains("gemini") { return "Gemini" }
@@ -365,8 +364,7 @@ private struct CodegLockScreenView: View {
                     )
                 Spacer(minLength: 4)
                 if !state.agentName.isEmpty {
-                    let lower = state.agentName.lowercased()
-                    let short = (lower.contains("antigravity") || lower.contains("anti gravity")) ? "AGY" : state.agentName
+                    let short = CodegActivityAttributes.badgeName(state.agentName)
                     Text(short)
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.68))

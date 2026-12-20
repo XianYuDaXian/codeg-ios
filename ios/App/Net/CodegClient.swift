@@ -848,7 +848,7 @@ final class CodegClient {
         connectionId: String,
         text: String,
         blocks: [[String: Any]]? = nil
-    ) async throws -> String {
+    ) async throws -> (kind: String, item: LiveFeedbackBubble?) {
         var args: [String: Any] = [
             "connectionId": connectionId,
             "text": text,
@@ -857,11 +857,11 @@ final class CodegClient {
             args["blocks"] = blocks
         }
         let data = try await perform("submit_session_feedback", args: args)
-        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let kind = dict["kind"] as? String {
-            return kind
+        guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CodegAPIError(code: nil, message: "无法确认插话结果", status: nil)
         }
-        return "submitted"
+        let kind = dict["kind"] as? String ?? "submitted"
+        return (kind, LiveFeedbackBubble(raw: dict["item"] as? [String: Any] ?? dict))
     }
 
     func polishSpeech(text: String) async throws -> SpeechPolishResponse {

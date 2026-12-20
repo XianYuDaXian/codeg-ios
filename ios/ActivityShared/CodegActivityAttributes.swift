@@ -3,6 +3,11 @@ import Foundation
 
 /// Live Activity content shared by the host app and the widget extension.
 struct CodegActivityAttributes: ActivityAttributes {
+    static func badgeName(_ name: String) -> String {
+        let compact = name.lowercased().filter { $0.isLetter }
+        return compact.contains("antigravity") || compact == "agy" ? "AGY" : name
+    }
+
     struct ContentState: Codable, Hashable {
         var turnId: String
         var activityState: String
@@ -42,7 +47,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.startedAt = startedAt > 0 ? startedAt : updatedAt
             self.updatedAt = updatedAt
             self.sessionTitle = sessionTitle
-            self.agentName = agentName
+            self.agentName = CodegActivityAttributes.badgeName(agentName)
             self.phaseLabel = phaseLabel
             self.summaryText = summaryText
             self.promptSuggestion = promptSuggestion

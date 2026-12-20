@@ -497,10 +497,8 @@ final class AppModel: ObservableObject {
             return
         }
         guard !target.connectionId.isEmpty, let client = clientForServer(target.serverId) else { return }
-        if let outcome = try? await client.submitSessionFeedback(connectionId: target.connectionId, text: trimmed),
-           outcome != "rerouted" {
-            return
-        }
+        guard let outcome = try? await client.submitSessionFeedback(connectionId: target.connectionId, text: trimmed),
+              outcome.kind == "rerouted" else { return }
         try? await client.prompt(
             connectionId: target.connectionId,
             blocks: [["type": "text", "text": trimmed]],

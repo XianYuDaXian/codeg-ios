@@ -26,6 +26,7 @@ enum AcpEvent: Equatable {
     case conversationLinked(conversationId: Int, folderId: Int?)
     case userMessage(PendingUserMessage)
     case feedbackSubmitted(LiveFeedbackBubble)
+    case feedbackConsumed([String])
     case feedbackFailed(id: String, message: String)
     case error(message: String, code: String?)
     case statusChanged(status: String)
@@ -112,6 +113,8 @@ enum AcpEvent: Equatable {
         case "feedback_submitted":
             guard let item = LiveFeedbackBubble(raw: CodegJSONRead.object(raw["item"])) else { return .unknown(type) }
             return .feedbackSubmitted(item)
+        case "feedback_consumed":
+            return .feedbackConsumed(raw["ids"] as? [String] ?? [])
         case "feedback_failed":
             return .feedbackFailed(id: CodegJSONRead.string(raw["id"]) ?? "", message: CodegJSONRead.string(raw["message"]) ?? "")
         case "user_message":
@@ -186,9 +189,8 @@ enum CodegSnapshotParser {
         }
         // Older snapshots have feedback but no in-stream steering anchors.
         if !live.isEmpty || CodegJSONRead.string(raw["status"]) == "prompting" {
-            let grok = (agentType ?? CodegJSONRead.string(raw["agent_type"]))?.lowercased() == "grok"
             for value in CodegJSONRead.array(raw["feedback"]) {
-                if let item = LiveFeedbackBubble(raw: CodegJSONRead.object(value)), item.isVisible(grok: grok) {
+                if let item = LiveFeedbackBubble(raw: CodegJSONRead.object(value)), item.isVisible {
                     blocks.adoptFeedback(item)
                 }
             }

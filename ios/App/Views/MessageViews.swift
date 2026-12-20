@@ -1077,7 +1077,7 @@ private struct SteeringBubble: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
-            Text("已插话")
+            Text(item.status == "pending" ? "等待智能体读取" : item.status == "queued" ? "插话已排队" : "已插话")
                 .font(CodegTheme.micro.weight(.semibold))
                 .foregroundStyle(palette.accent)
                 .padding(.trailing, 4)

@@ -43,7 +43,90 @@ struct ComposerBar: View {
     @State private var cachedMentionCommits: [GitLogEntry] = []
     @State private var loadedMentionWorkspace: String?
 
-    var body: some View {
+    private var inputCard: some View {
+        // Floating Island Input Card
+        VStack(alignment: .leading, spacing: 8) {
+            if let quoted = quotedText, !quoted.isEmpty {
+                quotedReplyBanner(quoted)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(attachments) { item in
+                            attachmentCard(item)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            if let suggestion = session.promptSuggestion, !session.isPrompting,
+               text.isEmpty, attachments.isEmpty, quotedText == nil, !voiceUI.isRecording {
+                Button {
+                    text = suggestion
+                    isInputFocused = true
+                } label: {
+                    Label(suggestion, systemImage: "arrow.up.left")
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                        .font(CodegTheme.caption).foregroundStyle(palette.accent)
+                        .padding(.horizontal, 4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("采用建议：\(suggestion)")
+            }
+            PasteableTextView(
+                text: Binding(get: { text }, set: { value in
+                    morphTask?.cancel()
+                    morphHighlightIndex = nil
+                    morphDimmedSuffixCount = 0
+                    speechRevision = nil
+                    text = value
+                }),
+                isFocused: $isInputFocused,
+                measuredHeight: $inputHeight,
+                placeholder: fieldPrompt,
+                textColor: UIColor(palette.text),
+                placeholderColor: UIColor(palette.textTertiary),
+                tintColor: UIColor(palette.accent),
+                dimmedSuffixCount: activeDimmedSuffixCount,
+                highlightCharIndex: morphHighlightIndex,
+                onPastePayloads: { payloads in
+                    uploadPastedPayloads(payloads)
+                }
+            )
+            .frame(height: inputHeight)
+            .padding(.horizontal, 2)
+
+            HStack(spacing: 8) {
+                Button {
+                    showAttachSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.text)
+                        .frame(width: 36, height: 36)
+                        .background(palette.elevated, in: Circle())
+                }
+                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("添加文件到对话框")
+
+                Spacer()
+
+                trailingButtons
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous)
+                .stroke(palette.borderStrong, lineWidth: 0.6)
+        )
+    }
+
+    private var attachmentContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             GrokChildStrip(session: session)
             if !session.backgroundTasks.isEmpty {
@@ -141,86 +224,7 @@ struct ComposerBar: View {
                 .padding(.horizontal, 4)
             }
 
-            // Floating Island Input Card
-            VStack(alignment: .leading, spacing: 8) {
-                if let quoted = quotedText, !quoted.isEmpty {
-                    quotedReplyBanner(quoted)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                if !attachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attachments) { item in
-                                attachmentCard(item)
-                            }
-                        }
-                        .padding(.top, 2)
-                    }
-                }
-
-                if let suggestion = session.promptSuggestion, !session.isPrompting,
-                   text.isEmpty, attachments.isEmpty, quotedText == nil, !voiceUI.isRecording {
-                    Button {
-                        text = suggestion
-                        isInputFocused = true
-                    } label: {
-                        Label(suggestion, systemImage: "arrow.up.left")
-                            .lineLimit(2).multilineTextAlignment(.leading)
-                            .font(CodegTheme.caption).foregroundStyle(palette.accent)
-                            .padding(.horizontal, 4)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("采用建议：\(suggestion)")
-                }
-                PasteableTextView(
-                    text: Binding(get: { text }, set: { value in
-                        morphTask?.cancel()
-                        morphHighlightIndex = nil
-                        morphDimmedSuffixCount = 0
-                        speechRevision = nil
-                        text = value
-                    }),
-                    isFocused: $isInputFocused,
-                    measuredHeight: $inputHeight,
-                    placeholder: fieldPrompt,
-                    textColor: UIColor(palette.text),
-                    placeholderColor: UIColor(palette.textTertiary),
-                    tintColor: UIColor(palette.accent),
-                    dimmedSuffixCount: activeDimmedSuffixCount,
-                    highlightCharIndex: morphHighlightIndex,
-                    onPastePayloads: { payloads in
-                        uploadPastedPayloads(payloads)
-                    }
-                )
-                .frame(height: inputHeight)
-                .padding(.horizontal, 2)
-
-                HStack(spacing: 8) {
-                    Button {
-                        showAttachSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.text)
-                            .frame(width: 36, height: 36)
-                            .background(palette.elevated, in: Circle())
-                    }
-                    .buttonStyle(CodegButtonStyle())
-                    .accessibilityLabel("添加文件到对话框")
-
-                    Spacer()
-
-                    trailingButtons
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: CodegTheme.radiusInput, style: .continuous)
-                    .stroke(palette.borderStrong, lineWidth: 0.6)
-            )
+            inputCard
         }
         .sheet(isPresented: $showAttachSheet) {
             AttachmentPickerSheet(
@@ -257,6 +261,10 @@ struct ComposerBar: View {
                 loadingPhotos = false
             }
         }
+    }
+
+    private var dictationContent: some View {
+        attachmentContent
         .onChange(of: session.isCompacting) { _, active in
             guard active else { return }
             isInputFocused = false
@@ -281,6 +289,10 @@ struct ComposerBar: View {
             speechLiveDraftTail = ""
             runCharacterMorph(from: oldDraft, to: target, prefix: speechBase)
         }
+    }
+
+    private var draftContent: some View {
+        dictationContent
         .onAppear {
             syncDraftForCurrentKey()
             absorbPendingAttachments()
@@ -328,6 +340,10 @@ struct ComposerBar: View {
         .onChange(of: attachments) { _, _ in
             persistCurrentDraft()
         }
+    }
+
+    var body: some View {
+        draftContent
         .sheet(isPresented: $showBtwSheet) {
             SideQuestionSheet { question in
                 Task { await session.sendBtw(question: question) }
@@ -731,16 +747,15 @@ struct ComposerBar: View {
 
         if session.isPrompting {
             if canInterject {
-                let willQueue = !session.supportsImageInterjection && !attachments.isEmpty
                 Button(action: sendInterjection) {
-                    Image(systemName: willQueue ? "clock.arrow.circlepath" : "paperplane.fill")
+                    Image(systemName: "paperplane.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.sendForeground)
                         .frame(width: 36, height: 36)
                         .background(palette.accent, in: Circle())
                 }
                 .buttonStyle(CodegButtonStyle())
-                .accessibilityLabel(willQueue ? "加入排队发送" : "插话发送")
+                .accessibilityLabel("插话发送")
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
 
