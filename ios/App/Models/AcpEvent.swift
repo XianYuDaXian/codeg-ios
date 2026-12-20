@@ -183,6 +183,13 @@ extension LiveSnapshotState {
     }
 }
 
+extension ToolCallInfo {
+    // Codex reports failed MCP initialization outside the prompt lifecycle.
+    var isStartupReport: Bool {
+        id.hasPrefix("mcp_startup.") || (title.hasPrefix("mcp__") && title.hasSuffix("__startup"))
+    }
+}
+
 enum CodegSnapshotParser {
     static func parse(_ raw: [String: Any], eventSeq: Int, agentType: String? = nil) -> LiveSnapshotState {
         let tools = CodegJSONRead.array(raw["active_tool_calls"]).compactMap(CodegJSONRead.snapshotTool)
@@ -194,6 +201,13 @@ enum CodegSnapshotParser {
         var blocks = CodegJSONRead.liveBlocks(CodegJSONRead.array(live["content"]), toolsById: toolsById)
         if blocks.isEmpty {
             blocks = tools.map { LiveBlock(id: $0.id, kind: .toolCall($0)) }
+        }
+        let originalCount = blocks.count
+        if agentType == "codex" {
+            blocks.removeAll { block in
+                if case .toolCall(let tool) = block.kind { return tool.isStartupReport }
+                return false
+            }
         }
         // Older snapshots have feedback but no in-stream steering anchors.
         if !live.isEmpty || CodegJSONRead.string(raw["status"]) == "prompting" {
@@ -220,7 +234,7 @@ enum CodegSnapshotParser {
             folderId: CodegJSONRead.int(raw["folder_id"]),
             status: CodegJSONRead.string(raw["status"]),
             liveBlocks: blocks,
-            liveStartedAtMs: startedMs,
+            liveStartedAtMs: originalCount > 0 && blocks.isEmpty ? nil : startedMs,
             pendingPermission: CodegJSONRead.pendingPermission(raw["pending_permission"]),
             pendingQuestion: CodegJSONRead.pendingQuestion(raw["pending_question"]),
             pendingPlanApproval: CodegJSONRead.pendingPlan(raw["pending_plan_approval"]),
@@ -484,6 +498,7 @@ enum CodegJSONRead {
         let raw = object(value)
         guard let taskId = string(raw["task_id"]) ?? string(raw["taskId"]), !taskId.isEmpty else { return nil }
         return AsyncTaskRecord(
+            revision: int(raw["revision"]),
             taskId: taskId,
             name: string(raw["name"]) ?? taskId,
             taskType: string(raw["task_type"]) ?? "task",
@@ -506,6 +521,7 @@ enum CodegJSONRead {
         let raw = object(value)
         guard let taskId = string(raw["task_id"]) ?? string(raw["taskId"]), !taskId.isEmpty else { return nil }
         return AsyncTaskDeltaPayload(
+            revision: int(raw["revision"]),
             taskId: taskId,
             spawned: bool(raw["spawned"]) ?? false,
             name: string(raw["name"]),

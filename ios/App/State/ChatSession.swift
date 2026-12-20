@@ -114,7 +114,9 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
     @Published private(set) var pendingUserText: String?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
-    private var promptMessageId: String?
+    private(set) var promptMessageId: String?
+    private(set) var inFlightUserTurnId: String?
+    private(set) var historyRevision = 0
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
     /// Turns above the loaded history window (message navigator outline).
@@ -136,7 +138,10 @@ final class ChatSession: ObservableObject {
     @Published private(set) var keysmithBusy: Bool = false
     @Published private(set) var noticeMessage: String?
     @Published private(set) var asyncTasks: [AsyncTaskRecord] = []
-    private var dismissedTaskIds = Set<String>()
+    private let draftTaskScope = UUID()
+    private var taskHistory: ClearedTaskHistory {
+        ClearedTaskHistory(server: serverId, scope: conversationId.map { String($0) } ?? draftTaskScope.uuidString)
+    }
     @Published private(set) var subagents: [SubagentItem] = []
     @Published private(set) var availableCommands: [AvailableCommandInfo] = []
     @Published private(set) var grokInteractions: [GrokInteractionResult] = []
@@ -341,7 +346,7 @@ final class ChatSession: ObservableObject {
         await connect()
     }
 
-    func loadHistory() async {
+    func loadHistory(fromIndex: Int? = nil) async {
         guard !stopped, let id = conversationId else { return }
         let isInitialLoad = turns.isEmpty
         if isInitialLoad {
@@ -350,9 +355,10 @@ final class ChatSession: ObservableObject {
         let startedAt = Date()
         defer { isLoadingHistory = false }
         do {
-            let history: ChatHistoryWithUsage = try await client.call("get_folder_conversation", args: [
-                "conversationId": id, "tailTurns": 80,
-            ])
+            var args = ["conversationId": id]
+            if let fromIndex { args["fromIndex"] = fromIndex }
+            else { args["tailTurns"] = 80 }
+            let history: ChatHistoryWithUsage = try await client.call("get_folder_conversation", args: args)
             let detail = history.detail
             guard !stopped, conversationId == id else { return }
             if let external = detail.summary.externalId, !external.isEmpty, connectionIdValue == nil {
@@ -370,10 +376,19 @@ final class ChatSession: ObservableObject {
             if let stats = history.stats, stats != contextUsage.stats {
                 contextUsage.stats = stats
             }
+            inFlightUserTurnId = detail.inFlightUserTurnId
+            historyRevision += 1
+            let revision = historyRevision
+            navOutlineTurns = []
             turns = detail.turns
             if title == nil { title = detail.summary.title }
-            let before = detail.turnsOffset ?? detail.turns.count
-            Task { [weak self] in await self?.loadNavOutline(conversationId: id, beforeIndex: max(before, 1)) }
+            if let before = detail.turnsOffset, before > 0 {
+                Task { [weak self] in
+                    await self?.loadNavOutline(conversationId: id, beforeIndex: before,
+                                               hash: detail.prefixHash, count: detail.userTurnsBeforeOffset,
+                                               revision: revision)
+                }
+            }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
@@ -385,10 +400,24 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    private func loadNavOutline(conversationId id: Int, beforeIndex: Int) async {
-        guard let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex) else { return }
-        guard !stopped, conversationId == id else { return }
-        navOutlineTurns = outline.turns
+    private func loadNavOutline(conversationId id: Int, beforeIndex: Int, hash: String?, count: Int?, revision: Int) async {
+        let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex)
+        guard !stopped, conversationId == id, historyRevision == revision else { return }
+        if let outline, outline.turns.count == beforeIndex,
+           hash == nil || hash == outline.prefixHash,
+           count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
+            historyRevision += 1
+            navOutlineTurns = outline.turns
+        } else {
+            // A legacy server or a rewritten prefix needs a single consistent window.
+            await loadHistory(fromIndex: 0)
+        }
+    }
+
+    func resolveNavTarget(_ target: String) async -> Bool {
+        guard let index = navOutlineTurns.firstIndex(where: { $0.id == target }) else { return true }
+        await loadHistory(fromIndex: index)
+        return !stopped && turns.contains { $0.id == target }
     }
 
     func refreshChildConversations() async {
@@ -458,9 +487,13 @@ final class ChatSession: ObservableObject {
     }
 
     func clearSettledAsyncTasks() {
-        let settled = Set(backgroundTasks.filter { !$0.isRunning }.map(\.taskId))
-        dismissedTaskIds.formUnion(settled)
-        asyncTasks.removeAll { dismissedTaskIds.contains($0.taskId) }
+        let settled = backgroundTasks.filter { !$0.isRunning }
+        let ids = Set(settled.map(\.taskId))
+        var history = taskHistory
+        for task in settled {
+            history.clear(task.taskId, revision: task.revision, connection: connectionId, seq: lastAppliedSeq)
+        }
+        asyncTasks.removeAll { ids.contains($0.taskId) }
     }
 
     func loadTaskOutputFile(path: String) async -> String? {
@@ -1271,7 +1304,11 @@ final class ChatSession: ObservableObject {
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         if snapshot.supportsFork { supportsFork = true }
         if snapshot.supportsRewind { supportsRewind = true }
-        asyncTasks = snapshot.asyncTasks.filter { !dismissedTaskIds.contains($0.taskId) }
+        var history = taskHistory
+        asyncTasks = snapshot.asyncTasks.filter { task in
+            history.allows(task.taskId, running: task.isRunning, revision: task.revision,
+                           connection: connectionId, seq: lastAppliedSeq)
+        }
         syncLiveSubagentsFromBlocks()
         if isPrompting {
             completedSummary = nil
@@ -1375,6 +1412,7 @@ final class ChatSession: ObservableObject {
                 summaryText: currentSummaryExcerpt()
             )
         case .toolCall(let info):
+            if agentType == "codex", info.isStartupReport { return }
             upsertTool(info)
             if info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
@@ -1650,7 +1688,12 @@ final class ChatSession: ObservableObject {
     // MARK: - Async Tasks & Subagents
 
     private func applyAsyncTaskDelta(_ delta: AsyncTaskDeltaPayload) {
+        var history = taskHistory
+        guard history.allows(delta.taskId, running: ["running", "in_progress", "pending"].contains(delta.state ?? ""),
+                             revision: delta.revision, connection: connectionId, seq: lastAppliedSeq,
+                             spawned: delta.spawned) else { return }
         if let idx = asyncTasks.firstIndex(where: { $0.taskId == delta.taskId }) {
+            if let revision = delta.revision { asyncTasks[idx].revision = revision }
             if let name = delta.name, !name.isEmpty { asyncTasks[idx].name = name }
             if let taskType = delta.taskType, !taskType.isEmpty { asyncTasks[idx].taskType = taskType }
             if let description = delta.description, !description.isEmpty { asyncTasks[idx].description = description }
@@ -1668,6 +1711,7 @@ final class ChatSession: ObservableObject {
             return
         }
         asyncTasks.append(AsyncTaskRecord(
+            revision: delta.revision,
             taskId: delta.taskId,
             name: delta.name ?? delta.description ?? "后台任务",
             taskType: delta.taskType ?? "task",

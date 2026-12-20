@@ -1,0 +1,66 @@
+import Foundation
+
+struct LiveNavMessage: Equatable, Sendable {
+    let id: String
+    let messageId: String?
+    let text: String
+    let hasImage: Bool
+}
+
+extension ChatSession {
+    var liveNavMessages: [LiveNavMessage] {
+        var messages: [LiveNavMessage] = []
+        if pendingUserText?.isEmpty == false || !pendingUserImages.isEmpty {
+            messages.append(.init(id: NavTurnItem.pendingID, messageId: promptMessageId,
+                                  text: pendingUserText ?? "", hasImage: !pendingUserImages.isEmpty))
+        }
+        for block in liveBlocks {
+            if case .steering(let note) = block.kind, note.isVisible {
+                messages.append(.init(id: block.id, messageId: note.id, text: note.text, hasImage: !note.images.isEmpty))
+            }
+        }
+        return messages
+    }
+}
+
+struct NavTurnItem: Identifiable, Sendable {
+    static let pendingID = "chat-pending-user"
+    let id: String
+    let index: Int
+    let preview: String
+    let hasImage: Bool
+
+    static func build(earlier: [MessageTurn], loaded: [MessageTurn], live: [LiveNavMessage],
+                      inFlight: String?) -> [NavTurnItem] {
+        let loadedIDs = Set(loaded.map(\.id))
+        var seen = Set<String>()
+        var result: [NavTurnItem] = []
+        func append(_ id: String, text: String, hasImage: Bool) {
+            guard seen.insert(id).inserted else { return }
+            let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(text), maxChars: 90)
+            let preview = cleaned.isEmpty ? (hasImage ? "[图片消息]" : "（空消息）") : cleaned
+            result.append(.init(id: id, index: result.count + 1, preview: preview, hasImage: hasImage))
+        }
+        var persisted = Set<String>()
+        for turn in earlier.filter({ !loadedIDs.contains($0.id) }) + loaded where turn.role == "user" {
+            var text: [String] = []
+            var image = false
+            for block in turn.blocks {
+                switch block {
+                case .text(let value): text.append(value)
+                case .image: image = true
+                default: break
+                }
+            }
+            persisted.insert(turn.id)
+            persisted.insert(turn.actionTurnId)
+            append(turn.id, text: text.joined(separator: " "), hasImage: image)
+        }
+        for message in live {
+            if let id = message.messageId, persisted.contains(id) { continue }
+            if message.id == pendingID, let inFlight, persisted.contains(inFlight) { continue }
+            append(message.id, text: message.text, hasImage: message.hasImage)
+        }
+        return result
+    }
+}

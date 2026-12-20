@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 import UniformTypeIdentifiers
 
 struct ConversationListing {
@@ -103,7 +104,12 @@ struct ShellBanner: Equatable {
 /// and TTS playback never trigger re-renders of RootView, ChatView, or the message list.
 @MainActor
 final class VoiceUIState: ObservableObject {
-    @Published var isRecording = false
+    @Published var isRecording = false {
+        didSet {
+            guard oldValue != isRecording else { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
     @Published var isStoppingSpeech = false
     @Published var isPolishingSpeech = false
     @Published var isSpeechDraftUnrevised = false

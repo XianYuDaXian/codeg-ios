@@ -94,15 +94,19 @@ struct DbConversationDetail: Decodable {
     let turnsOffset: Int?
     let turnsTotal: Int?
     let userTurnsBeforeOffset: Int?
+    let prefixHash: String?
+    let inFlightUserTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case summary, turns, turnsOffset, turnsTotal, userTurnsBeforeOffset
+        case summary, turns, turnsOffset, turnsTotal, userTurnsBeforeOffset, prefixHash, inFlightUserTurnId
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         summary = try container.decode(DbConversationSummary.self, forKey: .summary)
         turns = try container.decodeIfPresent([MessageTurn].self, forKey: .turns) ?? []
+        prefixHash = try container.decodeIfPresent(String.self, forKey: .prefixHash)
+        inFlightUserTurnId = try container.decodeIfPresent(String.self, forKey: .inFlightUserTurnId)
         turnsOffset = try container.decodeIfPresent(Int.self, forKey: .turnsOffset)
         turnsTotal = try container.decodeIfPresent(Int.self, forKey: .turnsTotal)
         userTurnsBeforeOffset = try container.decodeIfPresent(Int.self, forKey: .userTurnsBeforeOffset)
@@ -608,6 +612,7 @@ struct GrokRewindResult: Decodable, Equatable {
 // MARK: - Background Async Tasks & Subagents
 
 struct AsyncTaskRecord: Identifiable, Equatable {
+    var revision: Int? = nil
     let taskId: String
     var name: String
     var taskType: String
@@ -641,6 +646,7 @@ struct AsyncTaskRecord: Identifiable, Equatable {
 }
 
 struct AsyncTaskDeltaPayload: Equatable {
+    var revision: Int? = nil
     let taskId: String
     let spawned: Bool
     let name: String?

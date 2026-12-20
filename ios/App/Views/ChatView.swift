@@ -37,7 +37,12 @@ struct ChatView: View {
                 controller: auxController,
                 session: session,
                 onJumpToTurn: { turnId in
-                    scrollTargetTurnId = turnId
+                    guard let current = session else { return }
+                    Task {
+                        if await current.resolveNavTarget(turnId), session === current {
+                            scrollTargetTurnId = turnId
+                        }
+                    }
                 }
             )
             .zIndex(10)
@@ -154,7 +159,7 @@ struct ChatView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 2) {
-                Button(action: { showModelConfig = true }) {
+                Button(action: onNewChat) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 17.5, weight: .medium))
                         .foregroundStyle(palette.text)
@@ -499,6 +504,7 @@ struct ChatContent: View {
                                             }
                                         }
                                         .frame(maxWidth: .infinity, alignment: .trailing)
+                                        .id(NavTurnItem.pendingID)
                                     }
                                     if !session.liveBlocks.isEmpty || session.isPrompting {
                                         LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)

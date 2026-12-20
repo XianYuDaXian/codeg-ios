@@ -10,6 +10,8 @@ struct ModelConfigSheet: View {
     var liveSession: ChatSession?
     var onSwitchAgentForNewChat: ((String) -> Void)?
     var onOpenFolderPicker: () -> Void
+    var onCreate: ((String) -> Void)? = nil
+    @State private var pickingWorkspace = false
 
     @State private var selectedAgent: String = ""
 
@@ -84,7 +86,10 @@ struct ModelConfigSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button("完成") {
+                        onCreate?(activeAgent)
+                        dismiss()
+                    }
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.accent)
                 }
@@ -92,6 +97,11 @@ struct ModelConfigSheet: View {
             .onAppear {
                 selectedAgent = liveSession?.agentType ?? model.draftAgentType
                 Task { await model.loadAgentOptions(agentType: activeAgent, force: false) }
+            }
+        }
+        .sheet(isPresented: $pickingWorkspace) {
+            FolderPickerSheet(selectedFolderId: model.draftFolderId) { folderId in
+                model.draftFolderId = folderId
             }
         }
         .presentationDetents([.medium, .large])
@@ -406,6 +416,10 @@ struct ModelConfigSheet: View {
                 .padding(.leading, 4)
 
             Button {
+                if onCreate != nil {
+                    pickingWorkspace = true
+                    return
+                }
                 dismiss()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     onOpenFolderPicker()

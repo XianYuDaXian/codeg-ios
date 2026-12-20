@@ -79,6 +79,9 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
             try session.setCategory(category, mode: mode, options: options)
             try session.setActive(true)
         }
+        if category == .playAndRecord {
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        }
         activated = true
     }
 

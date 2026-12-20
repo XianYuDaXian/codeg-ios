@@ -1064,7 +1064,7 @@ struct LiveTurnView: View {
                 if !segment.blocks.isEmpty || active {
                     LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active)
                 }
-                if let item = segment.feedback { SteeringBubble(item: item) }
+                if let item = segment.feedback { SteeringBubble(item: item).id("steering-\(item.id)") }
                 if let status = segment.compactionStatus { CompactionDivider(status: status) }
             }
         }

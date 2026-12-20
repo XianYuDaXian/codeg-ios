@@ -22,7 +22,7 @@ enum RootSheet: Identifiable {
     case settings
     case folderPicker(startBrowsing: Bool)
     case newPersonalBot
-    case agentPicker(folderId: Int?)
+    case newChatConfig
 
     var id: String {
         switch self {
@@ -32,7 +32,7 @@ enum RootSheet: Identifiable {
         case .editor(let serverId): return "editor-\(serverId?.uuidString ?? "new")"
         case .folderPicker(let browsing): return "folder-\(browsing)"
         case .newPersonalBot: return "new-personal-bot"
-        case .agentPicker(let folderId): return "agent-picker-\(folderId.map(String.init) ?? "none")"
+        case .newChatConfig: return "new-chat-config"
         }
     }
 }
@@ -46,6 +46,7 @@ struct RootView: View {
     @State private var isViewingPersonalAgent = false
     @State private var activePersonalBotId: Int? = nil
     @State private var sheet: RootSheet?
+    @State private var configureAfterFolder = false
     @State private var didLoad = false
     @State private var leftBackground = false
 
@@ -93,13 +94,13 @@ struct RootView: View {
                         isViewingPersonalAgent = false
                         model.draftFolderId = nil
                         setDrawer(false)
-                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: nil)
+                        startNewDraftChat()
                     },
                     onNewConversationInFolder: { folderId in
                         isViewingPersonalAgent = false
                         model.draftFolderId = folderId
                         setDrawer(false)
-                        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: folderId)
+                        startNewDraftChat()
                     },
                     onOpenFolderPicker: { startBrowsing in
                         setDrawer(false)
@@ -322,7 +323,12 @@ struct RootView: View {
                 }
             }
         }
-        .sheet(item: $sheet) { item in
+        .sheet(item: $sheet, onDismiss: {
+            if configureAfterFolder {
+                configureAfterFolder = false
+                startNewDraftChat()
+            }
+        }) { item in
             switch item {
             case .switcher:
                 ServerSwitcherSheet(close: { sheet = nil })
@@ -349,11 +355,7 @@ struct RootView: View {
                 ) { pickedFolderId in
                     isViewingPersonalAgent = false
                     model.draftFolderId = pickedFolderId
-                    activeRoute = ChatRoute(
-                        conversationId: nil,
-                        agentType: model.draftAgentType,
-                        folderId: pickedFolderId
-                    )
+                    configureAfterFolder = true
                     Task { await model.refresh() }
                 }
             case .newPersonalBot:
@@ -361,23 +363,11 @@ struct RootView: View {
                     activePersonalBotId = createdBotId
                     isViewingPersonalAgent = true
                 }
-            case .agentPicker(let folderId):
-                AgentPickerSheet { agent in
+            case .newChatConfig:
+                ModelConfigSheet(liveSession: nil, onOpenFolderPicker: {}, onCreate: { agent in
                     isViewingPersonalAgent = false
-                    model.draftAgentType = agent
-                    model.draftModeId = nil
-                    model.draftConfigValues = [:]
-                    model.draftFolderId = folderId
-                    activeRoute = ChatRoute(
-                        conversationId: nil,
-                        agentType: agent,
-                        folderId: folderId
-                    )
-                    sheet = nil
-                    Task { await model.loadAgentOptions(agentType: agent, force: false) }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                    activeRoute = ChatRoute(conversationId: nil, agentType: agent, folderId: model.draftFolderId)
+                })
             }
         }
     }
@@ -458,11 +448,7 @@ struct RootView: View {
     }
 
     private func startNewDraftChat() {
-        activeRoute = ChatRoute(
-            conversationId: nil,
-            agentType: model.draftAgentType,
-            folderId: model.draftFolderId
-        )
+        sheet = .newChatConfig
     }
 
     @discardableResult

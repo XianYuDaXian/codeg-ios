@@ -146,6 +146,8 @@ struct AuxiliaryPanelView: View {
 
     // Subagent tab state
     @State private var selectedSubagentId: String?
+    @State private var subagentListHeight: CGFloat?
+    @State private var subagentPanelHeight: CGFloat = 640
     @State private var childTurns: [Int: [MessageTurn]] = [:]
     @State private var loadingChildId: Int?
     @State private var showSubagentPrompt = false
@@ -301,7 +303,11 @@ struct AuxiliaryPanelView: View {
             controller.pendingFileTarget = nil
             Task { await openFileLinkTarget(target) }
         }
-        .onChange(of: session.turns.count) { _, _ in
+        .onChange(of: session.historyRevision) { _, _ in
+            guard transitionSettled else { return }
+            Task { await rebuildNavCache() }
+        }
+        .onChange(of: session.liveNavMessages) { _, _ in
             guard transitionSettled else { return }
             Task { await rebuildNavCache() }
         }
@@ -614,54 +620,20 @@ struct AuxiliaryPanelView: View {
         }
     }
 
-    private struct NavTurnItem: Identifiable, Sendable {
-        let id: String
-        let index: Int
-        let preview: String
-        let hasImage: Bool
-    }
+    @State private var navGeneration = 0
 
     private func rebuildNavCache() async {
-        let turnsSnapshot = session.turns
-        let outlineSnapshot = session.navOutlineTurns
-        if turnsSnapshot.isEmpty && outlineSnapshot.isEmpty {
-            cachedNavTurns = []
-            return
-        }
-        if cachedNavTurns.isEmpty {
-            buildingNavTurns = true
-        }
-        let items: [NavTurnItem] = await Task.detached(priority: .userInitiated) {
-            var result: [NavTurnItem] = []
-            var idx = 0
-            for turn in outlineSnapshot where turn.role == "user" {
-                idx += 1
-                var text = ""
-                for block in turn.blocks {
-                    if case .text(let s) = block { text += s }
-                }
-                let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(text), maxChars: 90)
-                result.append(NavTurnItem(id: turn.id, index: idx,
-                                          preview: cleaned.isEmpty ? "（空消息）" : cleaned, hasImage: false))
-            }
-            for turn in turnsSnapshot where turn.role == "user" {
-                idx += 1
-                var texts: [String] = []
-                var hasImg = false
-                for block in turn.blocks {
-                    switch block {
-                    case .text(let s): texts.append(s)
-                    case .image: hasImg = true
-                    default: break
-                    }
-                }
-                let joined = texts.joined(separator: " ")
-                let cleaned = CodegPlainText.cleanSummary(UserMessageSanitizer.clean(joined), maxChars: 90)
-                let preview = cleaned.isEmpty ? (hasImg ? "[图片消息]" : "（空消息）") : cleaned
-                result.append(NavTurnItem(id: turn.id, index: idx, preview: preview, hasImage: hasImg))
-            }
-            return result
+        navGeneration += 1
+        let generation = navGeneration
+        let loaded = session.turns
+        let earlier = session.navOutlineTurns
+        let live = session.liveNavMessages
+        let inFlight = session.inFlightUserTurnId
+        buildingNavTurns = cachedNavTurns.isEmpty
+        let items = await Task.detached(priority: .userInitiated) {
+            NavTurnItem.build(earlier: earlier, loaded: loaded, live: live, inFlight: inFlight)
         }.value
+        guard generation == navGeneration else { return }
         cachedNavTurns = items
         buildingNavTurns = false
     }
@@ -777,7 +749,7 @@ struct AuxiliaryPanelView: View {
             } else {
                 VStack(spacing: 0) {
                     ScrollView {
-                        LazyVStack(spacing: 6) {
+                        VStack(spacing: 6) {
                             ForEach(session.visibleSubagents) { sub in
                                 let active = sub.id == activeSubagent?.id
                                 Button {
@@ -813,7 +785,12 @@ struct AuxiliaryPanelView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            subagentListHeight = height
+                        }
                     }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: subagentListHeight)
                     if let item = activeSubagent, let id = item.childSessionId, session.agentType == "grok" {
                         GrokChildPanelLink(session: session, childId: id)
                             .padding(.horizontal, 14)
@@ -899,13 +876,18 @@ struct AuxiliaryPanelView: View {
                             }
                             .padding(14)
                         }
-.frame(maxHeight: 280)
+                        .frame(maxHeight: min(280, subagentPanelHeight * 0.45))
+                        .layoutPriority(1)
                         .task(id: item.childConversationId) {
                             if let cid = item.childConversationId {
                                 await loadChildTurns(cid)
                             }
                         }
                     }
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    subagentPanelHeight = height
                 }
             }
         }
