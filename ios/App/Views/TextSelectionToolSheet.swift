@@ -106,8 +106,17 @@ struct FileLinkTarget: Identifiable, Equatable {
                 return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
             }
 
-            if let match = normPath.range(of: prefix, options: windows ? [.anchored, .caseInsensitive] : [.anchored]) {
-                let rel = String(normPath[match.upperBound...])
+            // Foundation may escape percent signs again in links mixing escaped spaces and Unicode.
+            // Prefer the original name; undo one layer only when it restores the known workspace.
+            let options: String.CompareOptions = windows ? [.anchored, .caseInsensitive] : [.anchored]
+            var candidate = normPath
+            if candidate.range(of: prefix, options: options) == nil,
+               let decoded = candidate.removingPercentEncoding,
+               decoded.range(of: prefix, options: options) != nil {
+                candidate = decoded
+            }
+            if let match = candidate.range(of: prefix, options: options) {
+                let rel = String(candidate[match.upperBound...])
                 if !rel.isEmpty {
                     return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
                 }

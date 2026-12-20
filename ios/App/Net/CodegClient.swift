@@ -14,10 +14,9 @@ final class CodegClient {
     let token: String
     private let session: URLSession
 
-    init(baseURL: String, token: String) {
+    init(baseURL: String, token: String, configuration: URLSessionConfiguration = .ephemeral) {
         self.baseURL = baseURL
         self.token = token
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 60
