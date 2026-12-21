@@ -101,7 +101,10 @@ final class InterjectionTests: XCTestCase {
 
         let snapshot = CodegSnapshotParser.parse([
             "native_side_available": true,
-            "grok_interactions": [["id": "b2", "kind": "btw", "status": "pending", "text": "旁问：q"]],
+            "grok_interactions": [
+                ["id": "b2", "kind": "btw", "status": "pending", "text": "旁问：q"],
+                ["id": "i1", "kind": "interject", "status": "submitted", "text": "插话"],
+            ],
             "grok_unavailable_interactions": ["goal"],
         ], eventSeq: 3, agentType: "codex")
         XCTAssertTrue(snapshot.nativeSideAvailable)

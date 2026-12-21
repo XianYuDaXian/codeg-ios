@@ -1081,6 +1081,14 @@ struct ChatContent: View {
         }
     }
 
+    private func interactionKindLabel(_ kind: String) -> String {
+        switch kind {
+        case "btw": return "旁问"
+        case "goal": return "目标"
+        default: return kind.isEmpty ? "交互" : kind
+        }
+    }
+
     private func interactionStatusLabel(_ status: String) -> String? {
         switch status {
         case "pending": return nil
@@ -1210,9 +1218,9 @@ struct ChatContent: View {
                 .id(plan.approvalId)
             }
 
-            if !session.grokInteractions.isEmpty {
+            if session.grokInteractions.contains(where: { $0.kind != "interject" }) {
                 VStack(spacing: 6) {
-                    ForEach(session.grokInteractions) { item in
+                    ForEach(session.grokInteractions.filter { $0.kind != "interject" }) { item in
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: item.kind == "btw" ? "questionmark.circle.fill" : "scope")
                                 .font(.system(size: 13))
@@ -1220,7 +1228,7 @@ struct ChatContent: View {
                                 .padding(.top, 2)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Text(item.kind == "btw" ? "旁问" : "目标")
+                                    Text(interactionKindLabel(item.kind))
                                         .font(CodegTheme.micro.weight(.semibold))
                                         .foregroundStyle(palette.accent)
                                     if item.status == "pending" {

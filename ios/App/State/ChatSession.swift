@@ -1128,6 +1128,8 @@ final class ChatSession: ObservableObject {
     }
 
     private func upsertGrokInteraction(_ result: GrokInteractionResult) {
+        // 插话结果走实时反馈气泡；其他客户端发的插话会随快照回来，不能当目标/旁问卡片。
+        guard result.kind != "interject" else { return }
         if let idx = grokInteractions.firstIndex(where: { $0.id == result.id }) {
             let prior = grokInteractions[idx]
             // 请求返回的等待状态不能覆盖已先到达的完成事件。
@@ -1635,10 +1637,11 @@ final class ChatSession: ObservableObject {
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         nativeSideAvailable = snapshot.nativeSideAvailable
         grokUnavailableInteractions = snapshot.grokUnavailableInteractions
-        if snapshot.grokInteractions.isEmpty {
+        let restoredInteractions = snapshot.grokInteractions.filter { $0.kind != "interject" }
+        if restoredInteractions.isEmpty {
             grokInteractions.removeAll { $0.status == "pending" }
         } else {
-            grokInteractions = snapshot.grokInteractions
+            grokInteractions = restoredInteractions
         }
         if snapshot.supportsFork { supportsFork = true }
         if snapshot.supportsRewind { supportsRewind = true }

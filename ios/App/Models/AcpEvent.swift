@@ -248,7 +248,7 @@ enum CodegSnapshotParser {
             supportsFork: CodegJSONRead.bool(raw["fork_supported"]) ?? CodegJSONRead.bool(raw["supports_fork"]) ?? false,
             supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false,
             nativeSideAvailable: CodegJSONRead.bool(raw["native_side_available"]) ?? false,
-            grokInteractions: CodegJSONRead.array(raw["grok_interactions"]).compactMap(CodegJSONRead.grokInteraction),
+            grokInteractions: CodegJSONRead.array(raw["grok_interactions"]).compactMap(CodegJSONRead.grokInteraction).filter { $0.kind != "interject" },
             grokUnavailableInteractions: CodegJSONRead.array(raw["grok_unavailable_interactions"]).compactMap { CodegJSONRead.string($0) }
         )
     }
