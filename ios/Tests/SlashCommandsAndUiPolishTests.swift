@@ -116,27 +116,26 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
         let raw = "\(prefix)/ego"
         let cursor = (raw as NSString).length
 
-        let match = MentionParser.activeSlash(in: raw, cursorUTF16: cursor, allowDollar: false)
+        let match = MentionParser.activeSlash(in: raw, cursorUTF16: cursor, allowDollarTrigger: false)
         XCTAssertNotNil(match)
         XCTAssertEqual(match?.trigger, "/")
         XCTAssertEqual(match?.query, "ego")
 
-        if let match {
-            let replaced = MentionParser.replacingActiveSlash(
-                in: raw,
-                match: match,
-                with: "/ego-browser "
-            )
-            XCTAssertEqual(replaced.text, "\(prefix)/ego-browser ")
-            XCTAssertEqual(replaced.newCursorUTF16, (replaced.text as NSString).length)
-        }
+        let replaced = MentionParser.replacingActiveSlash(
+            in: raw,
+            cursorUTF16: cursor,
+            allowDollarTrigger: false,
+            with: "/ego-browser "
+        )
+        XCTAssertEqual(replaced.text, "\(prefix)/ego-browser ")
+        XCTAssertEqual(replaced.cursorUTF16, (replaced.text as NSString).length)
 
         // Codex $skill trigger detection
         let codexRaw = "先跑 $dep"
         let dollarMatch = MentionParser.activeSlash(
             in: codexRaw,
             cursorUTF16: (codexRaw as NSString).length,
-            allowDollar: true
+            allowDollarTrigger: true
         )
         XCTAssertEqual(dollarMatch?.trigger, "$")
         XCTAssertEqual(dollarMatch?.query, "dep")
@@ -147,7 +146,7 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
             MentionParser.activeSlash(
                 in: pathRaw,
                 cursorUTF16: (pathRaw as NSString).length,
-                allowDollar: false
+                allowDollarTrigger: false
             )
         )
     }
