@@ -86,4 +86,26 @@ final class InterjectionTests: XCTestCase {
         XCTAssertFalse(GrokInteractionResult(id: "f", kind: "interject", status: "unsupported").isAcceptedInterjection)
         XCTAssertFalse(GrokInteractionResult(id: "f", kind: "btw", status: "completed").isAcceptedInterjection)
     }
+
+    func testBtwInteractionEventsAndSnapshotRoundTrip() {
+        let completed = AcpEvent.parse(["type": "grok_interaction", "result": [
+            "id": "b1", "kind": "btw", "status": "completed", "text": "answer",
+        ]])
+        guard case .interactionResult(let result) = completed else { return XCTFail("Missing btw result") }
+        XCTAssertEqual(result.kind, "btw")
+        XCTAssertEqual(result.status, "completed")
+        XCTAssertEqual(result.text, "answer")
+
+        XCTAssertEqual(AcpEvent.parse(["type": "native_side_capability", "available": true]),
+                       .nativeSideCapability(available: true))
+
+        let snapshot = CodegSnapshotParser.parse([
+            "native_side_available": true,
+            "grok_interactions": [["id": "b2", "kind": "btw", "status": "pending", "text": "旁问：q"]],
+            "grok_unavailable_interactions": ["goal"],
+        ], eventSeq: 3, agentType: "codex")
+        XCTAssertTrue(snapshot.nativeSideAvailable)
+        XCTAssertEqual(snapshot.grokInteractions.map(\.id), ["b2"])
+        XCTAssertEqual(snapshot.grokUnavailableInteractions, ["goal"])
+    }
 }

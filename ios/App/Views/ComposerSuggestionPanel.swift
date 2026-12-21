@@ -717,6 +717,7 @@ struct SideQuestionSheet: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.dismiss) private var dismiss
     @State private var question = ""
+    var title: String = "旁问"
     var onSubmit: (String) -> Void
 
     var body: some View {
@@ -755,7 +756,7 @@ struct SideQuestionSheet: View {
             }
             .padding(16)
             .background(palette.sheetBackground.ignoresSafeArea())
-            .navigationTitle("旁问 (/btw)")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

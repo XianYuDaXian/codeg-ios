@@ -173,6 +173,8 @@ final class ChatSession: ObservableObject {
     @Published private(set) var subagents: [SubagentItem] = []
     @Published private(set) var availableCommands: [AvailableCommandInfo] = []
     @Published private(set) var grokInteractions: [GrokInteractionResult] = []
+    @Published private(set) var grokUnavailableInteractions: [String] = []
+    @Published private(set) var nativeSideAvailable: Bool = false
     @Published private(set) var supportsFork: Bool = false
     @Published private(set) var supportsRewind: Bool = false
     @Published private(set) var messageChecks: [MessageCheckView] = []
@@ -232,6 +234,20 @@ final class ChatSession: ObservableObject {
 
     var canRewindGrok: Bool {
         agentType.lowercased() == "grok" && conversationId != nil && connectionIdValue != nil
+    }
+
+    /// Grok answers side questions through `_x.ai/btw`; Codex uses its native
+    /// side-question channel and only advertises it after initialize.
+    var supportsSideQuestion: Bool {
+        let type = agentType.lowercased()
+        if type == "grok" { return true }
+        return type == "codex" && nativeSideAvailable
+    }
+
+    var sideQuestionAvailable: Bool {
+        let type = agentType.lowercased()
+        if type == "grok" { return true }
+        return type == "codex" && nativeSideAvailable && !grokUnavailableInteractions.contains("btw")
     }
 
     func checksForMessage(_ text: String) -> [MessageCheckView] {
@@ -988,12 +1004,17 @@ final class ChatSession: ObservableObject {
             showTransientNotice("请先建立会话连接后再使用旁问")
             return
         }
+        guard sideQuestionAvailable else {
+            showTransientNotice("当前智能体不支持旁问")
+            return
+        }
         let pendingId = UUID().uuidString
+        let pendingText = "旁问：\(trimmed)"
         grokInteractions.append(GrokInteractionResult(
             id: pendingId,
             kind: "btw",
             status: "pending",
-            text: "旁问：\(trimmed)",
+            text: pendingText,
             reason: nil
         ))
         do {
@@ -1005,11 +1026,55 @@ final class ChatSession: ObservableObject {
                 ]
             )
             grokInteractions.removeAll { $0.id == pendingId }
-            upsertGrokInteraction(result)
+            // 服务端返回的等待结果不带问题文本，补上本地提问便于区分多次旁问。
+            let shown = result.text == nil
+                ? GrokInteractionResult(id: result.id, kind: result.kind, status: result.status,
+                                        text: pendingText, reason: result.reason)
+                : result
+            upsertGrokInteraction(shown)
+            noteInteractionResult(result)
         } catch {
             grokInteractions.removeAll { $0.id == pendingId }
             showTransientNotice("旁问发送失败：\(readable(error))")
         }
+    }
+
+    /// 记录旁问/目标能力状态，并把失败原因转成可读提示。
+    private func noteInteractionResult(_ result: GrokInteractionResult) {
+        guard result.kind != "interject" else { return }
+        if result.status == "unsupported" {
+            if !grokUnavailableInteractions.contains(result.kind) {
+                grokUnavailableInteractions.append(result.kind)
+            }
+            return
+        }
+        if result.status == "failed" || result.status == "unknown" {
+            let label = Self.interactionReasonLabel(result.reason) ?? result.reason ?? result.status
+            showTransientNotice("\(result.kind == "btw" ? "旁问" : "目标")失败：\(label)")
+        }
+    }
+
+    static func interactionReasonLabel(_ reason: String?) -> String? {
+        guard let reason, !reason.isEmpty else { return nil }
+        let table: [(String, String)] = [
+            ("grok_connection_closed_unknown", "连接已断开，结果未知"),
+            ("grok_interaction_timeout_unknown", "等待超时，结果未知"),
+            ("grok_interaction_invalid_response", "返回内容无法解析"),
+            ("grok_interaction_session_changed", "会话已切换"),
+            ("grok_interaction_method_unavailable", "当前智能体不支持旁问"),
+            ("grok_interaction_unsupported", "当前智能体不支持旁问"),
+            ("grok_btw_invalid_question", "问题为空或过长"),
+            ("grok_btw_unavailable_or_busy", "旁问不可用或已有 4 条待回答"),
+            ("grok_interaction_wrong_agent", "当前智能体不支持旁问"),
+            ("grok_interaction_payload_too_large", "内容过大"),
+            ("grok_interaction_invalid_request", "请求无效"),
+            ("codex_side_payload_too_large", "内容过大"),
+            ("codex_side_invalid_request", "请求无效"),
+            ("codex_side_isolation_unavailable", "当前 Codex 会话不支持隔离旁问"),
+            ("codex_side_invalid_response", "返回内容无法解析"),
+            ("codex_side_cancelled_or_timeout", "旁问已取消或超时"),
+        ]
+        return table.first(where: { reason.contains($0.0) })?.1
     }
 
     /// Goal control ("目标" / `/goal`): set, status, pause, resume, clear.
@@ -1064,7 +1129,16 @@ final class ChatSession: ObservableObject {
 
     private func upsertGrokInteraction(_ result: GrokInteractionResult) {
         if let idx = grokInteractions.firstIndex(where: { $0.id == result.id }) {
-            grokInteractions[idx] = result
+            let prior = grokInteractions[idx]
+            // 请求返回的等待状态不能覆盖已先到达的完成事件。
+            if prior.status != "pending" && result.status == "pending" { return }
+            grokInteractions[idx] = GrokInteractionResult(
+                id: result.id,
+                kind: result.kind,
+                status: result.status,
+                text: result.text ?? prior.text,
+                reason: result.reason
+            )
         } else {
             grokInteractions.append(result)
             if grokInteractions.count > 8 {
@@ -1559,6 +1633,13 @@ final class ChatSession: ObservableObject {
         if let snapModes = snapshot.modes { modes = snapModes }
         if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
+        nativeSideAvailable = snapshot.nativeSideAvailable
+        grokUnavailableInteractions = snapshot.grokUnavailableInteractions
+        if snapshot.grokInteractions.isEmpty {
+            grokInteractions.removeAll { $0.status == "pending" }
+        } else {
+            grokInteractions = snapshot.grokInteractions
+        }
         if snapshot.supportsFork { supportsFork = true }
         if snapshot.supportsRewind { supportsRewind = true }
         var history = taskHistory
@@ -1931,7 +2012,10 @@ final class ChatSession: ObservableObject {
                 }
             } else {
                 upsertGrokInteraction(result)
+                noteInteractionResult(result)
             }
+        case .nativeSideCapability(let available):
+            nativeSideAvailable = available
         case .modeChanged(let modeId):
             if let existing = modes {
                 modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)

@@ -457,7 +457,7 @@ struct ComposerBar: View {
     var body: some View {
         draftContent
         .sheet(isPresented: $showBtwSheet) {
-            SideQuestionSheet { question in
+            SideQuestionSheet(title: session.agentType.lowercased() == "grok" ? "旁问 (/btw)" : "旁问") { question in
                 Task { await session.sendBtw(question: question) }
             }
         }
@@ -623,7 +623,7 @@ struct ComposerBar: View {
                 }
 
                 // Side Question ("旁问") & Goal ("目标") quick buttons
-                if session.agentType == "grok" || session.availableCommands.contains(where: { $0.name.lowercased().contains("btw") || $0.name.lowercased().contains("goal") }) {
+                if session.sideQuestionAvailable {
                     Button {
                         showBtwSheet = true
                     } label: {
@@ -641,7 +641,9 @@ struct ComposerBar: View {
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("旁问")
+                }
 
+                if session.agentType == "grok" || session.availableCommands.contains(where: { $0.name.lowercased().contains("goal") }) {
                     Button {
                         showGoalSheet = true
                     } label: {

@@ -1071,13 +1071,26 @@ struct ChatContent: View {
     private func sendQuotedAsk(excerpt: String, question: String) {
         let shortExcerpt = CodegPlainText.cleanSummary(excerpt, maxChars: 240)
         let combined = "关于以下内容：\n> \(shortExcerpt)\n\n\(question)"
-        let supportsBtw = session.agentType == "grok" || session.availableCommands.contains(where: { $0.name.lowercased().contains("btw") })
+        let supportsBtw = session.sideQuestionAvailable
         if supportsBtw {
             Task { await session.sendBtw(question: combined) }
         } else if session.isPrompting {
             Task { await session.sendFeedback(text: combined, attachments: []) }
         } else {
             Task { await session.send(text: combined, attachments: []) }
+        }
+    }
+
+    private func interactionStatusLabel(_ status: String) -> String? {
+        switch status {
+        case "pending": return nil
+        case "completed": return "已回答"
+        case "unsupported": return "不支持"
+        case "failed": return "失败"
+        case "unknown": return "结果未知"
+        case "queued", "submitted", "delivered": return "已发送"
+        case "cancel_requested": return "已请求取消"
+        default: return status
         }
     }
 
@@ -1203,15 +1216,22 @@ struct ChatContent: View {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: item.kind == "btw" ? "questionmark.circle.fill" : "scope")
                                 .font(.system(size: 13))
-                                .foregroundStyle(item.status == "failed" ? palette.destructive : palette.accent)
+                                .foregroundStyle(item.status == "failed" || item.status == "unsupported" ? palette.destructive : palette.accent)
                                 .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text(item.kind == "btw" ? "旁问" : "目标")
                                         .font(CodegTheme.micro.weight(.semibold))
                                         .foregroundStyle(palette.accent)
                                     if item.status == "pending" {
                                         ProgressView().controlSize(.mini).tint(palette.accent)
+                                        Text("思考中…")
+                                            .font(CodegTheme.micro)
+                                            .foregroundStyle(palette.textSecondary)
+                                    } else if let label = interactionStatusLabel(item.status) {
+                                        Text(label)
+                                            .font(CodegTheme.micro)
+                                            .foregroundStyle(item.status == "completed" ? palette.textSecondary : palette.destructive)
                                     }
                                     Spacer()
                                     Button {
@@ -1225,15 +1245,21 @@ struct ChatContent: View {
                                     .accessibilityLabel("关闭提示")
                                 }
                                 if let text = item.text, !text.isEmpty {
-                                    Text(text)
-                                        .font(CodegTheme.caption)
-                                        .foregroundStyle(palette.text)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if let reason = item.reason, !reason.isEmpty {
-                                    Text(reason)
+                                    if item.kind == "btw" && item.status == "completed" {
+                                        MarkdownText(text)
+                                    } else {
+                                        Text(text)
+                                            .font(CodegTheme.caption)
+                                            .foregroundStyle(palette.text)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                if let reason = item.reason, !reason.isEmpty {
+                                    Text(ChatSession.interactionReasonLabel(reason) ?? reason)
                                         .font(CodegTheme.caption)
                                         .foregroundStyle(palette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
@@ -1243,6 +1269,8 @@ struct ChatContent: View {
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
                     }
                 }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .animation(.easeInOut(duration: 0.2), value: session.grokInteractions)
             }
 
             if !session.queuedMessages.isEmpty {

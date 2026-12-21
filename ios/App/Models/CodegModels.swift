@@ -594,6 +594,9 @@ struct LiveSnapshotState: Equatable {
     let availableCommands: [AvailableCommandInfo]
     let supportsFork: Bool
     let supportsRewind: Bool
+    let nativeSideAvailable: Bool
+    let grokInteractions: [GrokInteractionResult]
+    let grokUnavailableInteractions: [String]
 }
 
 struct ForkResult: Decodable, Equatable {

@@ -34,6 +34,7 @@ enum AcpEvent: Equatable {
     case sessionConfigOptions([SessionConfigOptionInfo])
     case availableCommands([AvailableCommandInfo])
     case interactionResult(GrokInteractionResult)
+    case nativeSideCapability(available: Bool)
     case modeChanged(modeId: String)
     case grokModeChanged(permissionMode: String, planMode: Bool)
     case configOptionRejected(optionName: String, requested: String, actual: String)
@@ -141,8 +142,6 @@ enum AcpEvent: Equatable {
             return .sessionConfigOptions(CodegJSONRead.decodeConfigOptions(raw["config_options"]))
         case "available_commands":
             return .availableCommands(CodegJSONRead.decodeAvailableCommands(raw["commands"]))
-        case "grok_interaction" where CodegJSONRead.string(CodegJSONRead.object(raw["result"])["kind"]) != "interject":
-            return .unknown(type)
         case "grok_interaction", "grok_interaction_result", "interaction_result":
             let payload = CodegJSONRead.object(raw["result"]).isEmpty ? raw : CodegJSONRead.object(raw["result"])
             return .interactionResult(GrokInteractionResult(
@@ -152,6 +151,8 @@ enum AcpEvent: Equatable {
                 text: CodegJSONRead.string(payload["text"]),
                 reason: CodegJSONRead.string(payload["reason"])
             ))
+        case "native_side_capability":
+            return .nativeSideCapability(available: CodegJSONRead.bool(raw["available"]) ?? false)
         case "mode_changed":
             return .modeChanged(modeId: CodegJSONRead.string(raw["mode_id"]) ?? "")
         case "grok_mode_changed":
@@ -245,7 +246,10 @@ enum CodegSnapshotParser {
             asyncTasks: CodegJSONRead.array(raw["async_tasks"]).compactMap(CodegJSONRead.asyncTaskRecord),
             availableCommands: CodegJSONRead.decodeAvailableCommands(raw["available_commands"]),
             supportsFork: CodegJSONRead.bool(raw["fork_supported"]) ?? CodegJSONRead.bool(raw["supports_fork"]) ?? false,
-            supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false
+            supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false,
+            nativeSideAvailable: CodegJSONRead.bool(raw["native_side_available"]) ?? false,
+            grokInteractions: CodegJSONRead.array(raw["grok_interactions"]).compactMap(CodegJSONRead.grokInteraction),
+            grokUnavailableInteractions: CodegJSONRead.array(raw["grok_unavailable_interactions"]).compactMap { CodegJSONRead.string($0) }
         )
     }
 }
@@ -354,6 +358,18 @@ enum CodegJSONRead {
         default:
             return nil
         }
+    }
+
+    static func grokInteraction(_ value: Any?) -> GrokInteractionResult? {
+        let raw = object(value)
+        guard !raw.isEmpty else { return nil }
+        return GrokInteractionResult(
+            id: string(raw["id"]) ?? UUID().uuidString,
+            kind: string(raw["kind"]) ?? "",
+            status: string(raw["status"]) ?? "pending",
+            text: string(raw["text"]),
+            reason: string(raw["reason"])
+        )
     }
 
     static func snapshotTool(_ value: Any) -> ToolCallInfo? {
