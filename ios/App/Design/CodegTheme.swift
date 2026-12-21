@@ -438,12 +438,30 @@ private struct CodeBlockCard<LabelView: View>: View {
 struct MarkdownText: View {
     @Environment(\.codegPalette) private var palette
     let text: String
+    let isStreaming: Bool
 
-    init(_ text: String) {
+    init(_ text: String, isStreaming: Bool = false) {
         self.text = text
+        self.isStreaming = isStreaming
     }
 
     var body: some View {
+        if isStreaming {
+            // Full Markdown parsing on every token is the main streaming cost; render plain
+            // text while the turn is live, then switch to Markdown once it finalizes.
+            Text(text)
+                .font(.system(size: 15.5))
+                .foregroundStyle(palette.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            markdownBody
+        }
+    }
+
+    @ViewBuilder
+    private var markdownBody: some View {
         let segments = MarkdownSpecSegment.split(text)
         if segments.count == 1, case .markdown(_, let raw) = segments[0] {
             Markdown(AssistantPaths.markdown(raw))

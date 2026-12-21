@@ -299,42 +299,156 @@ struct ChatView: View {
     }
 }
 
-private struct ChatBottomYPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-private struct ChatViewportHeightPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-final class ChatScrollController: ObservableObject {
+final class ChatScrollController: NSObject, ObservableObject {
     weak var scrollView: UIScrollView?
+    @Published private(set) var isNearBottom = true
+    private var stickToBottom = true
     private var savedOffsets: [String: CGFloat] = [:]
+    private var capsuleScreenY: [String: CGFloat] = [:]
+    private final class WeakView {
+        weak var value: UIView?
+        init(_ value: UIView) { self.value = value }
+    }
+    private var capsuleViews: [String: WeakView] = [:]
+    private var offsetObservation: NSKeyValueObservation?
+    private var sizeObservation: NSKeyValueObservation?
+    private var pendingNear: Bool?
+    private var nearPublishScheduled = false
 
-    /// Distance from the scroll view's real bottom, independent of safe-area insets.
-    func isNearBottom(threshold: CGFloat = 80) -> Bool {
-        guard let sv = scrollView else { return true }
-        let maxY = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        return maxY - sv.contentOffset.y <= threshold
+    var hasActiveExpansion: Bool { !savedOffsets.isEmpty }
+    var isUserInteracting: Bool {
+        guard let sv = scrollView else { return false }
+        return sv.isTracking || sv.isDragging || sv.isDecelerating
+    }
+
+    func attach(to sv: UIScrollView) {
+        guard scrollView !== sv else { return }
+        offsetObservation = nil
+        sizeObservation = nil
+        scrollView = sv
+        offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+            self?.handleOffsetChange(sv)
+        }
+        sizeObservation = sv.observe(\.contentSize, options: [.new]) { [weak self] sv, _ in
+            self?.handleSizeChange(sv)
+        }
+        let near = distanceFromBottom(sv) <= 80
+        stickToBottom = near
+        publishNear(near)
+    }
+
+    private func maxOffset(_ sv: UIScrollView) -> CGFloat {
+        max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+    }
+
+    private func distanceFromBottom(_ sv: UIScrollView) -> CGFloat {
+        maxOffset(sv) - sv.contentOffset.y
+    }
+
+    private func recomputeNearBottom(_ sv: UIScrollView) {
+        publishNear(distanceFromBottom(sv) <= 80)
+    }
+
+    private func publishNear(_ near: Bool) {
+        guard near != isNearBottom || pendingNear != nil else { return }
+        pendingNear = near
+        guard !nearPublishScheduled else { return }
+        nearPublishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.nearPublishScheduled = false
+            if let value = self.pendingNear, value != self.isNearBottom {
+                self.isNearBottom = value
+            }
+            self.pendingNear = nil
+        }
+    }
+
+    private func handleOffsetChange(_ sv: UIScrollView) {
+        let near = distanceFromBottom(sv) <= 80
+        // Only user-driven scrolling may change the follow decision.
+        if sv.isTracking || sv.isDragging || sv.isDecelerating {
+            stickToBottom = near
+        }
+        publishNear(near)
+    }
+
+    private func handleSizeChange(_ sv: UIScrollView) {
+        // Content growth follows the bottom only while the user is still pinned there,
+        // is not interacting, and no step panel is expanded. This is the same
+        // "ResizeObserver + stick flag" pattern used by web chat scrollers.
+        if stickToBottom, !hasActiveExpansion, !sv.isTracking, !sv.isDragging, !sv.isDecelerating {
+            let target = maxOffset(sv)
+            if abs(sv.contentOffset.y - target) > 0.5 {
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: target), animated: false)
+            }
+        }
+        recomputeNearBottom(sv)
+    }
+
+    func registerCapsule(_ id: String, view: UIView) {
+        capsuleViews[id] = WeakView(view)
+    }
+
+    func pinToBottom() {
+        stickToBottom = true
+    }
+
+    func detachFollow() {
+        stickToBottom = false
+    }
+
+    func scrollToBottom(animated: Bool) {
+        guard let sv = scrollView else { return }
+        stickToBottom = true
+        let target = maxOffset(sv)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: target), animated: animated)
+        if !animated { recomputeNearBottom(sv) }
     }
 
     func beginExpansion(_ id: String) {
         guard let sv = scrollView else { return }
         savedOffsets[id] = sv.contentOffset.y
+        if let view = capsuleViews[id]?.value, let window = view.window {
+            capsuleScreenY[id] = view.convert(view.bounds, to: window).minY
+        } else {
+            capsuleScreenY.removeValue(forKey: id)
+        }
     }
 
     func endExpansion(_ id: String) {
-        guard let sv = scrollView, let saved = savedOffsets[id] else { return }
-        savedOffsets.removeValue(forKey: id)
+        guard scrollView != nil else {
+            savedOffsets.removeValue(forKey: id)
+            capsuleScreenY.removeValue(forKey: id)
+            return
+        }
+        let saved = savedOffsets[id]
         let restore = { [weak self] in
             guard let self, let sv = self.scrollView else { return }
-            // Skip only while the finger is down; stopping a leftover fling is required,
-            // otherwise the shrunken content can keep an out-of-range offset (blank viewport).
             guard !sv.isTracking, !sv.isDragging else { return }
             sv.layoutIfNeeded()
-            self.setOffset(saved, scrollView: sv)
+            if let view = self.capsuleViews[id]?.value, let window = view.window,
+               let targetY = self.capsuleScreenY[id] {
+                // Anchor on the capsule's actual on-screen position: after collapse it must
+                // land exactly where it was before the user opened the panel.
+                let currentY = view.convert(view.bounds, to: window).minY
+                let delta = currentY - targetY
+                if abs(delta) > 0.5 {
+                    self.setOffset(sv.contentOffset.y + delta, scrollView: sv)
+                }
+            } else if let saved {
+                self.setOffset(saved, scrollView: sv)
+            }
+            self.recomputeNearBottom(sv)
+        }
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.savedOffsets.removeValue(forKey: id)
+            self.capsuleScreenY.removeValue(forKey: id)
+            if let sv = self.scrollView {
+                self.stickToBottom = self.distanceFromBottom(sv) <= 80
+                self.recomputeNearBottom(sv)
+            }
         }
         DispatchQueue.main.async {
             restore()
@@ -342,6 +456,13 @@ final class ChatScrollController: ObservableObject {
                 restore()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                     restore()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        restore()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            restore()
+                            finish()
+                        }
+                    }
                 }
             }
         }
@@ -364,15 +485,25 @@ private struct ChatScrollViewFinder: UIViewRepresentable {
     }
     func updateUIView(_ uiView: UIView, context: Context) {
         DispatchQueue.main.async {
-            var node: UIView? = uiView
-            while let current = node {
-                if let sv = current as? UIScrollView {
-                    if controller.scrollView !== sv { controller.scrollView = sv }
-                    break
-                }
-                node = current.superview
+            if let sv = Self.findScrollView(from: uiView) {
+                controller.attach(to: sv)
             }
         }
+    }
+    private static func findScrollView(from view: UIView) -> UIScrollView? {
+        var node: UIView? = view
+        while let current = node {
+            if let sv = current as? UIScrollView { return sv }
+            node = current.superview
+        }
+        guard let window = view.window else { return nil }
+        var queue: [UIView] = [window]
+        while !queue.isEmpty {
+            let candidate = queue.removeFirst()
+            if let sv = candidate as? UIScrollView, view.isDescendant(of: sv) { return sv }
+            queue.append(contentsOf: candidate.subviews)
+        }
+        return nil
     }
 }
 
@@ -390,8 +521,6 @@ struct ChatContent: View {
     var onOpenConversation: (_ conversationId: Int) -> Void
     @Binding var scrollTargetTurnId: String?
 
-    @State private var isNearBottom = true
-    @State private var hasExpandedSteps = false
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
@@ -595,8 +724,8 @@ struct ChatContent: View {
                                         .frame(maxWidth: .infinity, alignment: .trailing)
                                         .id(NavTurnItem.pendingID)
                                     }
-                                    if !session.liveBlocks.isEmpty || session.isPrompting {
-                                        LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
+                                    if !session.liveStore.blocks.isEmpty || session.isPrompting {
+                                        LiveTurnView(live: session.liveStore, isPrompting: session.isPrompting)
                                     }
                                 }
                             }
@@ -606,33 +735,12 @@ struct ChatContent: View {
                                 .frame(height: 0)
                                 .id("chat-bottom")
                             }
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear.preference(
-                                        key: ChatBottomYPreferenceKey.self,
-                                        value: geo.frame(in: .global).maxY
-                                    )
-                                }
-                            )
                             .background(ChatScrollViewFinder(controller: scrollController))
-                        }
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(key: ChatViewportHeightPreferenceKey.self, value: geo.frame(in: .global).maxY)
-                            }
-                        )
-                        .onPreferenceChange(ChatBottomYPreferenceKey.self) { _ in
-                            refreshNearBottom()
-                        }
-                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { _ in
-                            refreshNearBottom()
-                        }
-                        .onPreferenceChange(TurnStepsExpandedPreferenceKey.self) { expanded in
-                            if hasExpandedSteps != expanded { hasExpandedSteps = expanded }
                         }
                         .environment(\.chatScrollActions, ChatScrollActions(
                             beginExpansion: { scrollController.beginExpansion($0) },
-                            endExpansion: { scrollController.endExpansion($0) }
+                            endExpansion: { scrollController.endExpansion($0) },
+                            registerCapsule: { scrollController.registerCapsule($0, view: $1) }
                         ))
                         .scrollDismissesKeyboard(.interactively)
                         .environment(\.messageActions, MessageInteractionActions(
@@ -701,30 +809,24 @@ struct ChatContent: View {
                         .onChange(of: session.turns.count) { oldCount, newCount in
                             if oldCount == 0 && newCount > 0 {
                                 // First history load: snap instantly without top-to-bottom scroll hitch
-                                scroll(proxy, animated: false)
+                                scroll(proxy, animated: false, force: true)
                                 didInitialScroll = true
-                            } else if isNearBottom {
+                            } else if scrollController.isNearBottom {
                                 scroll(proxy, animated: true)
                             }
                         }
-                        .onChange(of: session.liveBlocks) { _, _ in
-                            if isNearBottom { scroll(proxy, animated: false) }
-                        }
-                        .onChange(of: session.isPrompting) { _, _ in
-                            if isNearBottom { scroll(proxy, animated: false) }
-                        }
                         .onChange(of: session.pendingUserText) { _, _ in
-                            scroll(proxy, animated: true)
+                            scroll(proxy, animated: true, force: true)
                         }
                         .onChange(of: session.pendingUserImages.count) { _, _ in
-                            scroll(proxy, animated: true)
+                            scroll(proxy, animated: true, force: true)
                         }
                         .onChange(of: session.pendingUserText) { _, _ in
                             expandedPendingUser = false
                         }
                         .onChange(of: scrollTargetTurnId) { _, target in
                             guard let target else { return }
-                            isNearBottom = false
+                            scrollController.detachFollow()
                             // If jumping to a turn older than the current window, expand window first
                             if let idx = session.turns.firstIndex(where: { $0.id == target }) {
                                 let needed = session.turns.count - idx + 4
@@ -744,7 +846,7 @@ struct ChatContent: View {
                                 model.setVisibleConversationId(cid)
                             }
                             if !didInitialScroll && !session.turns.isEmpty {
-                                scroll(proxy, animated: false)
+                                scroll(proxy, animated: false, force: true)
                                 DispatchQueue.main.async {
                                     proxy.scrollTo("chat-bottom", anchor: .bottom)
                                 }
@@ -781,10 +883,13 @@ struct ChatContent: View {
                     }
 
                     // Bottom-centered floating "Scroll to Bottom" button
-                    if !isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
+                    if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
                         Button {
-                            isNearBottom = true
-                            scroll(proxy, animated: true, force: true)
+                            if scrollController.scrollView != nil {
+                                scrollController.scrollToBottom(animated: true)
+                            } else {
+                                scroll(proxy, animated: true, force: true)
+                            }
                         } label: {
                             Image(systemName: "arrow.down")
                                 .font(.system(size: 15, weight: .bold))
@@ -800,7 +905,7 @@ struct ChatContent: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.85), value: isNearBottom)
+                .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
             }
         }
         .background(palette.background)
@@ -1117,6 +1222,7 @@ struct ChatContent: View {
                                             .foregroundStyle(palette.textTertiary)
                                     }
                                     .buttonStyle(CodegButtonStyle())
+                                    .accessibilityLabel("关闭提示")
                                 }
                                 if let text = item.text, !text.isEmpty {
                                     Text(text)
@@ -1145,6 +1251,7 @@ struct ChatContent: View {
 
             LiveTurnStatsBar(
                 session: session,
+                live: session.liveStore,
                 onTapTasks: onOpenAsyncTasks
             )
 
@@ -1174,13 +1281,10 @@ struct ChatContent: View {
         }
     }
 
-    private func refreshNearBottom() {
-        let near = scrollController.isNearBottom()
-        if near != isNearBottom { isNearBottom = near }
-    }
-
     private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true, force: Bool = false) {
-        guard force || !hasExpandedSteps else { return }
+        guard force || !scrollController.hasActiveExpansion else { return }
+        if !force && scrollController.isUserInteracting { return }
+        if force { scrollController.pinToBottom() }
         let target = { proxy.scrollTo("chat-bottom", anchor: .bottom) }
         if !animated || reduceMotion {
             target()
@@ -1327,6 +1431,7 @@ private struct QueuedFollowupStrip: View {
 /// without re-rendering ChatView on every 1-second tick.
 private struct LiveTurnStatsBar: View {
     @ObservedObject var session: ChatSession
+    @ObservedObject var live: LiveBlocksStore
     @Environment(\.codegPalette) private var palette
     var onTapTasks: () -> Void
 
@@ -1339,7 +1444,7 @@ private struct LiveTurnStatsBar: View {
 
     private var editedFileCount: Int {
         var paths = Set<String>()
-        for block in session.liveBlocks {
+        for block in live.blocks {
             guard case .toolCall(let info) = block.kind else { continue }
             let lower = info.title.lowercased()
             guard lower.contains("edit") || lower.contains("write") || lower.contains("patch") else { continue }
@@ -1406,6 +1511,7 @@ private struct LiveTurnStatsBar: View {
                         .foregroundStyle(palette.accent)
                     }
                     .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("查看后台任务")
                 }
             }
             .frame(maxWidth: .infinity)

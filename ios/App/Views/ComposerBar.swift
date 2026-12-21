@@ -532,6 +532,7 @@ struct ComposerBar: View {
                 }
                 .buttonStyle(CodegButtonStyle())
                 .disabled(!session.isDraft)
+                .accessibilityLabel(session.isDraft ? "选择工作区文件夹" : "当前工作区文件夹")
 
                 if let thinking = activeThinkingLabel, !thinking.isEmpty {
                     Menu {
@@ -542,6 +543,7 @@ struct ComposerBar: View {
                         parameterChip(icon: "brain.head.profile", text: "思考：\(thinking)", accent: true)
                     }
                     .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("思考强度：\(thinking)")
                 }
 
                 if let mode = activeModeLabel, !mode.isEmpty {
@@ -559,6 +561,7 @@ struct ComposerBar: View {
                         parameterChip(icon: "shield", text: mode, accent: false)
                     }
                     .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("模式：\(mode)")
                 }
 
                 // Keysmith (KS) quick switches for Grok & Codex (always reflect live server status)
@@ -586,6 +589,7 @@ struct ComposerBar: View {
                         }
                         .buttonStyle(CodegButtonStyle())
                         .disabled(session.keysmithStatus == nil || session.keysmithBusy)
+                        .accessibilityLabel("KS 提示词")
                     }
 
                     let rewriteOn = session.keysmithStatus?.rewrite ?? false
@@ -615,6 +619,7 @@ struct ComposerBar: View {
                     }
                     .buttonStyle(CodegButtonStyle())
                     .disabled(session.keysmithStatus == nil || session.keysmithBusy)
+                    .accessibilityLabel("KS 替换")
                 }
 
                 // Side Question ("旁问") & Goal ("目标") quick buttons
@@ -1038,6 +1043,7 @@ struct ComposerBar: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("预览图片 \(item.name)")
             } else {
                 Image(systemName: item.isImage ? "photo" : "doc.text")
                     .font(.system(size: 11.5, weight: .medium))
@@ -1058,6 +1064,7 @@ struct ComposerBar: View {
                     .background(palette.surfaceHover, in: Circle())
             }
             .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("移除附件 \(item.name)")
         }
         .padding(.leading, 4)
         .padding(.trailing, 5)
@@ -1109,6 +1116,7 @@ struct ComposerBar: View {
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                 }
                 .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("移除附件 \(item.name)")
                 .offset(x: 4, y: -4)
             }
             .padding(.top, 4)
@@ -1135,6 +1143,7 @@ struct ComposerBar: View {
                         .background(palette.surfaceHover, in: Circle())
                 }
                 .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("移除附件 \(item.name)")
             }
             .padding(.leading, 6)
             .padding(.trailing, 8)

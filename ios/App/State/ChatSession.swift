@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+final class LiveBlocksStore: ObservableObject {
+    @Published var blocks: [LiveBlock] = []
+}
+
 struct PendingUserImage: Identifiable, Equatable {
     let id: String
     let data: Data
@@ -124,7 +128,13 @@ final class ChatSession: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isLoadingHistory: Bool = false
     @Published private(set) var turns: [MessageTurn] = []
-    @Published private(set) var liveBlocks: [LiveBlock] = []
+    /// Streamed blocks live in their own observable store so token updates only
+    /// invalidate the live turn view, never the whole transcript.
+    let liveStore = LiveBlocksStore()
+    var liveBlocks: [LiveBlock] {
+        get { liveStore.blocks }
+        set { liveStore.blocks = newValue }
+    }
     @Published private(set) var pendingPermission: PendingPermission?
     @Published private(set) var pendingQuestion: PendingQuestion?
     @Published private(set) var pendingPlanApproval: PendingPlanApproval?
@@ -187,6 +197,10 @@ final class ChatSession: ObservableObject {
     private var subscriptionId = UUID().uuidString
     private var lastAppliedSeq = 0
     private var hasOpened = false
+    private var pendingTextChunks: [(text: String, thinking: Bool)] = []
+    private var textFlushTask: Task<Void, Never>?
+    private var lastTextActivityAt = Date.distantPast
+    private var lastTextActivityThinking: Bool?
     private var connecting = false
     private var stopped = false
     private var optimisticUserText: String?
@@ -1321,6 +1335,7 @@ final class ChatSession: ObservableObject {
     func stop() {
         ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
+        clearPendingText()
         workspaceSyncTask?.cancel()
         checkPollTask?.cancel()
         checkPollTask = nil
@@ -1489,6 +1504,9 @@ final class ChatSession: ObservableObject {
     private func clearTurnState() {
         reconcileTerminalSnapshot = false
         isPrompting = false
+        clearPendingText()
+        lastTextActivityAt = .distantPast
+        lastTextActivityThinking = nil
         liveBlocks = []
         activityCommand = nil
         pendingPermission = nil
@@ -1517,6 +1535,9 @@ final class ChatSession: ObservableObject {
         if reconcileTerminalSnapshot && !snapshot.hasActiveTurn { clearTurnState() }
         reconcileTerminalSnapshot = false
         lastAppliedSeq = snapshot.eventSeq
+        clearPendingText()
+        lastTextActivityAt = .distantPast
+        lastTextActivityThinking = nil
         liveBlocks = snapshot.liveBlocks
         activityCommand = ActivityPreview.command(in: liveBlocks)
         pendingPermission = snapshot.pendingPermission
@@ -1628,6 +1649,7 @@ final class ChatSession: ObservableObject {
         for envelope in events {
             apply(envelope)
         }
+        flushPendingText()
         if let high = intValue(frame["high_water_seq"]), high > lastAppliedSeq {
             lastAppliedSeq = high
         }
@@ -1673,33 +1695,30 @@ final class ChatSession: ObservableObject {
             let kind = Mirror(reflecting: event).children.first?.label ?? "event"
             ClientLog.shared.record("acp", "seq=\(lastAppliedSeq) id=\(conversationId ?? 0) \(kind)")
         }
+        // Preserve ordering: any non-text event flushes buffered streamed text first.
+        switch event {
+        case .contentDelta, .thinking:
+            break
+        default:
+            flushPendingText()
+        }
         switch event {
         case .contentDelta(let text, let parent):
             if let parent, !parent.isEmpty {
                 appendSubagentText(toolCallId: parent, text: text, thinking: false)
                 return
             }
-            appendText(text, thinking: false)
-            isPrompting = true
-            emitActivity(
-                state: CodegActivityState.running,
-                turnId: nil,
-                phaseLabel: "正在回复",
-                summaryText: currentSummaryExcerpt()
-            )
+            enqueueText(text, thinking: false)
+            if !isPrompting { isPrompting = true }
+            emitTextActivity(thinking: false)
         case .thinking(let text, let parent):
             if let parent, !parent.isEmpty {
                 appendSubagentText(toolCallId: parent, text: text, thinking: true)
                 return
             }
-            appendText(text, thinking: true)
-            isPrompting = true
-            emitActivity(
-                state: CodegActivityState.running,
-                turnId: nil,
-                phaseLabel: "正在思考",
-                summaryText: currentSummaryExcerpt()
-            )
+            enqueueText(text, thinking: true)
+            if !isPrompting { isPrompting = true }
+            emitTextActivity(thinking: true)
         case .toolCall(let info):
             if agentType == "codex", info.isStartupReport { return }
             upsertTool(info)
@@ -2321,14 +2340,67 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live blocks
 
-    private func appendText(_ text: String, thinking: Bool) {
-        if let index = liveBlocks.indices.last {
-            switch liveBlocks[index].kind {
+    /// Streamed text is coalesced to ~20fps so per-token deltas do not re-render the
+    /// transcript (and push a Live Activity update) for every character.
+    private func enqueueText(_ text: String, thinking: Bool) {
+        guard !text.isEmpty else { return }
+        if let last = pendingTextChunks.last, last.thinking == thinking {
+            pendingTextChunks[pendingTextChunks.count - 1].text += text
+        } else {
+            pendingTextChunks.append((text, thinking))
+        }
+        guard textFlushTask == nil else { return }
+        textFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingText()
+        }
+    }
+
+    private func flushPendingText() {
+        textFlushTask?.cancel()
+        textFlushTask = nil
+        guard !pendingTextChunks.isEmpty else { return }
+        let chunks = pendingTextChunks
+        pendingTextChunks.removeAll()
+        var blocks = liveBlocks
+        for chunk in chunks {
+            appendText(chunk.text, thinking: chunk.thinking, to: &blocks)
+        }
+        liveBlocks = blocks
+    }
+
+    private func clearPendingText() {
+        textFlushTask?.cancel()
+        textFlushTask = nil
+        pendingTextChunks.removeAll()
+    }
+
+    private func emitTextActivity(thinking: Bool) {
+        let now = Date()
+        if lastTextActivityThinking != thinking {
+            lastTextActivityThinking = thinking
+            lastTextActivityAt = .distantPast
+        }
+        guard now.timeIntervalSince(lastTextActivityAt) >= 1.0 else { return }
+        lastTextActivityAt = now
+        flushPendingText()
+        emitActivity(
+            state: CodegActivityState.running,
+            turnId: nil,
+            phaseLabel: thinking ? "正在思考" : "正在回复",
+            summaryText: currentSummaryExcerpt()
+        )
+    }
+
+    private func appendText(_ text: String, thinking: Bool, to blocks: inout [LiveBlock]) {
+        if let index = blocks.indices.last {
+            switch blocks[index].kind {
             case .text(let existing) where !thinking:
-                liveBlocks[index].kind = .text(existing + text)
+                blocks[index].kind = .text(existing + text)
                 return
             case .thinking(let existing) where thinking:
-                liveBlocks[index].kind = .thinking(existing + text)
+                blocks[index].kind = .thinking(existing + text)
                 return
             default:
                 break
@@ -2336,7 +2408,7 @@ final class ChatSession: ObservableObject {
         }
         let prefix = thinking ? "thinking" : "text"
         let kind: LiveBlock.Kind = thinking ? .thinking(text) : .text(text)
-        liveBlocks.append(LiveBlock(id: "\(prefix)-\(UUID().uuidString)", kind: kind))
+        blocks.append(LiveBlock(id: "\(prefix)-\(UUID().uuidString)", kind: kind))
     }
 
     private func upsertTool(_ info: ToolCallInfo) {

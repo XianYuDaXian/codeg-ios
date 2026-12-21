@@ -530,11 +530,16 @@ struct TurnView: View {
                                 onCheckMessage(checkTargetText, previousUserText, nil)
                             }
                         } label: {
-                            Image(systemName: wholeCheck != nil ? "checkmark.shield.fill" : "checkmark.shield")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(wholeCheck != nil ? palette.accent : palette.textTertiary)
-                                .frame(width: 30, height: 30)
-                                .contentShape(Rectangle())
+                            HStack(spacing: 3) {
+                                Image(systemName: wholeCheck != nil ? "checkmark.shield.fill" : "checkmark.shield")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(wholeCheck != nil ? "已核查" : "核查")
+                            }
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(wholeCheck != nil ? palette.accent : palette.textTertiary)
+                            .padding(.horizontal, 7)
+                            .frame(minHeight: 30)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())
                         .disabled(messageActions.isCheckingBusy && wholeCheck == nil)
@@ -546,11 +551,16 @@ struct TurnView: View {
                     Button {
                         onRewindTurn(turn.actionTurnId)
                     } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.textTertiary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("回溯")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("从此处回溯")
@@ -561,12 +571,17 @@ struct TurnView: View {
                         guard !messageActions.isForkBusy else { return }
                         onForkTurn(turn.actionTurnId)
                     } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.textTertiary)
-                            .opacity(messageActions.isForkBusy ? 0.38 : 1)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("分叉")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .opacity(messageActions.isForkBusy ? 0.38 : 1)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("从此处分叉")
@@ -576,11 +591,16 @@ struct TurnView: View {
                     Button {
                         showModelPopover = true
                     } label: {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.textTertiary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("模型")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("模型信息")
@@ -603,11 +623,16 @@ struct TurnView: View {
                     Button {
                         showUsagePopover = true
                     } label: {
-                        Image(systemName: "chart.bar")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.textTertiary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "chart.bar")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("用量")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("Token 用量")
@@ -637,11 +662,16 @@ struct TurnView: View {
                     Button {
                         onJump(prevId)
                     } label: {
-                        Image(systemName: "arrow.up.to.line")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.textTertiary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("上一条")
+                        }
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(CodegButtonStyle())
                     .accessibilityLabel("跳转到上一条用户消息")
@@ -924,6 +954,21 @@ struct TurnStepsExpandedPreferenceKey: PreferenceKey {
 struct ChatScrollActions {
     var beginExpansion: (String) -> Void = { _ in }
     var endExpansion: (String) -> Void = { _ in }
+    var registerCapsule: (String, UIView) -> Void = { _, _ in }
+}
+
+private struct CapsuleViewReporter: UIViewRepresentable {
+    let groupId: String
+    let actions: ChatScrollActions
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        actions.registerCapsule(groupId, uiView)
+    }
 }
 
 private struct ChatScrollActionsKey: EnvironmentKey {
@@ -992,11 +1037,12 @@ struct TurnStepsCollapseGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             collapsedRow
+                .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
             if expanded {
                 expandedSteps
+                    .transition(.opacity)
             }
         }
-        .preference(key: TurnStepsExpandedPreferenceKey.self, value: expanded)
     }
 
     private var collapsedRow: some View {
@@ -1073,15 +1119,15 @@ struct TurnStepsCollapseGroup: View {
     }
 
     private var expandedSteps: some View {
-        LazyVStack(alignment: .leading, spacing: 8) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(steps) { piece in
                 stepPieceView(piece)
             }
         }
         .padding(.leading, 30)
         .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .padding(.top, 4)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
         .overlay(alignment: .leading) {
             Color.clear
                 .frame(width: 26)
@@ -1119,21 +1165,34 @@ struct TurnStepsCollapseGroup: View {
             collapse()
         } else {
             scrollActions.beginExpansion(groupId)
-            expanded = true
+            withAnimation(.easeInOut(duration: 0.22)) { expanded = true }
         }
     }
 
     private func collapse() {
         guard expanded else { return }
         scrollActions.endExpansion(groupId)
-        expanded = false
+        withAnimation(.easeInOut(duration: 0.22)) { expanded = false }
+    }
+
+    private func stepVerticalPadding(for piece: TurnPiece) -> CGFloat {
+        switch piece.body {
+        case .thinking, .plan, .toolGroup: return 0
+        default: return 5
+        }
     }
 
     @ViewBuilder
     private func stepPieceView(_ piece: TurnPiece) -> some View {
+        stepPieceContent(piece)
+            .padding(.vertical, stepVerticalPadding(for: piece))
+    }
+
+    @ViewBuilder
+    private func stepPieceContent(_ piece: TurnPiece) -> some View {
         switch piece.body {
         case .text(let text):
-            MarkdownText(text)
+            MarkdownText(text, isStreaming: isLive)
         case .thinking(let text):
             ThinkingBlock(text: text, isStreaming: isLive)
         case .toolGroup(let tools):
@@ -1185,12 +1244,12 @@ struct LiveTurnSegment: Identifiable {
 }
 
 struct LiveTurnView: View {
-    let blocks: [LiveBlock]
+    @ObservedObject var live: LiveBlocksStore
     let isPrompting: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(LiveTurnSegment.split(blocks)) { segment in
+            ForEach(LiveTurnSegment.split(live.blocks)) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
                     LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active, groupId: "live-\(segment.id)")
@@ -1251,7 +1310,7 @@ private struct LiveAssistantSegment: View {
             ForEach(split.finalOutputs) { item in
                 switch item.body {
                 case .text(let text):
-                    MarkdownText(text)
+                    MarkdownText(text, isStreaming: isPrompting)
                 case .thinking(let text):
                     ThinkingBlock(text: text, isStreaming: isPrompting)
                 case .toolGroup(let tools):

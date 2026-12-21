@@ -1372,7 +1372,7 @@ private struct PersonalAgentContent: View {
                                !session.liveReplyText.isEmpty,
                                (session.liveReplyRowId == nil || rowsById[session.liveReplyRowId!] == nil) {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    MarkdownText(session.liveReplyText)
+                                    MarkdownText(session.liveReplyText, isStreaming: true)
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
@@ -2080,7 +2080,7 @@ private struct PATimelineRowView: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 if !effectiveBody.isEmpty {
-                    MarkdownText(effectiveBody)
+                    MarkdownText(effectiveBody, isStreaming: isStreamingThisRow)
                 }
                 if isStreamingThisRow {
                     HStack(spacing: 8) {
