@@ -38,7 +38,7 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertTrue(target.resolveForServer(workspaceRoot: "C:/a b")?.isInsideWorkspace == true)
     }
 
-    func testNoNestedLinksOrCodeChanges() {
+    func testNoNestedLinksOrCodeChanges() throws {
         let raw = "[foo.pdf](https://example.org/foo.pdf) https://example.org/file.png /goal v1.2.3\n```swift\nlet f = \"/tmp/demo.pdf\"\n```"
         XCTAssertEqual(AssistantPaths.markdown(raw), raw)
         let md = AssistantPaths.markdown("文件 `报告.pdf`，视频 demo.mp4")
