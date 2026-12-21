@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Codeg
@@ -295,15 +296,26 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
 
     @MainActor
     func testComposerKeepsScrollOffsetWhenLayingOutLongRichText() {
+        let raw = "/ego-browser " + String(repeating: "请检查这段文字并保留滚动位置。\n", count: 36)
+        let editor = PasteableTextView(
+            text: .constant(raw), isFocused: .constant(false), measuredHeight: .constant(100),
+            maxHeight: 100, placeholder: "", textColor: .label, placeholderColor: .placeholderText,
+            tintColor: .systemBlue, knownInvocations: ["/ego-browser"], onPastePayloads: { _ in }
+        )
+        let coordinator = editor.makeCoordinator()
         let view = CodegComposerTextView(frame: CGRect(x: 0, y: 0, width: 270, height: 100), textContainer: nil)
-        view.isScrollEnabled = true
+        view.delegate = coordinator
+        view.onBoundsChanged = { [weak view] in
+            if let view { coordinator.handleBoundsLayoutChange(view) }
+        }
         view.attributedText = MentionAttributedCodec.buildAttributedString(
-            from: "/ego-browser " + String(repeating: "请检查这段文字并保留滚动位置。\n", count: 36),
+            from: raw,
             font: UIFont.systemFont(ofSize: 15.5), textColor: .label, isDark: false,
             knownInvocations: ["/ego-browser"]
         )
         view.layoutIfNeeded()
-        view.ensureTextLayoutUpToDate()
+        // The representable synchronizes the scroll range after assigning attributed text.
+        coordinator.recalcHeight(view)
         XCTAssertTrue(view.panGestureRecognizer.isEnabled)
         XCTAssertGreaterThan(view.contentSize.height, view.bounds.height + 120)
         view.setContentOffset(CGPoint(x: 0, y: 120), animated: false)
