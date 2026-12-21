@@ -377,9 +377,7 @@ struct PasteableTextView: UIViewRepresentable {
             let overflowing = fitting > maxH + 1.5
             textView.isScrollEnabled = true
             textView.alwaysBounceVertical = overflowing
-            if textView.bounds.width > 20, abs(textView.contentSize.height - fitting) > 1.5 {
-                textView.contentSize = CGSize(width: textView.bounds.width, height: max(fitting, textView.bounds.height))
-            }
+            textView.updateMeasuredHeight(fitting)
             if abs(parent.measuredHeight - clamped) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.measuredHeight = clamped
@@ -465,16 +463,34 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
         setupPlaceholder()
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let innerWidth = max(20, bounds.width - textContainerInset.left - textContainerInset.right)
-        if abs(textContainer.size.width - innerWidth) > 0.5 || textContainer.size.height != .greatestFiniteMagnitude {
-            textContainer.size = CGSize(width: innerWidth, height: .greatestFiniteMagnitude)
+    private var measuredSize = CGSize.zero
+
+    func updateMeasuredHeight(_ height: CGFloat) {
+        guard bounds.width > 20, height.isFinite else { return }
+        measuredSize = CGSize(width: bounds.width, height: height)
+        let targetHeight = max(height, bounds.height)
+        if abs(contentSize.height - targetHeight) > 0.5 {
+            contentSize = CGSize(width: bounds.width, height: targetHeight)
         }
+    }
+
+    override func layoutSubviews() {
+        // TextKit can report a transient zero scroll range during layout and reset the offset.
+        let before = contentOffset
+        let wasScrollable = before.y > 0 && before.y <= contentSize.height - bounds.height + 0.5
+        super.layoutSubviews()
         if abs(bounds.width - lastLayoutSize.width) > 0.5 || abs(bounds.height - lastLayoutSize.height) > 0.5 {
             lastLayoutSize = bounds.size
             ensureTextLayoutUpToDate()
             onBoundsChanged?()
+        }
+        if measuredSize.width == bounds.width, measuredSize.height > bounds.height {
+            if contentSize.height < measuredSize.height - 0.5 {
+                updateMeasuredHeight(measuredSize.height)
+            }
+            if wasScrollable && contentOffset.y == 0 && !isProgrammaticUpdate {
+                restoreClampedContentOffset(before)
+            }
         }
     }
 
