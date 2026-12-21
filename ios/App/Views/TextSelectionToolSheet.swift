@@ -245,7 +245,9 @@ enum AssistantPaths {
             let rawText = ns.substring(with: range)
             let match = matches(in: rawText).first
             let path = match?.path ?? rawText
-            let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.insert(":")
+            let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
             output += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
             let label = rawText.hasPrefix("`") && rawText.hasSuffix("`") ? String(rawText.dropFirst().dropLast()) : rawText
             let linkPrefix = path.hasPrefix("/") ? "\(scheme)://" : "\(scheme):///"

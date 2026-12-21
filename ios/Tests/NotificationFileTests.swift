@@ -45,7 +45,9 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertEqual(md.components(separatedBy: "codeg-path://").count, 3)
         XCTAssertEqual(AssistantPaths.markdown(md), md)
         let linked = AssistantPaths.markdown("见 `C:\\a b\\test.pdf`")
-        XCTAssertTrue(linked.contains("codeg-path:///C:/a%20b/test.pdf"))
+        let linkRange = linked.range(of: #"codeg-path:///[^)]+"#, options: .regularExpression)
+        let linkURL = try XCTUnwrap(linkRange.flatMap { URL(string: String(linked[$0])) })
+        XCTAssertEqual(AssistantPaths.parse(linkURL)?.path, "C:/a b/test.pdf")
     }
 
     func testPreviewTypes() {
