@@ -330,12 +330,20 @@ final class ChatScrollController: ObservableObject {
         savedOffsets.removeValue(forKey: id)
         let restore = { [weak self] in
             guard let self, let sv = self.scrollView else { return }
-            guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
+            // Skip only while the finger is down; stopping a leftover fling is required,
+            // otherwise the shrunken content can keep an out-of-range offset (blank viewport).
+            guard !sv.isTracking, !sv.isDragging else { return }
+            sv.layoutIfNeeded()
             self.setOffset(saved, scrollView: sv)
         }
         DispatchQueue.main.async {
             restore()
-            DispatchQueue.main.async(execute: restore)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                restore()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    restore()
+                }
+            }
         }
     }
 
