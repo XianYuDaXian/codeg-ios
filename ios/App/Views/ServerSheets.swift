@@ -13,7 +13,6 @@ struct ServerSwitcherSheet: View {
     @State private var showSorter = false
     @State private var pendingDelete: CodegServer?
     @State private var probingIds: Set<UUID> = []
-    @State private var probeResults: [UUID: (ok: Bool, message: String)] = [:]
 
     var body: some View {
         NavigationStack {
@@ -61,6 +60,7 @@ struct ServerSwitcherSheet: View {
         } message: {
             Text("将从本机移除“\(pendingDelete?.name ?? "")”的连接配置与令牌，不会影响服务器上的任何会话数据。")
         }
+        .onAppear { model.refreshServerStatuses(force: true) }
     }
 
     private var customHeader: some View {
@@ -128,11 +128,13 @@ struct ServerSwitcherSheet: View {
     private func serverCard(_ server: CodegServer) -> some View {
         let isActive = server.id == model.activeServerId
         let isProbing = probingIds.contains(server.id)
-        let probe = probeResults[server.id]
-        let latency = isActive ? (model.serverLatencyMs ?? server.latencyMs) : server.latencyMs
+        let probe = model.serverProbeStates[server.id]
+        let latency = isActive ? (model.serverLatencyMs ?? server.latencyMs) : (probe?.latencyMs ?? server.latencyMs)
         let dotColor: Color = isActive
             ? CodegTheme.phaseColor(model.phase)
-            : (probe?.ok == true ? palette.success : (probe?.ok == false ? palette.destructive : palette.textTertiary.opacity(0.45)))
+            : (probe?.isChecking == true
+                ? palette.textTertiary.opacity(0.45)
+                : (probe?.ok == true ? palette.success : (probe?.ok == false ? palette.destructive : palette.textTertiary.opacity(0.45))))
 
         return VStack(alignment: .leading, spacing: 10) {
             Button {
@@ -190,14 +192,14 @@ struct ServerSwitcherSheet: View {
                         }
                     }
 
-                    if let probe {
+                    if let probe, !probe.isChecking {
                         HStack(spacing: 5) {
-                            Image(systemName: probe.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            Image(systemName: probe.ok == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .font(.system(size: 11))
                             Text(probe.message)
                                 .font(CodegTheme.micro.weight(.medium))
                         }
-                        .foregroundStyle(probe.ok ? palette.success : palette.destructive)
+                        .foregroundStyle(probe.ok == true ? palette.success : palette.destructive)
                         .padding(.leading, 32)
                     } else if isActive, let ver = model.serverVersion, !ver.isEmpty {
                         HStack(spacing: 6) {
@@ -353,8 +355,7 @@ struct ServerSwitcherSheet: View {
     private func runProbe(for server: CodegServer) async {
         probingIds.insert(server.id)
         defer { probingIds.remove(server.id) }
-        let res = await model.probeServer(server.id)
-        probeResults[server.id] = (ok: res.ok, message: res.message)
+        _ = await model.probeServer(server.id)
     }
 }
 

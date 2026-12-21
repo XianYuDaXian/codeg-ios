@@ -1428,7 +1428,7 @@ private struct PersonalAgentContent: View {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down")
                                 .font(.system(size: 13, weight: .bold))
-                            Text("回到最新")
+                            Text("回到底部")
                                 .font(CodegTheme.caption.weight(.semibold))
                         }
                         .foregroundStyle(palette.text)

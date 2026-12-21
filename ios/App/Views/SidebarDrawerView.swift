@@ -84,6 +84,9 @@ struct SidebarDrawerView: View {
             }
         }
         .animation(.interactiveSpring(response: 0.26, dampingFraction: 0.86), value: showServerMenu)
+        .onChange(of: showServerMenu) { _, shown in
+            if shown { model.refreshServerStatuses(force: true) }
+        }
         .background(palette.drawerBackground.ignoresSafeArea())
         .overlay(alignment: .trailing) {
             Rectangle()
@@ -982,6 +985,14 @@ struct SidebarDrawerView: View {
                     VStack(spacing: 4) {
                         ForEach(model.displayServers) { server in
                             let isActive = server.id == model.activeServerId
+                            let probe = model.serverProbeStates[server.id]
+                            let statusColor: Color = {
+                                if isActive { return CodegTheme.phaseColor(model.phase) }
+                                if probe?.isChecking == true { return palette.textTertiary.opacity(0.45) }
+                                if probe?.ok == true { return palette.success }
+                                if probe?.ok == false { return palette.destructive }
+                                return palette.textTertiary.opacity(0.4)
+                            }()
                             Button {
                                 showServerMenu = false
                                 if !isActive {
@@ -990,9 +1001,9 @@ struct SidebarDrawerView: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Circle()
-                                        .fill(isActive ? CodegTheme.phaseColor(model.phase) : palette.textTertiary.opacity(0.4))
+                                        .fill(statusColor)
                                         .frame(width: 8, height: 8)
-                                        .shadow(color: isActive ? CodegTheme.phaseColor(model.phase).opacity(0.5) : .clear, radius: 3)
+                                        .shadow(color: statusColor.opacity(0.5), radius: 3)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 5) {
@@ -1014,7 +1025,7 @@ struct SidebarDrawerView: View {
 
                                     Spacer(minLength: 4)
 
-                                    if let ms = (isActive ? (model.serverLatencyMs ?? server.latencyMs) : server.latencyMs) {
+                                    if let ms = (isActive ? (model.serverLatencyMs ?? server.latencyMs) : (probe?.latencyMs ?? server.latencyMs)) {
                                         Text("\(ms) ms")
                                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(ms < 150 ? palette.success : (ms < 400 ? palette.warning : palette.destructive))

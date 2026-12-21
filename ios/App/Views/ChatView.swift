@@ -298,6 +298,16 @@ struct ChatView: View {
     }
 }
 
+private struct ChatBottomYPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct ChatViewportHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ChatContent: View {
     @ObservedObject var session: ChatSession
     @EnvironmentObject private var model: AppModel
@@ -313,6 +323,8 @@ struct ChatContent: View {
     @Binding var scrollTargetTurnId: String?
 
     @State private var isNearBottom = true
+    @State private var hasExpandedSteps = false
+    @State private var chatViewportHeight: CGFloat = 0
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
     @State private var visibleTurnLimit = 24
@@ -454,6 +466,7 @@ struct ChatContent: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         ScrollView {
+                            VStack(spacing: 0) {
                             LazyVStack(alignment: .leading, spacing: 18) {
                                 if session.isDraft {
                                     newChatEmptyState
@@ -518,16 +531,39 @@ struct ChatContent: View {
                                         LiveTurnView(blocks: session.liveBlocks, isPrompting: session.isPrompting)
                                     }
                                 }
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("chat-bottom")
-                                    .onAppear { isNearBottom = true }
-                                    .onDisappear {
-                                        if !session.isDraft { isNearBottom = false }
-                                    }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 14)
+                            Color.clear
+                                .frame(height: 0)
+                                .id("chat-bottom")
+                            }
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: ChatBottomYPreferenceKey.self,
+                                        value: geo.frame(in: .named("chatScroll")).maxY
+                                    )
+                                }
+                            )
+                        }
+                        .coordinateSpace(name: "chatScroll")
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(key: ChatViewportHeightPreferenceKey.self, value: geo.size.height)
+                            }
+                        )
+                        .scrollDisabled(hasExpandedSteps)
+                        .onPreferenceChange(ChatBottomYPreferenceKey.self) { bottomY in
+                            guard chatViewportHeight > 1 else { return }
+                            let near = bottomY - chatViewportHeight <= 90
+                            if near != isNearBottom { isNearBottom = near }
+                        }
+                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { height in
+                            if abs(chatViewportHeight - height) > 1 { chatViewportHeight = height }
+                        }
+                        .onPreferenceChange(TurnStepsExpandedPreferenceKey.self) { expanded in
+                            if hasExpandedSteps != expanded { hasExpandedSteps = expanded }
                         }
                         .scrollDismissesKeyboard(.interactively)
                         .environment(\.messageActions, MessageInteractionActions(
@@ -675,8 +711,8 @@ struct ChatContent: View {
                         .zIndex(3)
                     }
 
-                    // Bottom-centered floating "Scroll to Latest" button
-                    if !isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
+                    // Bottom-centered floating "Scroll to Bottom" button
+                    if !isNearBottom && !session.isDraft && !hasExpandedSteps && !(session.isLoadingHistory && session.turns.isEmpty) {
                         Button {
                             isNearBottom = true
                             scroll(proxy, animated: true)
@@ -684,7 +720,7 @@ struct ChatContent: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 13, weight: .bold))
-                                Text("回到最新")
+                                Text("回到底部")
                                     .font(CodegTheme.caption.weight(.semibold))
                             }
                             .foregroundStyle(palette.text)
@@ -1074,12 +1110,14 @@ struct ChatContent: View {
     }
 
     private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        guard !hasExpandedSteps else { return }
+        let target = { proxy.scrollTo("chat-bottom", anchor: .bottom) }
         if !animated || reduceMotion {
-            proxy.scrollTo("chat-bottom", anchor: .bottom)
+            target()
+            DispatchQueue.main.async(execute: target)
         } else {
-            withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
-            }
+            withAnimation(.easeOut(duration: 0.2)) { target() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { target() }
         }
     }
 }

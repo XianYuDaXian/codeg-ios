@@ -913,6 +913,13 @@ enum CodegDurationFormatter {
 
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
 /// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
+struct TurnStepsExpandedPreferenceKey: PreferenceKey {
+    static var defaultValue: Bool { false }
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct TurnStepsCollapseGroup: View {
     @Environment(\.codegPalette) private var palette
     let steps: [TurnPiece]
@@ -920,6 +927,7 @@ struct TurnStepsCollapseGroup: View {
     let latestActionText: String
     var durationMs: Int? = nil
     @State private var expanded = false
+    @State private var railPressed = false
 
     private var stepCount: Int {
         steps.reduce(0) { acc, piece in
@@ -960,114 +968,162 @@ struct TurnStepsCollapseGroup: View {
         return base
     }
 
+    private var panelHeight: CGFloat {
+        min(360, max(112, CGFloat(min(max(stepCount, 1), 8)) * 48 + 20))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                // Avoid spring transition overlay artifacts inside ScrollView:
-                // smoothly animate layout height cleanly with clipping so subsequent turns push down in lockstep.
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    expanded.toggle()
+        collapsedRow
+            .overlay(alignment: .bottomLeading) {
+                if expanded {
+                    expandedPanel
+                        .offset(y: -38)
+                        .transition(.opacity)
+                        .zIndex(20)
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        if isLive {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(palette.accent)
-                                .frame(width: 12, height: 12)
-                        } else if hasError {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(palette.destructive)
-                        } else if hasCancelledOnly {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.textTertiary)
-                        } else {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.success)
-                        }
-
-                        Text(pillLabel)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(isLive ? palette.text : palette.textSecondary)
-                            .fixedSize(horizontal: true, vertical: false)
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.textTertiary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: 30)
-                    .background(palette.elevated, in: Capsule())
-                    .overlay(Capsule().stroke(isLive ? palette.accent.opacity(0.35) : palette.border, lineWidth: 0.6))
-
-                    if !expanded && !latestActionText.isEmpty {
-                        Color.clear
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 18)
-                            .overlay(alignment: .leading) {
-                                Text(latestActionText)
-                                    .font(CodegTheme.caption)
-                                    .foregroundStyle(palette.textTertiary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .clipped()
-                            .mask(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .black, location: 0.0),
-                                        .init(color: .black, location: 0.72),
-                                        .init(color: .clear, location: 1.0),
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                    } else {
-                        Spacer(minLength: 0)
-                    }
-                }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(CodegButtonStyle())
+            .zIndex(expanded ? 20 : 0)
+            .preference(key: TurnStepsExpandedPreferenceKey.self, value: expanded)
+    }
 
-            if expanded {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(steps) { piece in
-                        stepPieceView(piece)
+    private var collapsedRow: some View {
+        Button {
+            expanded.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if isLive {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(palette.accent)
+                            .frame(width: 12, height: 12)
+                    } else if hasError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.destructive)
+                    } else if hasCancelledOnly {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.textTertiary)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.success)
                     }
+
+                    Text(pillLabel)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isLive ? palette.text : palette.textSecondary)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                .padding(.leading, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(alignment: .leading) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            expanded = false
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(palette.elevated, in: Capsule())
+                .overlay(Capsule().stroke(isLive ? palette.accent.opacity(0.35) : palette.border, lineWidth: 0.6))
+
+                if !expanded && !latestActionText.isEmpty {
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 18)
+                        .overlay(alignment: .leading) {
+                            Text(latestActionText)
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textTertiary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    } label: {
-                        Color.clear
-                            .frame(width: 14)
-                            .frame(maxHeight: .infinity)
-                            .overlay {
-                                Capsule()
-                                    .fill(isLive ? palette.accent.opacity(0.42) : palette.border)
-                                    .frame(width: 1.5)
-                                    .padding(.vertical, 6)
-                            }
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起步骤")
+                        .clipped()
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black, location: 0.72),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                } else {
+                    Spacer(minLength: 0)
                 }
-                .clipped()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CodegButtonStyle())
+    }
+
+    private var expandedPanel: some View {
+        HStack(alignment: .top, spacing: 4) {
+            Color.clear
+                .frame(width: 26, height: panelHeight)
+                .contentShape(Rectangle())
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(isLive ? palette.accent : palette.textSecondary)
+                        .frame(width: railPressed ? 7 : 3)
+                        .opacity(railPressed ? 0.55 : 0)
+                        .frame(width: 26, alignment: .center)
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            if !railPressed {
+                                withAnimation(.easeOut(duration: 0.14)) { railPressed = true }
+                            }
+                        }
+                        .onEnded { _ in
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                railPressed = false
+                                expanded = false
+                            }
+                        }
+                )
+                .accessibilityLabel("按住收起步骤")
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(steps) { piece in
+                            stepPieceView(piece)
+                                .id(piece.id)
+                        }
+                    }
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 12)
+                }
+                .scrollDisabled(false)
+                .frame(height: panelHeight)
+                .onAppear {
+                    scrollToLast(proxy)
+                }
+                .onChange(of: steps.count) { _, _ in
+                    // Keep the live panel stable; do not auto-scroll while the model is producing output.
+                }
             }
         }
-        .clipped()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.elevated.opacity(0.98), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isLive ? palette.accent.opacity(0.35) : palette.borderStrong, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+    }
+
+    private func scrollToLast(_ proxy: ScrollViewProxy) {
+        guard let last = steps.last?.id else { return }
+        DispatchQueue.main.async {
+            proxy.scrollTo(last, anchor: .bottom)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                proxy.scrollTo(last, anchor: .bottom)
+            }
+        }
     }
 
     @ViewBuilder

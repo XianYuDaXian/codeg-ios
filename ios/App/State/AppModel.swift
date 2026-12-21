@@ -97,6 +97,13 @@ enum ShellPhase: String {
     case idle, connecting, online, failed, recovering
 }
 
+struct ServerProbeState: Equatable {
+    var isChecking = false
+    var ok: Bool?
+    var latencyMs: Int?
+    var message: String = ""
+}
+
 struct ShellBanner: Equatable {
     var message: String
     var retry = false
@@ -172,6 +179,8 @@ final class AppModel: ObservableObject {
     @Published var banner: ShellBanner?
     @Published private(set) var serverVersion: String?
     @Published private(set) var serverLatencyMs: Int?
+    @Published private(set) var serverProbeStates: [UUID: ServerProbeState] = [:]
+    private var serverProbeLastAt: [UUID: Date] = [:]
     @Published private(set) var serverIosSettings: ServerIosSettings?
     @Published private(set) var folders: [FolderDetail] = []
     @Published private(set) var conversationSummaries: [DbConversationSummary] = [] {
@@ -1191,19 +1200,41 @@ final class AppModel: ObservableObject {
         return "连接正常 · \(ms) ms"
     }
 
+    func refreshServerStatuses(force: Bool = false) {
+        let now = Date()
+        for server in store.servers {
+            if !force, serverProbeStates[server.id]?.isChecking == true { continue }
+            if !force, let last = serverProbeLastAt[server.id], now.timeIntervalSince(last) < 12 { continue }
+            var state = serverProbeStates[server.id] ?? ServerProbeState()
+            state.isChecking = true
+            state.message = "检测中…"
+            serverProbeStates[server.id] = state
+            Task { [weak self] in _ = await self?.probeServer(server.id) }
+        }
+    }
+
+    private func finishServerProbe(_ id: UUID, ok: Bool, latencyMs: Int?, message: String) {
+        serverProbeStates[id] = ServerProbeState(isChecking: false, ok: ok, latencyMs: latencyMs, message: message)
+        serverProbeLastAt[id] = Date()
+    }
+
     func probeServer(_ id: UUID) async -> (ok: Bool, latencyMs: Int?, message: String) {
         guard let server = store.servers.first(where: { $0.id == id }) else {
+            finishServerProbe(id, ok: false, latencyMs: nil, message: "找不到服务器")
             return (false, nil, "找不到服务器")
         }
         guard let token = store.token(for: id), !token.isEmpty else {
+            finishServerProbe(id, ok: false, latencyMs: nil, message: "未配置访问令牌")
             return (false, nil, "未配置访问令牌")
         }
         guard let base = normalizeBaseURL(server.baseURL) else {
+            finishServerProbe(id, ok: false, latencyMs: nil, message: "地址无效")
             return (false, nil, "地址无效")
         }
         let started = Date()
         let ok = await CodegClient.health(baseURL: base, token: token)
         guard ok else {
+            finishServerProbe(id, ok: false, latencyMs: nil, message: "无法连接或令牌失效")
             return (false, nil, "无法连接或令牌失效")
         }
         let ms = max(0, Int(Date().timeIntervalSince(started) * 1000))
@@ -1212,6 +1243,7 @@ final class AppModel: ObservableObject {
         if activeServerId == id {
             serverLatencyMs = ms
         }
+        finishServerProbe(id, ok: true, latencyMs: ms, message: "在线 · \(ms) ms")
         return (true, ms, "在线 · \(ms) ms")
     }
 
