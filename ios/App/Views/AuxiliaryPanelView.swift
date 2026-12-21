@@ -204,6 +204,7 @@ struct AuxiliaryPanelView: View {
     @State private var previewFileContent: String?
     @State private var previewImage: UIImage?
     @State private var previewPDFData: Data?
+    @State private var previewBinaryInfo: String?
     @State private var previewKind: WorkspacePreviewKind = .text
     @State private var previewLocalURL: URL?
     @State private var previewPlayer: AVPlayer?
