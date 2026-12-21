@@ -2345,9 +2345,9 @@ final class ChatSession: ObservableObject {
     private func enqueueText(_ text: String, thinking: Bool) {
         guard !text.isEmpty else { return }
         if let last = pendingTextChunks.last, last.thinking == thinking {
-            pendingTextChunks[pendingTextChunks.count - 1].text += text
+            pendingTextChunks[pendingTextChunks.count - 1] = (text: last.text + text, thinking: thinking)
         } else {
-            pendingTextChunks.append((text, thinking))
+            pendingTextChunks.append((text: text, thinking: thinking))
         }
         guard textFlushTask == nil else { return }
         textFlushTask = Task { [weak self] in
