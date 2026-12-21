@@ -89,7 +89,8 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
         XCTAssertFalse(MentionAttributedCodec.hasUnconvertedMention(in: attr, knownInvocations: known))
 
         // Partial copy containing the first invocation chip + following text recovers raw "/ego-browser 请检查 "
-        let slice = attr.attributedSubstring(from: NSRange(location: 0, length: 5))
+        let selectedLength = 1 + " 请检查 ".utf16.count
+        let slice = attr.attributedSubstring(from: NSRange(location: 0, length: selectedLength))
         XCTAssertEqual(MentionAttributedCodec.serialize(slice), "/ego-browser 请检查 ")
 
         // Cursor offset mapping round-trips across both slash chips and @ mentions
@@ -291,6 +292,27 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
     }
 
     // MARK: - Composer Scrollbar Metrics (Long Text & Suggestion-Compressed Height)
+
+    @MainActor
+    func testComposerKeepsScrollOffsetWhenLayingOutLongRichText() {
+        let view = CodegComposerTextView(frame: CGRect(x: 0, y: 0, width: 270, height: 100), textContainer: nil)
+        view.isScrollEnabled = true
+        view.attributedText = MentionAttributedCodec.buildAttributedString(
+            from: "/ego-browser " + String(repeating: "请检查这段文字并保留滚动位置。\n", count: 36),
+            font: UIFont.systemFont(ofSize: 15.5), textColor: .label, isDark: false,
+            knownInvocations: ["/ego-browser"]
+        )
+        view.layoutIfNeeded()
+        view.ensureTextLayoutUpToDate()
+        XCTAssertTrue(view.panGestureRecognizer.isEnabled)
+        XCTAssertGreaterThan(view.contentSize.height, view.bounds.height + 120)
+        view.setContentOffset(CGPoint(x: 0, y: 120), animated: false)
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.contentOffset.y, 120, accuracy: 1)
+        view.restoreClampedContentOffset(.zero)
+        XCTAssertEqual(view.contentOffset.y, 0, accuracy: 1)
+    }
 
     func testComposerScrollMetricsTracksOverflowAndThumbPosition() {
         let short = ComposerScrollMetrics(contentHeight: 40, visibleHeight: 40, contentOffsetY: 0)
