@@ -311,15 +311,19 @@ private struct ChatViewportHeightPreferenceKey: PreferenceKey {
 
 final class ChatScrollController: ObservableObject {
     weak var scrollView: UIScrollView?
-    /// Latest content-bottom position in global coordinates; plain storage so per-frame
-    /// scroll updates never invalidate the view.
-    var latestBottomY: CGFloat = 0
     private struct Anchor {
         var savedOffset: CGFloat
         var lastHeight: CGFloat
         var expectedOffset: CGFloat
     }
     private var anchors: [String: Anchor] = [:]
+
+    /// Distance from the scroll view's real bottom, independent of safe-area insets.
+    func isNearBottom(threshold: CGFloat = 80) -> Bool {
+        guard let sv = scrollView else { return true }
+        let maxY = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        return maxY - sv.contentOffset.y <= threshold
+    }
 
     func beginExpansion(_ id: String) {
         guard let sv = scrollView else { return }
@@ -412,7 +416,6 @@ struct ChatContent: View {
 
     @State private var isNearBottom = true
     @State private var hasExpandedSteps = false
-    @State private var chatViewportBottom: CGFloat = 0
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
@@ -642,15 +645,11 @@ struct ChatContent: View {
                                 Color.clear.preference(key: ChatViewportHeightPreferenceKey.self, value: geo.frame(in: .global).maxY)
                             }
                         )
-                        .onPreferenceChange(ChatBottomYPreferenceKey.self) { bottomY in
-                            scrollController.latestBottomY = bottomY
+                        .onPreferenceChange(ChatBottomYPreferenceKey.self) { _ in
                             refreshNearBottom()
                         }
-                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { bottom in
-                            if abs(chatViewportBottom - bottom) > 1 {
-                                chatViewportBottom = bottom
-                                refreshNearBottom()
-                            }
+                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { _ in
+                            refreshNearBottom()
                         }
                         .onPreferenceChange(TurnStepsExpandedPreferenceKey.self) { expanded in
                             if hasExpandedSteps != expanded { hasExpandedSteps = expanded }
@@ -1201,8 +1200,7 @@ struct ChatContent: View {
     }
 
     private func refreshNearBottom() {
-        guard chatViewportBottom > 1 else { return }
-        let near = scrollController.latestBottomY <= chatViewportBottom + 80
+        let near = scrollController.isNearBottom()
         if near != isNearBottom { isNearBottom = near }
     }
 
