@@ -38,6 +38,9 @@ struct ComposerBar: View {
     @State private var previewAttachment: PromptAttachment?
     @State private var showBtwSheet = false
     @State private var showGoalSheet = false
+    @State private var activeCommandForm: BuiltInCommandFormSpec? = nil
+    @State private var activeCommandFormInitialValues: [String: String] = [:]
+    @State private var scrollMetrics: ComposerScrollMetrics = .empty
     @State private var selectedKsTerms: Set<String> = []
     @State private var inspectedKsSpan: KsRewriteSpan? = nil
     @State private var mentionCategory: MentionCategory = .agents
@@ -48,8 +51,18 @@ struct ComposerBar: View {
     @State private var desiredCursorUTF16: Int? = nil
     @State private var desiredCursorNonce = 0
 
+    private var effectiveAvailableCommands: [AvailableCommandInfo] {
+        session.availableCommands.isEmpty
+            ? (model.agentOptionsByType[session.agentType]?.availableCommands ?? [])
+            : session.availableCommands
+    }
+
+    private var knownInvocations: Set<String> {
+        model.knownInvocations(for: session.agentType, sessionCommands: session.availableCommands)
+    }
+
     private var suggestionLayout: ComposerSuggestionLayout {
-        let isSuggestionOpen = activeSlashQuery != nil || activeMentionQuery != nil
+        let isSuggestionOpen = activeSlashMatch != nil || activeMentionQuery != nil
         let hasAux = voiceUI.isRecording || voiceUI.isStoppingSpeech || uploadCount > 0 || (voiceUI.speechError?.isEmpty == false)
         return ComposerSuggestionLayout.compute(
             viewportHeight: availableViewportHeight,
@@ -99,38 +112,63 @@ struct ComposerBar: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("采用建议：\(suggestion)")
             }
-            PasteableTextView(
-                text: Binding(get: { text }, set: { value in
-                    morphTask?.cancel()
-                    morphHighlightIndex = nil
-                    morphDimmedSuffixCount = 0
-                    speechRevision = nil
-                    text = value
-                }),
-                isFocused: $isInputFocused,
-                measuredHeight: $inputHeight,
-                maxHeight: layout.maxInputHeight,
-                placeholder: fieldPrompt,
-                textColor: UIColor(palette.text),
-                placeholderColor: UIColor(palette.textTertiary),
-                tintColor: UIColor(palette.accent),
-                isDark: palette.appearance != .paper,
-                dimmedSuffixCount: activeDimmedSuffixCount,
-                highlightCharIndex: morphHighlightIndex,
-                desiredCursorUTF16: desiredCursorUTF16,
-                desiredCursorNonce: desiredCursorNonce,
-                keysmithSpans: selectedKsSpans,
-                onTapKeysmithSpan: { span in
-                    inspectedKsSpan = span
-                },
-                onCursorChange: { offset in
-                    cursorUTF16 = offset
-                },
-                onPastePayloads: { payloads in
-                    uploadPastedPayloads(payloads)
+            let visibleInputHeight = min(inputHeight, layout.maxInputHeight)
+            ZStack(alignment: .trailing) {
+                PasteableTextView(
+                    text: Binding(get: { text }, set: { value in
+                        morphTask?.cancel()
+                        morphHighlightIndex = nil
+                        morphDimmedSuffixCount = 0
+                        speechRevision = nil
+                        text = value
+                    }),
+                    isFocused: $isInputFocused,
+                    measuredHeight: $inputHeight,
+                    maxHeight: layout.maxInputHeight,
+                    placeholder: fieldPrompt,
+                    textColor: UIColor(palette.text),
+                    placeholderColor: UIColor(palette.textTertiary),
+                    tintColor: UIColor(palette.accent),
+                    isDark: palette.appearance != .paper,
+                    dimmedSuffixCount: activeDimmedSuffixCount,
+                    highlightCharIndex: morphHighlightIndex,
+                    desiredCursorUTF16: desiredCursorUTF16,
+                    desiredCursorNonce: desiredCursorNonce,
+                    keysmithSpans: selectedKsSpans,
+                    knownInvocations: knownInvocations,
+                    onTapKeysmithSpan: { span in
+                        inspectedKsSpan = span
+                    },
+                    onCursorChange: { offset in
+                        cursorUTF16 = offset
+                    },
+                    onScrollMetricsChange: { metrics in
+                        scrollMetrics = metrics
+                    },
+                    onPastePayloads: { payloads in
+                        uploadPastedPayloads(payloads)
+                    }
+                )
+                .frame(height: visibleInputHeight)
+
+                if scrollMetrics.isOverflowing {
+                    let trackHeight = max(12, visibleInputHeight - 10)
+                    if let thumb = scrollMetrics.thumbMetrics(trackHeight: trackHeight) {
+                        ZStack(alignment: .top) {
+                            Capsule()
+                                .fill(palette.border.opacity(0.45))
+                                .frame(width: 3, height: trackHeight)
+                            Capsule()
+                                .fill(palette.textTertiary.opacity(0.75))
+                                .frame(width: 3, height: thumb.height)
+                                .offset(y: thumb.offsetY)
+                        }
+                        .padding(.trailing, 1)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
                 }
-            )
-            .frame(height: min(inputHeight, layout.maxInputHeight))
+            }
             .padding(.horizontal, 2)
             .popover(item: $inspectedKsSpan) { span in
                 KeysmithSpanPopoverView(
@@ -184,19 +222,17 @@ struct ComposerBar: View {
                 AsyncTaskBannerStrip(tasks: session.backgroundTasks, onTap: onOpenAsyncTasks)
             }
 
-            // Slash ("/") command panel or Mention ("@") panel floating right above composer
-            if let slashQuery = activeSlashQuery {
-                let cmds = session.availableCommands.isEmpty
-                    ? (model.agentOptionsByType[session.agentType]?.availableCommands ?? [])
-                    : session.availableCommands
+            // Slash ("/" or Codex "$") command panel or Mention ("@") panel floating right above composer
+            if let slashMatch = activeSlashMatch {
                 SlashCommandPanel(
-                    commands: cmds,
-                    query: slashQuery,
+                    commands: effectiveAvailableCommands,
+                    query: slashMatch.query,
+                    agentType: session.agentType,
+                    trigger: slashMatch.trigger,
                     listMinHeight: layout.panelListMinHeight,
                     listMaxHeight: layout.panelListMaxHeight
                 ) { cmd in
-                    let name = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
-                    text = "\(name) "
+                    handleSlashSelection(cmd)
                 }
             } else if let mentionQuery = activeMentionQuery {
                 MentionSuggestionPanel(
@@ -214,7 +250,7 @@ struct ComposerBar: View {
 
             // Keysmith rewrite hit preview panel (hidden while "/" or "@" panel is open)
             let ksHits = activeKsHits
-            if activeSlashQuery == nil, activeMentionQuery == nil, !ksHits.isEmpty {
+            if activeSlashMatch == nil, activeMentionQuery == nil, !ksHits.isEmpty {
                 KeysmithRewritePreviewCard(
                     hits: ksHits,
                     selected: selectedKsTerms,
@@ -410,6 +446,9 @@ struct ComposerBar: View {
         .onChange(of: quotedText) { _, _ in
             persistCurrentDraft()
         }
+        .onChange(of: session.availableCommands) { _, cmds in
+            model.recordAdvertisedCommands(cmds, for: session.agentType)
+        }
         .onChange(of: attachments) { _, _ in
             persistCurrentDraft()
         }
@@ -423,8 +462,19 @@ struct ComposerBar: View {
             }
         }
         .sheet(isPresented: $showGoalSheet) {
-            GoalControlSheet { kind, objective, budget in
-                Task { await session.sendGoal(actionKind: kind, objective: objective, tokenBudget: budget) }
+            if let spec = SlashCommandCatalog.formSpec(forCommand: "goal", agentType: session.agentType) {
+                BuiltInCommandFormSheet(spec: spec) { payload in
+                    dispatchBuiltInCommandPayload(payload)
+                }
+            } else {
+                GoalControlSheet { kind, objective, budget in
+                    Task { await session.sendGoal(actionKind: kind, objective: objective, tokenBudget: budget) }
+                }
+            }
+        }
+        .sheet(item: $activeCommandForm) { spec in
+            BuiltInCommandFormSheet(spec: spec, initialValues: activeCommandFormInitialValues) { payload in
+                dispatchBuiltInCommandPayload(payload)
             }
         }
         .fullScreenCover(item: $previewAttachment) { item in
@@ -610,12 +660,66 @@ struct ComposerBar: View {
         }
     }
 
-    private var activeSlashQuery: String? {
-        guard text.hasPrefix("/") else { return nil }
-        let after = String(text.dropFirst())
-        // Close slash panel once the user has typed a space/newline after the command name
-        if after.contains(" ") || after.contains("\n") { return nil }
-        return after
+    private var activeSlashMatch: ActiveSlashMatch? {
+        MentionParser.activeSlash(
+            in: text,
+            cursorUTF16: cursorUTF16,
+            allowDollarTrigger: session.agentType.lowercased() == "codex",
+            knownInvocations: knownInvocations
+        )
+    }
+
+    private func handleSlashSelection(_ cmd: AvailableCommandInfo) {
+        let allowDollar = session.agentType.lowercased() == "codex"
+        let isSkillItem = cmd.skill || cmd.name.hasPrefix("$")
+        if let spec = SlashCommandCatalog.formSpec(
+            forCommand: cmd.name,
+            agentType: session.agentType,
+            isSkill: isSkillItem
+        ) {
+            // Remove the live `/query` token cleanly before opening the parameter form.
+            let cleared = MentionParser.replacingActiveSlash(
+                in: text,
+                cursorUTF16: cursorUTF16,
+                allowDollarTrigger: allowDollar,
+                knownInvocations: knownInvocations,
+                with: ""
+            )
+            text = cleared.text
+            cursorUTF16 = cleared.cursorUTF16
+            desiredCursorUTF16 = cleared.cursorUTF16
+            desiredCursorNonce &+= 1
+            isInputFocused = false
+            activeCommandFormInitialValues = [:]
+            activeCommandForm = spec
+            return
+        }
+        let token = SlashCommandCatalog.normalizedToken(for: cmd.name)
+        let updated = MentionParser.replacingActiveSlash(
+            in: text,
+            cursorUTF16: cursorUTF16,
+            allowDollarTrigger: allowDollar,
+            knownInvocations: knownInvocations,
+            with: "\(token) "
+        )
+        text = updated.text
+        cursorUTF16 = updated.cursorUTF16
+        desiredCursorUTF16 = updated.cursorUTF16
+        desiredCursorNonce &+= 1
+    }
+
+    private func dispatchBuiltInCommandPayload(_ payload: BuiltInCommandSubmitPayload) {
+        isInputFocused = false
+        switch payload {
+        case .grokGoal(let kind, let objective, let budget):
+            Task { await session.sendGoal(actionKind: kind, objective: objective, tokenBudget: budget) }
+        case .grokBtw(let question):
+            Task { await session.sendBtw(question: question) }
+        case .promptText(let commandText):
+            let trimmedCmd = commandText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCmd.isEmpty else { return }
+            Task { await session.send(text: trimmedCmd, attachments: []) }
+        }
     }
 
     private var activeMentionQuery: String? {
@@ -1224,6 +1328,21 @@ struct ComposerBar: View {
 
     private func send() {
         guard canSend else { return }
+        if attachments.isEmpty && quotedText == nil {
+            if case .openForm(let spec, let initialValues) = SlashCommandCatalog.interceptBeforeSend(
+                rawText: trimmed,
+                agentType: session.agentType,
+                availableCommands: effectiveAvailableCommands
+            ) {
+                text = ""
+                cursorUTF16 = nil
+                isInputFocused = false
+                model.clearDraft(forKey: draftKey)
+                activeCommandFormInitialValues = initialValues
+                activeCommandForm = spec
+                return
+            }
+        }
         applySpeech = false
         if voiceUI.isRecording { model.stopSpeech() }
         morphTask?.cancel()

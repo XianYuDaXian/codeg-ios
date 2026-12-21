@@ -1261,6 +1261,29 @@ private struct LiveAssistantSegment: View {
     }
 }
 
+struct UserBubbleCollapseLayout: Equatable {
+    static let defaultCollapsedMaxHeight: CGFloat = 176
+    static let overflowTolerance: CGFloat = 12
+    static let fadeHeight: CGFloat = 46
+
+    let fullContentHeight: CGFloat
+    let collapsedMaxHeight: CGFloat
+
+    init(fullContentHeight: CGFloat, collapsedMaxHeight: CGFloat = Self.defaultCollapsedMaxHeight) {
+        self.fullContentHeight = max(0, fullContentHeight)
+        self.collapsedMaxHeight = max(44, collapsedMaxHeight)
+    }
+
+    var shouldCollapse: Bool {
+        fullContentHeight > collapsedMaxHeight + Self.overflowTolerance
+    }
+
+    func visibleContentHeight(expanded: Bool) -> CGFloat {
+        guard shouldCollapse && !expanded else { return fullContentHeight }
+        return collapsedMaxHeight
+    }
+}
+
 struct UserBubble: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
@@ -1268,33 +1291,75 @@ struct UserBubble: View {
     @Environment(\.openURL) private var parentOpenURL
     let text: String
     var rewriteSpans: [KsRewriteSpan] = []
-    var isCollapsible: Bool = false
-    @Binding var expanded: Bool
+    var isCollapsible: Bool = true
+    private let externalExpanded: Binding<Bool>?
+    @State private var internalExpanded = false
+    @State private var measuredTextHeight: CGFloat = 0
     @State private var shareItem: ShareTextItem?
     @State private var inspectedKsSpan: KsRewriteSpan?
 
     init(
         text: String,
         rewriteSpans: [KsRewriteSpan] = [],
-        isCollapsible: Bool = false,
-        expanded: Binding<Bool> = .constant(false)
+        isCollapsible: Bool = true,
+        expanded: Binding<Bool>? = nil
     ) {
         self.text = text
         self.rewriteSpans = rewriteSpans
         self.isCollapsible = isCollapsible
-        _expanded = expanded
+        self.externalExpanded = expanded
+    }
+
+    private var isExpanded: Bool {
+        externalExpanded?.wrappedValue ?? internalExpanded
+    }
+
+    private func setExpanded(_ next: Bool) {
+        if let externalExpanded {
+            externalExpanded.wrappedValue = next
+        } else {
+            internalExpanded = next
+        }
+    }
+
+    private var collapseLayout: UserBubbleCollapseLayout {
+        UserBubbleCollapseLayout(fullContentHeight: measuredTextHeight)
+    }
+
+    private var isOverflowing: Bool {
+        isCollapsible && collapseLayout.shouldCollapse
+    }
+
+    private var isCollapsed: Bool {
+        isOverflowing && !isExpanded
+    }
+
+    private func updateMeasuredHeight(_ next: CGFloat) {
+        guard next.isFinite, next > 0 else { return }
+        if abs(measuredTextHeight - next) > 0.5 {
+            measuredTextHeight = next
+        }
     }
 
     var body: some View {
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 20,
+            bottomLeadingRadius: 20,
+            bottomTrailingRadius: 6,
+            topTrailingRadius: 20,
+            style: .continuous
+        )
+
         HStack {
             Spacer(minLength: 48)
-            MentionInlineText(
-                text: text,
-                fontSize: 15.5,
-                textColor: palette.userBubbleText,
-                isDark: palette.appearance != .paper,
-                rewriteSpans: rewriteSpans
-            )
+            VStack(alignment: .leading, spacing: 0) {
+                MentionInlineText(
+                    text: text,
+                    fontSize: 15.5,
+                    textColor: palette.userBubbleText,
+                    isDark: palette.appearance != .paper,
+                    rewriteSpans: rewriteSpans
+                )
                 .environment(\.openURL, OpenURLAction { url in
                     if let idx = MentionInlineText.parseKeysmithSpanIndex(from: url),
                        rewriteSpans.indices.contains(idx) {
@@ -1312,85 +1377,108 @@ struct UserBubble: View {
                     .presentationCompactAdaptation(.popover)
                 }
                 .font(CodegTheme.body)
-                .lineLimit(isCollapsible && !expanded ? 8 : nil)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(palette.userBubbleText)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 10)
+                .fixedSize(horizontal: false, vertical: true)
                 .background(
-                    palette.userBubble,
-                    in: UnevenRoundedRectangle(
-                        topLeadingRadius: 20,
-                        bottomLeadingRadius: 20,
-                        bottomTrailingRadius: 6,
-                        topTrailingRadius: 20,
-                        style: .continuous
-                    )
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { updateMeasuredHeight(geo.size.height) }
+                            .onChange(of: geo.size.height) { _, next in
+                                updateMeasuredHeight(next)
+                            }
+                    }
                 )
-                .overlay(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 20,
-                        bottomLeadingRadius: 20,
-                        bottomTrailingRadius: 6,
-                        topTrailingRadius: 20,
-                        style: .continuous
-                    )
-                    .stroke(palette.border, lineWidth: 0.5)
+                .frame(
+                    height: isCollapsed ? collapseLayout.collapsedMaxHeight : nil,
+                    alignment: .top
                 )
-                .contextMenu {
-                    if let onSelectText = messageActions.onSelectText {
-                        Button {
-                            onSelectText(text)
-                        } label: {
-                            Label("自由选择文字", systemImage: "text.cursor")
-                        }
-                    }
-                    if let onQuote = messageActions.onQuote {
-                        Button {
-                            onQuote(text)
-                        } label: {
-                            Label("引用到输入框", systemImage: "text.quote")
-                        }
-                    }
-                    if let onAsk = messageActions.onAsk {
-                        Button {
-                            onAsk(text)
-                        } label: {
-                            Label("针对消息旁问", systemImage: "questionmark.circle")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        UIPasteboard.general.string = text
-                    } label: {
-                        Label("复制全文", systemImage: "doc.on.doc")
-                    }
-                    if model.isTtsAvailable {
-                        Button {
-                            model.speak(text, turnId: nil)
-                        } label: {
-                            Label("朗读内容", systemImage: "speaker.wave.2")
-                        }
-                    }
-                    Button {
-                        shareItem = ShareTextItem(text: text)
-                    } label: {
-                        Label("分享文本", systemImage: "square.and.arrow.up")
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    if isCollapsed {
+                        LinearGradient(
+                            colors: [
+                                palette.userBubble.opacity(0),
+                                palette.userBubble.opacity(0.86),
+                                palette.userBubble,
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: UserBubbleCollapseLayout.fadeHeight)
+                        .allowsHitTesting(false)
                     }
                 }
-                .sheet(item: $shareItem) { item in
-                    ShareActivitySheet(text: item.text)
+
+                if isOverflowing {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            setExpanded(!isExpanded)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(isExpanded ? "收起" : "展开")
+                                .font(CodegTheme.micro.weight(.semibold))
+                        }
+                        .foregroundStyle(palette.userBubbleText.opacity(0.84))
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, isCollapsed ? 4 : 8)
+                        .padding(.bottom, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "收起长消息" : "展开长消息")
                 }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if isCollapsible && text.count > 420 && !expanded {
-                Button("展开") { expanded = true }
-                    .font(CodegTheme.micro.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(palette.surface, in: Capsule())
-                    .padding(6)
+            }
+            .padding(.horizontal, 15)
+            .padding(.top, 10)
+            .padding(.bottom, isOverflowing ? 8 : 10)
+            .background(palette.userBubble, in: bubbleShape)
+            .overlay(bubbleShape.stroke(palette.border, lineWidth: 0.5))
+            .contextMenu {
+                if let onSelectText = messageActions.onSelectText {
+                    Button {
+                        onSelectText(text)
+                    } label: {
+                        Label("自由选择文字", systemImage: "text.cursor")
+                    }
+                }
+                if let onQuote = messageActions.onQuote {
+                    Button {
+                        onQuote(text)
+                    } label: {
+                        Label("引用到输入框", systemImage: "text.quote")
+                    }
+                }
+                if let onAsk = messageActions.onAsk {
+                    Button {
+                        onAsk(text)
+                    } label: {
+                        Label("针对消息旁问", systemImage: "questionmark.circle")
+                    }
+                }
+                Divider()
+                Button {
+                    UIPasteboard.general.string = text
+                } label: {
+                    Label("复制全文", systemImage: "doc.on.doc")
+                }
+                if model.isTtsAvailable {
+                    Button {
+                        model.speak(text, turnId: nil)
+                    } label: {
+                        Label("朗读内容", systemImage: "speaker.wave.2")
+                    }
+                }
+                Button {
+                    shareItem = ShareTextItem(text: text)
+                } label: {
+                    Label("分享文本", systemImage: "square.and.arrow.up")
+                }
+            }
+            .sheet(item: $shareItem) { item in
+                ShareActivitySheet(text: item.text)
             }
         }
     }
@@ -2009,6 +2097,65 @@ struct BlockImage: View {
     }
 }
 
+/// Pure geometry model for unidirectional right-peeking photo stacks:
+/// cover sits upright at index 0, rear cards fan progressively to the right with
+/// gentle same-direction clockwise rotation (never alternating left/right).
+struct PhotoStackCardMetrics: Equatable {
+    static let cardWidth: CGFloat = 196
+    static let cardHeight: CGFloat = 160
+    static let maxVisibleCards: Int = 3
+
+    let index: Int
+    let angleDegrees: Double
+    let xOffset: CGFloat
+    let yOffset: CGFloat
+    let scale: CGFloat
+    let opacity: Double
+
+    static func metrics(for index: Int) -> PhotoStackCardMetrics {
+        switch index {
+        case 0:
+            return PhotoStackCardMetrics(
+                index: 0,
+                angleDegrees: 0,
+                xOffset: 0,
+                yOffset: 0,
+                scale: 1.0,
+                opacity: 1.0
+            )
+        case 1:
+            return PhotoStackCardMetrics(
+                index: 1,
+                angleDegrees: 3.5,
+                xOffset: 20,
+                yOffset: 2,
+                scale: 0.95,
+                opacity: 0.96
+            )
+        default:
+            return PhotoStackCardMetrics(
+                index: index,
+                angleDegrees: 7.0,
+                xOffset: 38,
+                yOffset: 4,
+                scale: 0.90,
+                opacity: 0.90
+            )
+        }
+    }
+
+    static func containerSize(visibleCount: Int) -> CGSize {
+        let clamped = max(1, min(visibleCount, maxVisibleCards))
+        let maxOffset = metrics(for: clamped - 1).xOffset
+        let trailingSafety: CGFloat = clamped > 1 ? 18 : 0
+        let verticalSafety: CGFloat = clamped > 1 ? 24 : 8
+        return CGSize(
+            width: cardWidth + maxOffset + trailingSafety,
+            height: cardHeight + verticalSafety
+        )
+    }
+}
+
 /// Physical stacked photo deck for turns with 2+ images; tapping opens a full-screen
 /// swipeable gallery where each photo supports pinch-to-zoom and direct thumbnail selection.
 struct PhotoStackView: View {
@@ -2035,7 +2182,8 @@ struct PhotoStackView: View {
         } else if photos.count == 1, let only = photos.first {
             BlockImage(data: only.item.data, rawData: only.item.rawData, mimeType: only.item.mimeType, uri: only.item.uri)
         } else {
-            let previewSlice = Array(photos.prefix(3))
+            let previewSlice = Array(photos.prefix(PhotoStackCardMetrics.maxVisibleCards))
+            let deckSize = PhotoStackCardMetrics.containerSize(visibleCount: previewSlice.count)
             Button {
                 if let openImages = messageActions.onOpenImages {
                     openImages(ImageGalleryPayload(
@@ -2047,29 +2195,27 @@ struct PhotoStackView: View {
                     showGallery = true
                 }
             } label: {
-                ZStack {
+                ZStack(alignment: .leading) {
                     ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
-                        let angle: Double = idx == 0 ? 0 : (idx == 1 ? 5.0 : -6.0)
-                        let xOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? 10 : -11)
-                        let yOff: CGFloat = idx == 0 ? 0 : (idx == 1 ? -4 : -7)
-                        let scale: CGFloat = idx == 0 ? 1.0 : (idx == 1 ? 0.95 : 0.90)
+                        let card = PhotoStackCardMetrics.metrics(for: idx)
 
                         Image(uiImage: entry.image)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 210, height: 170)
+                            .frame(width: PhotoStackCardMetrics.cardWidth, height: PhotoStackCardMetrics.cardHeight)
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .stroke(idx == 0 ? palette.borderStrong : palette.border, lineWidth: idx == 0 ? 1.0 : 0.7)
                             )
                             .shadow(color: .black.opacity(idx == 0 ? 0.28 : 0.16), radius: idx == 0 ? 8 : 4, y: idx == 0 ? 4 : 2)
-                            .scaleEffect(scale)
-                            .rotationEffect(.degrees(angle))
-                            .offset(x: xOff, y: yOff)
+                            .opacity(card.opacity)
+                            .scaleEffect(card.scale)
+                            .rotationEffect(.degrees(card.angleDegrees))
+                            .offset(x: card.xOffset, y: card.yOffset)
                     }
 
-                    // Count badge pinned to bottom-right of the front card
+                    // Count badge pinned to bottom-right of the upright cover card
                     HStack(spacing: 4) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 11, weight: .semibold))
@@ -2081,10 +2227,14 @@ struct PhotoStackView: View {
                     .padding(.vertical, 5)
                     .background(.black.opacity(0.68), in: Capsule())
                     .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.5))
-                    .frame(width: 210, height: 170, alignment: .bottomTrailing)
                     .padding(10)
+                    .frame(
+                        width: PhotoStackCardMetrics.cardWidth,
+                        height: PhotoStackCardMetrics.cardHeight,
+                        alignment: .bottomTrailing
+                    )
                 }
-                .frame(width: 236, height: 192)
+                .frame(width: deckSize.width, height: deckSize.height, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

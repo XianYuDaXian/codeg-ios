@@ -8,7 +8,46 @@ struct PastedPayload {
     let mimeType: String?
 }
 
-/// Auto-growing UITextView wrapper supporting inline mention tokens, Chinese IME, and image/file pasting.
+/// Pure scroll geometry snapshot for the composer UITextView so SwiftUI can render an
+/// always-visible thin custom scrollbar whenever content overflows (native iOS scroll indicators auto-hide).
+struct ComposerScrollMetrics: Equatable {
+    static let empty = ComposerScrollMetrics(contentHeight: 0, visibleHeight: 0, contentOffsetY: 0)
+
+    let contentHeight: CGFloat
+    let visibleHeight: CGFloat
+    let contentOffsetY: CGFloat
+
+    var maxOffsetY: CGFloat {
+        max(0, contentHeight - visibleHeight)
+    }
+
+    var isOverflowing: Bool {
+        visibleHeight > 1 && contentHeight > visibleHeight + 2
+    }
+
+    var scrollProgress: CGFloat {
+        guard maxOffsetY > 0.5 else { return 0 }
+        return min(1, max(0, contentOffsetY / maxOffsetY))
+    }
+
+    func thumbMetrics(trackHeight: CGFloat, minThumbHeight: CGFloat = 20) -> (height: CGFloat, offsetY: CGFloat)? {
+        guard isOverflowing, trackHeight > 8, contentHeight > 0 else { return nil }
+        let ratio = min(1, max(0, visibleHeight / contentHeight))
+        let thumbHeight = min(trackHeight, max(minThumbHeight, trackHeight * ratio))
+        let travel = max(0, trackHeight - thumbHeight)
+        let offsetY = travel * scrollProgress
+        return (thumbHeight, offsetY)
+    }
+
+    func isApproximatelyEqual(to other: ComposerScrollMetrics, tolerance: CGFloat = 0.75) -> Bool {
+        abs(contentHeight - other.contentHeight) <= tolerance
+            && abs(visibleHeight - other.visibleHeight) <= tolerance
+            && abs(contentOffsetY - other.contentOffsetY) <= tolerance
+    }
+}
+
+/// Auto-growing, vertically scrollable UITextView wrapper supporting inline mention & slash/skill chips,
+/// Keysmith dashed-underlined spans, Chinese IME, visible scrollbar metrics, and image/file pasting.
 struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
@@ -24,8 +63,10 @@ struct PasteableTextView: UIViewRepresentable {
     var desiredCursorUTF16: Int? = nil
     var desiredCursorNonce: Int = 0
     var keysmithSpans: [KsRewriteSpan] = []
+    var knownInvocations: Set<String> = []
     var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)? = nil
     var onCursorChange: ((Int) -> Void)? = nil
+    var onScrollMetricsChange: ((ComposerScrollMetrics) -> Void)? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -41,11 +82,17 @@ struct PasteableTextView: UIViewRepresentable {
         tv.textColor = textColor
         tv.tintColor = tintColor
         tv.isDarkTheme = isDark
-        tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
+        tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 8)
         tv.textContainer.lineFragmentPadding = 4
+        tv.textContainer.widthTracksTextView = true
         tv.isScrollEnabled = true
+        tv.bounces = true
+        tv.alwaysBounceVertical = false
         tv.showsVerticalScrollIndicator = false
+        tv.showsHorizontalScrollIndicator = false
+        tv.contentInsetAdjustmentBehavior = .never
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.defaultLow, for: .vertical)
         tv.delegate = context.coordinator
         tv.onPastePayloads = { payloads in
             context.coordinator.parent.onPastePayloads(payloads)
@@ -53,10 +100,30 @@ struct PasteableTextView: UIViewRepresentable {
         tv.onTapKeysmithSpan = { span in
             context.coordinator.parent.onTapKeysmithSpan?(span)
         }
+        tv.onBoundsChanged = { [weak coordinator = context.coordinator, weak tv] in
+            guard let coordinator, let tv else { return }
+            coordinator.handleBoundsLayoutChange(tv)
+        }
         tv.placeholderText = placeholder
         tv.placeholderColor = placeholderColor
         tv.resetTypingAttributes()
         return tv
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: CodegComposerTextView, context: Context) -> CGSize? {
+        let minH: CGFloat = 34
+        let maxH: CGFloat = max(minH, maxHeight)
+        let width: CGFloat
+        if let proposedW = proposal.width, proposedW.isFinite, proposedW > 20 {
+            width = proposedW
+        } else if uiView.bounds.width > 20 {
+            width = uiView.bounds.width
+        } else {
+            width = 260
+        }
+        let fitting = uiView.measuredContentHeight(forWidth: width)
+        let clamped = min(maxH, max(minH, fitting))
+        return CGSize(width: width, height: clamped)
     }
 
     func updateUIView(_ uiView: CodegComposerTextView, context: Context) {
@@ -71,6 +138,8 @@ struct PasteableTextView: UIViewRepresentable {
             uiView.unmarkText()
         }
 
+        var shouldRevealCaret = false
+
         if uiView.markedTextRange == nil {
             let currentRaw = uiView.serializedText()
             let styleKey = CodegComposerTextView.RenderStyle(
@@ -79,18 +148,26 @@ struct PasteableTextView: UIViewRepresentable {
                 tint: tintColor,
                 dimmed: dimmedSuffixCount,
                 highlight: highlightCharIndex,
-                keysmithSpans: keysmithSpans
+                keysmithSpans: keysmithSpans,
+                knownInvocations: knownInvocations
             )
             let hasExplicitCursor = desiredCursorNonce != uiView.lastAppliedCursorNonce
             let needsRebuild = currentRaw != text
                 || styleKey != uiView.lastRenderedStyleKey
-                || MentionAttributedCodec.hasUnconvertedMention(in: uiView.attributedText)
+                || MentionAttributedCodec.hasUnconvertedMention(
+                    in: uiView.attributedText,
+                    knownInvocations: knownInvocations,
+                    requireTrailingBoundaryForInvocations: true
+                )
 
             if needsRebuild {
+                let savedOffset = uiView.contentOffset
+                let textChanged = currentRaw != text
                 let targetRawCursor: Int
                 if hasExplicitCursor, let requested = desiredCursorUTF16 {
                     targetRawCursor = requested
                     uiView.lastAppliedCursorNonce = desiredCursorNonce
+                    shouldRevealCaret = true
                 } else {
                     let prevRawLoc = MentionAttributedCodec.rawUTF16Offset(
                         forDisplayOffset: uiView.selectedRange.location,
@@ -98,11 +175,12 @@ struct PasteableTextView: UIViewRepresentable {
                     )
                     let oldRawLen = (currentRaw as NSString).length
                     let newRawLen = (text as NSString).length
-                    if currentRaw != text && prevRawLoc == oldRawLen {
+                    if textChanged && prevRawLoc == oldRawLen {
                         targetRawCursor = newRawLen
                     } else {
                         targetRawCursor = min(prevRawLoc, newRawLen)
                     }
+                    shouldRevealCaret = textChanged && isFocused
                 }
 
                 let attr = MentionAttributedCodec.buildAttributedString(
@@ -114,10 +192,17 @@ struct PasteableTextView: UIViewRepresentable {
                     dimmedSuffixCount: dimmedSuffixCount,
                     highlightCharIndex: highlightCharIndex,
                     tintColor: tintColor,
-                    keysmithSpans: keysmithSpans
+                    keysmithSpans: keysmithSpans,
+                    knownInvocations: knownInvocations,
+                    requireTrailingBoundaryForInvocations: true
                 )
                 let newDisplayCursor = min(
-                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: targetRawCursor, in: text),
+                    MentionAttributedCodec.displayOffset(
+                        forRawUTF16Offset: targetRawCursor,
+                        in: text,
+                        knownInvocations: knownInvocations,
+                        requireTrailingBoundaryForInvocations: true
+                    ),
                     attr.length
                 )
 
@@ -126,14 +211,21 @@ struct PasteableTextView: UIViewRepresentable {
                 uiView.selectedRange = NSRange(location: newDisplayCursor, length: 0)
                 uiView.resetTypingAttributes()
                 uiView.lastRenderedStyleKey = styleKey
+                uiView.ensureTextLayoutUpToDate()
+                uiView.restoreClampedContentOffset(savedOffset)
                 uiView.isProgrammaticUpdate = false
                 uiView.updatePlaceholderVisibility()
                 context.coordinator.lastReportedCursor = targetRawCursor
-                context.coordinator.recalcHeight(uiView)
+                context.coordinator.recalcHeight(uiView, revealCaret: shouldRevealCaret)
             } else if hasExplicitCursor, let requested = desiredCursorUTF16 {
                 uiView.lastAppliedCursorNonce = desiredCursorNonce
                 let newDisplayCursor = min(
-                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: requested, in: text),
+                    MentionAttributedCodec.displayOffset(
+                        forRawUTF16Offset: requested,
+                        in: text,
+                        knownInvocations: knownInvocations,
+                        requireTrailingBoundaryForInvocations: true
+                    ),
                     uiView.attributedText.length
                 )
                 uiView.isProgrammaticUpdate = true
@@ -141,19 +233,15 @@ struct PasteableTextView: UIViewRepresentable {
                 uiView.resetTypingAttributes()
                 uiView.isProgrammaticUpdate = false
                 context.coordinator.lastReportedCursor = requested
+                shouldRevealCaret = true
             }
         }
 
         if abs(uiView.lastAppliedMaxHeight - maxHeight) > 0.5 {
             uiView.lastAppliedMaxHeight = maxHeight
-            context.coordinator.recalcHeight(uiView)
-            if isFocused {
-                let targetRange = uiView.selectedRange
-                DispatchQueue.main.async {
-                    guard targetRange.location <= uiView.attributedText.length else { return }
-                    uiView.scrollRangeToVisible(targetRange)
-                }
-            }
+            context.coordinator.recalcHeight(uiView, revealCaret: isFocused)
+        } else if shouldRevealCaret {
+            uiView.scrollCaretToVisibleSoon()
         }
 
         if isFocused, !uiView.isFirstResponder {
@@ -166,6 +254,7 @@ struct PasteableTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: PasteableTextView
         var lastReportedCursor: Int = -1
+        var lastReportedScrollMetrics: ComposerScrollMetrics = .empty
 
         init(_ parent: PasteableTextView) {
             self.parent = parent
@@ -174,6 +263,9 @@ struct PasteableTextView: UIViewRepresentable {
         func textViewDidBeginEditing(_ textView: UITextView) {
             if !parent.isFocused {
                 DispatchQueue.main.async { self.parent.isFocused = true }
+            }
+            if let tv = textView as? CodegComposerTextView {
+                publishScrollMetrics(tv)
             }
         }
 
@@ -188,13 +280,17 @@ struct PasteableTextView: UIViewRepresentable {
             tv.updatePlaceholderVisibility()
 
             if tv.markedTextRange != nil {
-                // Keep IME marked text intact while still updating binding & height.
                 parent.text = tv.serializedText()
-                recalcHeight(tv)
+                recalcHeight(tv, revealCaret: true)
                 return
             }
 
-            if MentionAttributedCodec.hasUnconvertedMention(in: tv.attributedText) {
+            if MentionAttributedCodec.hasUnconvertedMention(
+                in: tv.attributedText,
+                knownInvocations: parent.knownInvocations,
+                requireTrailingBoundaryForInvocations: true
+            ) {
+                let savedOffset = tv.contentOffset
                 let raw = tv.serializedText()
                 let rawCursor = MentionAttributedCodec.rawUTF16Offset(
                     forDisplayOffset: tv.selectedRange.location,
@@ -209,16 +305,25 @@ struct PasteableTextView: UIViewRepresentable {
                     dimmedSuffixCount: parent.dimmedSuffixCount,
                     highlightCharIndex: parent.highlightCharIndex,
                     tintColor: tv.tintColor,
-                    keysmithSpans: parent.keysmithSpans
+                    keysmithSpans: parent.keysmithSpans,
+                    knownInvocations: parent.knownInvocations,
+                    requireTrailingBoundaryForInvocations: true
                 )
                 let displayCursor = min(
-                    MentionAttributedCodec.displayOffset(forRawUTF16Offset: rawCursor, in: raw),
+                    MentionAttributedCodec.displayOffset(
+                        forRawUTF16Offset: rawCursor,
+                        in: raw,
+                        knownInvocations: parent.knownInvocations,
+                        requireTrailingBoundaryForInvocations: true
+                    ),
                     attr.length
                 )
                 tv.isProgrammaticUpdate = true
                 tv.attributedText = attr
                 tv.selectedRange = NSRange(location: displayCursor, length: 0)
                 tv.resetTypingAttributes()
+                tv.ensureTextLayoutUpToDate()
+                tv.restoreClampedContentOffset(savedOffset)
                 tv.isProgrammaticUpdate = false
                 tv.updatePlaceholderVisibility()
             } else {
@@ -227,7 +332,7 @@ struct PasteableTextView: UIViewRepresentable {
 
             parent.text = tv.serializedText()
             reportCursor(tv)
-            recalcHeight(tv)
+            recalcHeight(tv, revealCaret: true)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
@@ -235,6 +340,18 @@ struct PasteableTextView: UIViewRepresentable {
             guard tv.markedTextRange == nil else { return }
             tv.resetTypingAttributes()
             reportCursor(tv)
+            if tv.isFirstResponder && !tv.isDragging && !tv.isDecelerating {
+                tv.scrollCaretToVisibleSoon()
+            }
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard let tv = scrollView as? CodegComposerTextView else { return }
+            publishScrollMetrics(tv)
+        }
+
+        func handleBoundsLayoutChange(_ tv: CodegComposerTextView) {
+            recalcHeight(tv, revealCaret: tv.isFirstResponder && !tv.isDragging && !tv.isDecelerating)
         }
 
         private func reportCursor(_ tv: CodegComposerTextView) {
@@ -250,17 +367,47 @@ struct PasteableTextView: UIViewRepresentable {
             }
         }
 
-        func recalcHeight(_ textView: UITextView) {
+        func recalcHeight(_ textView: CodegComposerTextView, revealCaret: Bool = false) {
             let width = textView.bounds.width > 20 ? textView.bounds.width : 260
-            let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            textView.ensureTextLayoutUpToDate()
+            let fitting = textView.measuredContentHeight(forWidth: width)
             let minH: CGFloat = 34
             let maxH: CGFloat = max(minH, parent.maxHeight)
-            let clamped = min(maxH, max(minH, fitting.height))
+            let clamped = min(maxH, max(minH, fitting))
+            let overflowing = fitting > maxH + 1.5
             textView.isScrollEnabled = true
+            textView.alwaysBounceVertical = overflowing
+            if textView.bounds.width > 20, abs(textView.contentSize.height - fitting) > 1.5 {
+                textView.contentSize = CGSize(width: textView.bounds.width, height: max(fitting, textView.bounds.height))
+            }
             if abs(parent.measuredHeight - clamped) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.measuredHeight = clamped
                 }
+            }
+            publishScrollMetrics(textView, overrideContentHeight: fitting, overrideVisibleHeight: textView.bounds.height > 1 ? textView.bounds.height : clamped)
+            if revealCaret {
+                textView.scrollCaretToVisibleSoon()
+            }
+        }
+
+        func publishScrollMetrics(
+            _ tv: CodegComposerTextView,
+            overrideContentHeight: CGFloat? = nil,
+            overrideVisibleHeight: CGFloat? = nil
+        ) {
+            let visibleH = overrideVisibleHeight ?? tv.bounds.height
+            let contentH = max(overrideContentHeight ?? tv.contentSize.height, tv.contentSize.height)
+            let metrics = ComposerScrollMetrics(
+                contentHeight: contentH,
+                visibleHeight: visibleH,
+                contentOffsetY: tv.contentOffset.y
+            )
+            tv.alwaysBounceVertical = metrics.isOverflowing
+            guard !metrics.isApproximatelyEqual(to: lastReportedScrollMetrics) else { return }
+            lastReportedScrollMetrics = metrics
+            DispatchQueue.main.async {
+                self.parent.onScrollMetricsChange?(metrics)
             }
         }
     }
@@ -269,11 +416,14 @@ struct PasteableTextView: UIViewRepresentable {
 final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
     var onPastePayloads: (([PastedPayload]) -> Void)?
     var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)?
+    var onBoundsChanged: (() -> Void)?
     var baseFont: UIFont = UIFont.systemFont(ofSize: 15.5)
     var baseTextColor: UIColor = .label
     var isDarkTheme: Bool = true
     var lastAppliedCursorNonce: Int = 0
     var lastAppliedMaxHeight: CGFloat = 132
+    private var lastLayoutSize: CGSize = .zero
+
     struct RenderStyle: Equatable {
         let dark: Bool
         let text: UIColor
@@ -281,6 +431,7 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
         let dimmed: Int
         let highlight: Int?
         let keysmithSpans: [KsRewriteSpan]
+        let knownInvocations: Set<String>
     }
     var lastRenderedStyleKey: RenderStyle?
     var isProgrammaticUpdate = false
@@ -314,11 +465,59 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
         setupPlaceholder()
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let innerWidth = max(20, bounds.width - textContainerInset.left - textContainerInset.right)
+        if abs(textContainer.size.width - innerWidth) > 0.5 || textContainer.size.height != .greatestFiniteMagnitude {
+            textContainer.size = CGSize(width: innerWidth, height: .greatestFiniteMagnitude)
+        }
+        if abs(bounds.width - lastLayoutSize.width) > 0.5 || abs(bounds.height - lastLayoutSize.height) > 0.5 {
+            lastLayoutSize = bounds.size
+            ensureTextLayoutUpToDate()
+            onBoundsChanged?()
+        }
+    }
+
+    func ensureTextLayoutUpToDate() {
+        if let tlm = textLayoutManager {
+            tlm.ensureLayout(for: tlm.documentRange)
+        }
+    }
+
+    func measuredContentHeight(forWidth width: CGFloat) -> CGFloat {
+        let targetWidth = max(20, width)
+        let fitting = sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
+        return ceil(max(34, fitting.height))
+    }
+
+    func restoreClampedContentOffset(_ previous: CGPoint) {
+        let maxY = max(0, contentSize.height - bounds.height)
+        let clampedY = min(max(0, previous.y), maxY)
+        setContentOffset(CGPoint(x: 0, y: clampedY), animated: false)
+    }
+
+    func scrollCaretToVisibleSoon() {
+        let range = selectedRange
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isDragging, !self.isDecelerating else { return }
+            guard range.location <= self.attributedText.length else { return }
+            self.ensureTextLayoutUpToDate()
+            if let start = self.position(from: self.beginningOfDocument, offset: range.location) {
+                let rect = self.caretRect(for: start).insetBy(dx: 0, dy: -6)
+                if rect.origin.y.isFinite && rect.height.isFinite && rect.height > 0 {
+                    self.scrollRectToVisible(rect, animated: false)
+                    return
+                }
+            }
+            self.scrollRangeToVisible(range)
+        }
+    }
+
     private func setupPlaceholder() {
         addSubview(placeholderLabel)
         NSLayoutConstraint.activate([
             placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            placeholderLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            placeholderLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
         ])
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleKeysmithTap(_:)))
@@ -436,7 +635,6 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
         let pb = UIPasteboard.general
         let providers = pb.itemProviders
 
-        // 1. Check for copied files or images via NSItemProvider (iOS 15+ Files/Photos/Screenshots/Safari)
         let mediaOrFileProviders = providers.filter { provider in
             Self.hasNonPlainTextAttachment(provider)
         }
@@ -457,7 +655,6 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
             return
         }
 
-        // 2. Fallback direct UIPasteboard.images check
         if pb.hasImages, let images = pb.images, !images.isEmpty {
             var payloads: [PastedPayload] = []
             for img in images {
@@ -475,7 +672,6 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
             }
         }
 
-        // 3. Regular text paste
         super.paste(sender)
     }
 
@@ -502,7 +698,6 @@ final class CodegComposerTextView: UITextView, UIGestureRecognizerDelegate {
     }
 
     private static func loadPayload(from provider: NSItemProvider) async -> PastedPayload? {
-        // Prefer file representation for generic files & original file names
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             if let payload = await loadFileURL(provider: provider) {
                 return payload

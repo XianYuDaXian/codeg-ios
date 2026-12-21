@@ -63,10 +63,42 @@ final class AuxPanelController: ObservableObject {
 
 /// GPU-composited slide-over host that observes `AuxPanelController` in complete
 /// isolation from `ChatView` and `ChatContent`, guaranteeing locked 120fps open/close.
+/// Pure height budget for the Auxiliary Panel's Subagents tab so the subagent list and preview
+/// scroll independently while keeping the bottom "进入子会话" action pinned above the safe area.
+struct SubagentPaneLayout: Equatable {
+    static let footerBarHeight: CGFloat = 62
+    static let minListHeight: CGFloat = 104
+    static let maxListCap: CGFloat = 224
+    static let minPreviewHeight: CGFloat = 132
+
+    let listMaxHeight: CGFloat
+    let previewMinHeight: CGFloat
+
+    static func compute(
+        panelHeight: CGFloat,
+        listContentHeight: CGFloat?,
+        hasFooterAction: Bool
+    ) -> SubagentPaneLayout {
+        let usablePanel = panelHeight > 220 ? panelHeight : 560
+        let footerReserve: CGFloat = hasFooterAction ? footerBarHeight : 0
+        let available = max(minListHeight + minPreviewHeight, usablePanel - footerReserve)
+        let dynamicCap = min(maxListCap, max(minListHeight, min(available * 0.38, available - minPreviewHeight)))
+        let listHeight: CGFloat
+        if let content = listContentHeight, content > 0 {
+            listHeight = min(content, dynamicCap)
+        } else {
+            listHeight = dynamicCap
+        }
+        let previewMin = max(minPreviewHeight, available - listHeight - 1)
+        return SubagentPaneLayout(listMaxHeight: listHeight, previewMinHeight: previewMin)
+    }
+}
+
 struct AuxiliaryPanelOverlay: View {
     @ObservedObject var controller: AuxPanelController
     let session: ChatSession?
     var onJumpToTurn: (String) -> Void
+    var onOpenConversation: ((Int) -> Void)? = nil
 
     @State private var isMounted = false
     @State private var isPresented = false
@@ -82,6 +114,7 @@ struct AuxiliaryPanelOverlay: View {
                     panelWidth: panelWidth,
                     isPresented: isPresented,
                     onJumpToTurn: onJumpToTurn,
+                    onOpenConversation: onOpenConversation,
                     onClose: { controller.close() }
                 )
             }
@@ -132,6 +165,7 @@ struct AuxiliaryPanelView: View {
     let panelWidth: CGFloat
     let isPresented: Bool
     var onJumpToTurn: ((String) -> Void)? = nil
+    var onOpenConversation: ((Int) -> Void)? = nil
     var onClose: () -> Void
 
     @State private var dragOffset: CGFloat = 0
@@ -753,11 +787,21 @@ struct AuxiliaryPanelView: View {
                     description: Text("当主智能体拉起子代理或委托任务时，会在此收纳展示。")
                 )
             } else {
+                let current = activeSubagent
+                let hasEnterConversation = current?.childConversationId != nil && onOpenConversation != nil
+                let hasGrokChild = current?.childSessionId != nil && session.agentType == "grok"
+                let hasFooter = hasEnterConversation || hasGrokChild
+                let layout = SubagentPaneLayout.compute(
+                    panelHeight: subagentPanelHeight,
+                    listContentHeight: subagentListHeight,
+                    hasFooterAction: hasFooter
+                )
+
                 VStack(spacing: 0) {
                     ScrollView {
                         VStack(spacing: 6) {
                             ForEach(session.visibleSubagents) { sub in
-                                let active = sub.id == activeSubagent?.id
+                                let active = sub.id == current?.id
                                 Button {
                                     selectedSubagentId = sub.id
                                     if let cid = sub.childConversationId {
@@ -796,15 +840,11 @@ struct AuxiliaryPanelView: View {
                         }
                     }
                     .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxHeight: subagentListHeight)
-                    if let item = activeSubagent, let id = item.childSessionId, session.agentType == "grok" {
-                        GrokChildPanelLink(session: session, childId: id)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                    }
+                    .frame(maxHeight: layout.listMaxHeight)
+
                     Divider().overlay(palette.border)
 
-                    if let item = activeSubagent {
+                    if let item = current {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 12) {
                                 HStack {
@@ -882,12 +922,42 @@ struct AuxiliaryPanelView: View {
                             }
                             .padding(14)
                         }
-                        .frame(maxHeight: min(280, subagentPanelHeight * 0.45))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .layoutPriority(1)
                         .task(id: item.childConversationId) {
                             if let cid = item.childConversationId {
                                 await loadChildTurns(cid)
                             }
+                        }
+
+                        if hasFooter {
+                            VStack(spacing: 0) {
+                                Divider().overlay(palette.border)
+                                Group {
+                                    if let cid = item.childConversationId, let onOpenConversation {
+                                        Button {
+                                            onOpenConversation(cid)
+                                            onClose()
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "arrow.up.right.square")
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                Text("进入子会话")
+                                                    .font(.system(size: 14, weight: .semibold))
+                                            }
+                                            .foregroundStyle(palette.accentForeground)
+                                            .frame(maxWidth: .infinity, minHeight: 42)
+                                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .buttonStyle(CodegButtonStyle())
+                                    } else if let id = item.childSessionId, session.agentType == "grok" {
+                                        GrokChildPanelLink(session: session, childId: id, label: "进入子会话")
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            .background(palette.surface)
                         }
                     }
                 }

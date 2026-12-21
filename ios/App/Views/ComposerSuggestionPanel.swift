@@ -80,16 +80,33 @@ struct SlashCommandPanel: View {
     @Environment(\.codegPalette) private var palette
     let commands: [AvailableCommandInfo]
     let query: String
+    var agentType: String = "grok"
+    var trigger: Character = "/"
     var listMinHeight: CGFloat = 0
     var listMaxHeight: CGFloat = 220
     var onSelect: (AvailableCommandInfo) -> Void
 
+    private var isDark: Bool { palette.appearance != .paper }
+
+    private var invocationAccent: Color {
+        MentionStyle.swiftUIColor(for: .invocation(prefix: String(trigger), slug: ""), isDark: isDark)
+    }
+
     private var filtered: [AvailableCommandInfo] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = commands.isEmpty ? Self.fallbackCommands : commands
-        guard !needle.isEmpty else { return base }
-        return base.filter {
-            $0.name.lowercased().contains(needle) || $0.description.lowercased().contains(needle)
+        let base = commands.isEmpty ? SlashCommandCatalog.fallbackCommands(for: agentType) : commands
+        let scoped: [AvailableCommandInfo]
+        if trigger == "$" {
+            let dollarOnly = base.filter { $0.name.hasPrefix("$") || $0.skill }
+            scoped = dollarOnly.isEmpty ? base : dollarOnly
+        } else {
+            scoped = base
+        }
+        guard !needle.isEmpty else { return scoped }
+        return scoped.filter {
+            SlashCommandCatalog.bareCommandName($0.name).lowercased().contains(needle)
+                || $0.name.lowercased().contains(needle)
+                || $0.description.lowercased().contains(needle)
         }
     }
 
@@ -97,34 +114,59 @@ struct SlashCommandPanel: View {
         if !filtered.isEmpty {
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(Array(filtered.prefix(12).enumerated()), id: \.element.id) { idx, cmd in
-                        let displayName = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
+                    ForEach(Array(filtered.prefix(20).enumerated()), id: \.element.id) { idx, cmd in
+                        let slug = SlashCommandCatalog.bareCommandName(cmd.name)
+                        let hasForm = SlashCommandCatalog.formSpec(forCommand: cmd.name, agentType: agentType, isSkill: cmd.skill) != nil
+                        let isSkillItem = cmd.skill || cmd.name.hasPrefix("$")
                         Button {
                             onSelect(cmd)
                         } label: {
                             HStack(spacing: 8) {
-                                Text(displayName)
-                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.text)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "command")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(slug)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .foregroundStyle(invocationAccent)
+
                                 if let hint = cmd.inputHint, !hint.isEmpty {
                                     Text(hint)
-                                        .font(.system(size: 12, design: .monospaced))
+                                        .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundStyle(palette.textTertiary)
                                         .lineLimit(1)
                                 }
+
                                 Text(cmd.description)
                                     .font(CodegTheme.caption)
                                     .foregroundStyle(palette.textSecondary)
                                     .lineLimit(1)
-                                Spacer(minLength: 0)
+
+                                Spacer(minLength: 4)
+
+                                if isSkillItem {
+                                    Text("技能")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(invocationAccent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(invocationAccent.opacity(isDark ? 0.16 : 0.11), in: Capsule())
+                                } else if hasForm {
+                                    Text("填参")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(palette.accentSoft, in: Capsule())
+                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CodegButtonStyle())
-                        if idx < min(filtered.count, 12) - 1 {
+                        if idx < min(filtered.count, 20) - 1 {
                             Divider().overlay(palette.border.opacity(0.6))
                         }
                     }
@@ -141,13 +183,7 @@ struct SlashCommandPanel: View {
         }
     }
 
-    static let fallbackCommands: [AvailableCommandInfo] = [
-        AvailableCommandInfo(name: "compact", description: "压缩上下文以节省窗口空间"),
-        AvailableCommandInfo(name: "context", description: "查看上下文占用与会话状态"),
-        AvailableCommandInfo(name: "clear", description: "清空当前会话上下文"),
-        AvailableCommandInfo(name: "goal", description: "设置或管理自主目标循环", inputHint: "status|clear"),
-        AvailableCommandInfo(name: "btw", description: "发起不打断当前任务的旁问", inputHint: "问题"),
-    ]
+    static let fallbackCommands: [AvailableCommandInfo] = SlashCommandCatalog.fallbackCommands(for: "grok")
 }
 
 // MARK: - Mention Panel ("@")

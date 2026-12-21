@@ -218,7 +218,38 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(draftKeysmithRewrite, forKey: Self.ksRewriteKey) }
     }
     @Published private(set) var agentOptionsByType: [String: AgentOptionsSnapshot] = [:]
+    @Published private(set) var advertisedCommandNamesByAgent: [String: Set<String>] = [:]
     @Published private(set) var isLoadingAgentOptions = false
+
+    func recordAdvertisedCommands(_ commands: [AvailableCommandInfo], for agentType: String) {
+        guard !commands.isEmpty else { return }
+        let key = agentType.lowercased()
+        var merged = advertisedCommandNamesByAgent[key] ?? []
+        let before = merged.count
+        for cmd in commands {
+            let trimmed = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                merged.insert(trimmed)
+            }
+        }
+        if merged.count != before || advertisedCommandNamesByAgent[key] == nil {
+            advertisedCommandNamesByAgent[key] = merged
+        }
+    }
+
+    func knownInvocations(for agentType: String, sessionCommands: [AvailableCommandInfo]) -> Set<String> {
+        let key = agentType.lowercased()
+        let snapshotCommands = agentOptionsByType[agentType]?.availableCommands
+            ?? agentOptionsByType[key]?.availableCommands
+            ?? []
+        let combined = sessionCommands.isEmpty ? snapshotCommands : (sessionCommands + snapshotCommands)
+        let cached = advertisedCommandNamesByAgent[key] ?? []
+        return SlashCommandCatalog.knownInvocationTokens(
+            agentType: agentType,
+            advertised: combined,
+            cachedNames: cached
+        )
+    }
 
     // Direct attachments pushed from Share Extension / "Open with Codeg" / file pickers
     @Published var pendingAttachments: [PromptAttachment] = []
@@ -601,6 +632,7 @@ final class AppModel: ObservableObject {
         agents = []
         serverIosSettings = nil
         agentOptionsByType = [:]
+        advertisedCommandNamesByAgent = [:]
         serverVersion = nil
         serverLatencyMs = nil
         serverIosSettings = nil
@@ -796,6 +828,7 @@ final class AppModel: ObservableObject {
                 configValues: configValues
             )
             agentOptionsByType[agentType] = snapshot
+            recordAdvertisedCommands(snapshot.availableCommands, for: agentType)
             if agentType == draftAgentType {
                 if draftModeId == nil, let mode = snapshot.modes?.currentModeId, !mode.isEmpty {
                     draftModeId = mode

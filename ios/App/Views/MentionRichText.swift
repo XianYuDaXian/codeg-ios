@@ -7,6 +7,24 @@ enum MentionTokenKind: Equatable, Hashable {
     case bot(uid: String)
     case session(id: String)
     case commit(hash: String)
+    case invocation(prefix: String, slug: String)
+}
+
+private enum KnownInvocationsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Set<String> = []
+}
+
+extension EnvironmentValues {
+    var knownInvocations: Set<String> {
+        get { self[KnownInvocationsEnvironmentKey.self] }
+        set { self[KnownInvocationsEnvironmentKey.self] = newValue }
+    }
+}
+
+struct ActiveSlashMatch: Equatable {
+    let trigger: Character
+    let query: String
+    let utf16Range: NSRange
 }
 
 struct MentionToken: Equatable, Hashable {
@@ -33,53 +51,220 @@ struct ActiveMentionMatch: Equatable {
     let utf16Range: NSRange
 }
 
-/// Lossless parser for inline Codeg reference mentions (`agent`, `bot`/`assistant`, `file`, `session`, `commit`).
+/// Lossless parser for inline Codeg reference mentions (`agent`, `bot`/`assistant`, `file`, `session`, `commit`)
+/// and bare `/command` · `$skill` invocation tokens matching Web `user-message-segments.ts`.
 enum MentionParser {
-    static func containsCandidate(_ raw: String) -> Bool {
-        raw.contains("](")
+    private static let invocationRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "(^|\\s)([/$][A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?![/\\w-])",
+            options: []
+        )
+    }()
+
+    static func containsCandidate(_ raw: String, knownInvocations: Set<String> = []) -> Bool {
+        if raw.contains("](") { return true }
+        if !knownInvocations.isEmpty && (raw.contains("/") || raw.contains("$")) { return true }
+        return false
     }
 
-    static func parse(_ raw: String) -> [MentionSegment] {
+    static func parse(
+        _ raw: String,
+        knownInvocations: Set<String> = [],
+        requireTrailingBoundaryForInvocations: Bool = false
+    ) -> [MentionSegment] {
         guard !raw.isEmpty else { return [] }
-        guard containsCandidate(raw) else { return [.text(raw)] }
+        guard containsCandidate(raw, knownInvocations: knownInvocations) else { return [.text(raw)] }
 
-        var segments: [MentionSegment] = []
-        var plainStart = raw.startIndex
-        var cursor = raw.startIndex
+        var linkSegments: [MentionSegment] = []
+        if raw.contains("](") {
+            var plainStart = raw.startIndex
+            var cursor = raw.startIndex
 
-        while cursor < raw.endIndex {
-            guard raw[cursor] == "[" else {
-                cursor = raw.index(after: cursor)
-                continue
-            }
-
-            // Skip markdown image syntax `![alt](uri)`.
-            if cursor > raw.startIndex, raw[raw.index(before: cursor)] == "!" {
-                cursor = raw.index(after: cursor)
-                continue
-            }
-
-            guard let match = matchLink(in: raw, openBracket: cursor) else {
-                cursor = raw.index(after: cursor)
-                continue
-            }
-
-            if let token = classify(label: match.label, uri: match.uri, rawMarkdown: match.raw) {
-                if plainStart < cursor {
-                    segments.append(.text(String(raw[plainStart..<cursor])))
+            while cursor < raw.endIndex {
+                guard raw[cursor] == "[" else {
+                    cursor = raw.index(after: cursor)
+                    continue
                 }
-                segments.append(.mention(token))
-                cursor = match.endIndex
-                plainStart = cursor
-            } else {
-                cursor = raw.index(after: cursor)
+
+                // Skip markdown image syntax `![alt](uri)`.
+                if cursor > raw.startIndex, raw[raw.index(before: cursor)] == "!" {
+                    cursor = raw.index(after: cursor)
+                    continue
+                }
+
+                guard let match = matchLink(in: raw, openBracket: cursor) else {
+                    cursor = raw.index(after: cursor)
+                    continue
+                }
+
+                if let token = classify(label: match.label, uri: match.uri, rawMarkdown: match.raw) {
+                    if plainStart < cursor {
+                        linkSegments.append(.text(String(raw[plainStart..<cursor])))
+                    }
+                    linkSegments.append(.mention(token))
+                    cursor = match.endIndex
+                    plainStart = cursor
+                } else {
+                    cursor = raw.index(after: cursor)
+                }
             }
+
+            if plainStart < raw.endIndex {
+                linkSegments.append(.text(String(raw[plainStart..<raw.endIndex])))
+            }
+        } else {
+            linkSegments = [.text(raw)]
         }
 
-        if plainStart < raw.endIndex {
-            segments.append(.text(String(raw[plainStart..<raw.endIndex])))
+        guard !knownInvocations.isEmpty else { return linkSegments }
+
+        var output: [MentionSegment] = []
+        for segment in linkSegments {
+            switch segment {
+            case .mention:
+                output.append(segment)
+            case .text(let plain):
+                splitInvocationTokens(
+                    in: plain,
+                    knownInvocations: knownInvocations,
+                    requireTrailingBoundary: requireTrailingBoundaryForInvocations,
+                    into: &output
+                )
+            }
         }
-        return segments
+        return output
+    }
+
+    private static func splitInvocationTokens(
+        in plain: String,
+        knownInvocations: Set<String>,
+        requireTrailingBoundary: Bool,
+        into out: inout [MentionSegment]
+    ) {
+        guard plain.contains("/") || plain.contains("$") else {
+            out.append(.text(plain))
+            return
+        }
+        let ns = plain as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        let matches = invocationRegex.matches(in: plain, options: [], range: fullRange)
+        guard !matches.isEmpty else {
+            out.append(.text(plain))
+            return
+        }
+
+        var lastUTF16 = 0
+        for match in matches {
+            let tokenRange = match.range(at: 2)
+            guard tokenRange.location != NSNotFound, tokenRange.length > 1 else { continue }
+            let tokenText = ns.substring(with: tokenRange)
+            guard knownInvocations.contains(tokenText) else { continue }
+            let tokenEnd = tokenRange.location + tokenRange.length
+            if requireTrailingBoundary {
+                // In the live editor, wait for trailing whitespace so typing `/goa` or editing `/goal`
+                // never prematurely locks into an atomic chip before the user finishes typing.
+                guard tokenEnd < ns.length else { continue }
+                let nextUnit = ns.character(at: tokenEnd)
+                guard let scalar = UnicodeScalar(nextUnit), CharacterSet.whitespacesAndNewlines.contains(scalar) else {
+                    continue
+                }
+            }
+            if tokenRange.location > lastUTF16 {
+                out.append(.text(ns.substring(with: NSRange(location: lastUTF16, length: tokenRange.location - lastUTF16))))
+            }
+            let prefix = String(tokenText.prefix(1))
+            let slug = String(tokenText.dropFirst())
+            let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+            let token = MentionToken(
+                kind: .invocation(prefix: prefix, slug: slug),
+                displayLabel: slug,
+                rawMarkdown: tokenText,
+                uri: "codeg://skill/\(encoded)"
+            )
+            out.append(.mention(token))
+            lastUTF16 = tokenEnd
+        }
+
+        if lastUTF16 < ns.length {
+            out.append(.text(ns.substring(with: NSRange(location: lastUTF16, length: ns.length - lastUTF16))))
+        }
+    }
+
+    /// Detects an active `/query` (or `$query` for Codex skills) inside plain text at `cursorUTF16`.
+    static func activeSlash(
+        in raw: String,
+        cursorUTF16: Int?,
+        allowDollarTrigger: Bool = false,
+        knownInvocations: Set<String> = []
+    ) -> ActiveSlashMatch? {
+        let totalUTF16 = raw.utf16.count
+        let clampedCursor = min(max(0, cursorUTF16 ?? totalUTF16), totalUTF16)
+        let segments = parse(raw, knownInvocations: knownInvocations, requireTrailingBoundaryForInvocations: true)
+        var segStart = 0
+
+        for segment in segments {
+            let segLen = segment.rawText.utf16.count
+            let segEnd = segStart + segLen
+            defer { segStart = segEnd }
+
+            guard case .text(let plain) = segment else { continue }
+            guard clampedCursor >= segStart && clampedCursor <= segEnd else { continue }
+
+            let localCursor = clampedCursor - segStart
+            guard localCursor > 0 else { return nil }
+            guard let prefixEnd = plain.utf16.index(plain.utf16.startIndex, offsetBy: localCursor, limitedBy: plain.utf16.endIndex),
+                  let scalarEnd = prefixEnd.samePosition(in: plain) else {
+                return nil
+            }
+            let prefix = plain[..<scalarEnd]
+            let triggerIdx = prefix.lastIndex { ch in
+                ch == "/" || (allowDollarTrigger && ch == "$")
+            }
+            guard let triggerIdx else { return nil }
+
+            if triggerIdx > prefix.startIndex {
+                let prev = prefix[prefix.index(before: triggerIdx)]
+                if !prev.isWhitespace && prev != "\n" { return nil }
+            }
+
+            let after = String(prefix[prefix.index(after: triggerIdx)...])
+            if after.contains(" ") || after.contains("\n") || after.contains("\t") || after.contains("/") {
+                return nil
+            }
+
+            let triggerUTF16 = plain.utf16.distance(from: plain.utf16.startIndex, to: triggerIdx.samePosition(in: plain.utf16) ?? plain.utf16.startIndex)
+            let globalLocation = segStart + triggerUTF16
+            let length = clampedCursor - globalLocation
+            return ActiveSlashMatch(
+                trigger: prefix[triggerIdx],
+                query: after,
+                utf16Range: NSRange(location: globalLocation, length: length)
+            )
+        }
+        return nil
+    }
+
+    static func replacingActiveSlash(
+        in raw: String,
+        cursorUTF16: Int?,
+        allowDollarTrigger: Bool = false,
+        knownInvocations: Set<String> = [],
+        with insertion: String
+    ) -> (text: String, cursorUTF16: Int) {
+        let nsRaw = raw as NSString
+        let insLen = (insertion as NSString).length
+        if let match = activeSlash(
+            in: raw,
+            cursorUTF16: cursorUTF16,
+            allowDollarTrigger: allowDollarTrigger,
+            knownInvocations: knownInvocations
+        ) {
+            let updated = nsRaw.replacingCharacters(in: match.utf16Range, with: insertion)
+            return (updated, match.utf16Range.location + insLen)
+        }
+        let clamped = min(max(0, cursorUTF16 ?? nsRaw.length), nsRaw.length)
+        let updated = nsRaw.replacingCharacters(in: NSRange(location: clamped, length: 0), with: insertion)
+        return (updated, clamped + insLen)
     }
 
     /// Detects an active `@query` inside plain text at `cursorUTF16`, ignoring `@` embedded inside existing mentions.
@@ -187,6 +372,31 @@ enum MentionParser {
             let hash = tail.split(separator: "@").last.map(String.init) ?? tail
             let display = label.isEmpty ? String(hash.prefix(7)) : label
             return MentionToken(kind: .commit(hash: hash), displayLabel: display, rawMarkdown: rawMarkdown, uri: uri)
+        }
+
+        if lower.hasPrefix("codeg://skill/") {
+            let tail = String(uri.dropFirst("codeg://skill/".count))
+            let decoded = tail.removingPercentEncoding ?? tail
+            guard !decoded.isEmpty else { return nil }
+            let prefix: String
+            let strippedLabel: String
+            if label.hasPrefix("$") {
+                prefix = "$"
+                strippedLabel = String(label.dropFirst())
+            } else if label.hasPrefix("/") {
+                prefix = "/"
+                strippedLabel = String(label.dropFirst())
+            } else {
+                prefix = "/"
+                strippedLabel = label
+            }
+            let display = strippedLabel.isEmpty ? decoded : strippedLabel
+            return MentionToken(
+                kind: .invocation(prefix: prefix, slug: decoded),
+                displayLabel: display,
+                rawMarkdown: rawMarkdown,
+                uri: uri
+            )
         }
 
         return nil
@@ -310,16 +520,21 @@ enum MentionStyle {
         case .commit:
             return isDark ? UIColor(red: 0xFB / 255.0, green: 0xBF / 255.0, blue: 0x24 / 255.0, alpha: 1)
                           : UIColor(red: 0xB4 / 255.0, green: 0x53 / 255.0, blue: 0x09 / 255.0, alpha: 1)
+        case .invocation:
+            // Desktop `ReferenceBadge` skill/command token: `text-rose-700 dark:text-rose-400`.
+            return isDark ? UIColor(red: 0xFB / 255.0, green: 0x71 / 255.0, blue: 0x85 / 255.0, alpha: 1)
+                          : UIColor(red: 0xBE / 255.0, green: 0x12 / 255.0, blue: 0x3C / 255.0, alpha: 1)
         }
     }
 
     static func swiftUIColor(for kind: MentionTokenKind, isDark: Bool) -> Color {
         switch kind {
-        case .file:    return Color(hex: isDark ? 0x60A5FA : 0x1D4ED8)
-        case .agent:   return Color(hex: isDark ? 0xA78BFA : 0x6D28D9)
-        case .bot:     return Color(hex: isDark ? 0x2DD4BF : 0x0F766E)
-        case .session: return Color(hex: isDark ? 0x34D399 : 0x047857)
-        case .commit:  return Color(hex: isDark ? 0xFBBF24 : 0xB45309)
+        case .file:       return Color(hex: isDark ? 0x60A5FA : 0x1D4ED8)
+        case .agent:      return Color(hex: isDark ? 0xA78BFA : 0x6D28D9)
+        case .bot:        return Color(hex: isDark ? 0x2DD4BF : 0x0F766E)
+        case .session:    return Color(hex: isDark ? 0x34D399 : 0x047857)
+        case .commit:     return Color(hex: isDark ? 0xFBBF24 : 0xB45309)
+        case .invocation: return Color(hex: isDark ? 0xFB7185 : 0xBE123C)
         }
     }
 
@@ -360,6 +575,9 @@ enum MentionIconRenderer {
                 .withTintColor(tint, renderingMode: .alwaysOriginal)
         case .commit:
             return UIImage(systemName: "clock.arrow.circlepath", withConfiguration: config)?
+                .withTintColor(tint, renderingMode: .alwaysOriginal)
+        case .invocation:
+            return UIImage(systemName: "command", withConfiguration: config)?
                 .withTintColor(tint, renderingMode: .alwaysOriginal)
         }
     }
@@ -494,7 +712,9 @@ enum MentionAttributedCodec {
         dimmedSuffixCount: Int = 0,
         highlightCharIndex: Int? = nil,
         tintColor: UIColor = .systemBlue,
-        keysmithSpans: [KsRewriteSpan] = []
+        keysmithSpans: [KsRewriteSpan] = [],
+        knownInvocations: Set<String> = [],
+        requireTrailingBoundaryForInvocations: Bool = true
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseAttrs: [NSAttributedString.Key: Any] = [
@@ -511,7 +731,11 @@ enum MentionAttributedCodec {
         let dashStyle = NSUnderlineStyle([.single, .patternDash]).rawValue
         let underlineColor = textColor.withAlphaComponent(isDark ? 0.85 : 0.78)
 
-        for segment in MentionParser.parse(raw) {
+        for segment in MentionParser.parse(
+            raw,
+            knownInvocations: knownInvocations,
+            requireTrailingBoundaryForInvocations: requireTrailingBoundaryForInvocations
+        ) {
             switch segment {
             case .mention(let token):
                 let attachment = MentionTextAttachment(
@@ -599,12 +823,21 @@ enum MentionAttributedCodec {
         return output
     }
 
-    static func displayOffset(forRawUTF16Offset rawOffset: Int, in raw: String) -> Int {
+    static func displayOffset(
+        forRawUTF16Offset rawOffset: Int,
+        in raw: String,
+        knownInvocations: Set<String> = [],
+        requireTrailingBoundaryForInvocations: Bool = true
+    ) -> Int {
         let clamped = max(0, rawOffset)
         var remaining = clamped
         var display = 0
 
-        for segment in MentionParser.parse(raw) {
+        for segment in MentionParser.parse(
+            raw,
+            knownInvocations: knownInvocations,
+            requireTrailingBoundaryForInvocations: requireTrailingBoundaryForInvocations
+        ) {
             switch segment {
             case .text(let plain):
                 let len = plain.utf16.count
@@ -635,15 +868,23 @@ enum MentionAttributedCodec {
         return (serialize(prefix) as NSString).length
     }
 
-    static func hasUnconvertedMention(in attributed: NSAttributedString) -> Bool {
+    static func hasUnconvertedMention(
+        in attributed: NSAttributedString,
+        knownInvocations: Set<String> = [],
+        requireTrailingBoundaryForInvocations: Bool = true
+    ) -> Bool {
         guard attributed.length > 0 else { return false }
         let fullString = attributed.string as NSString
         var found = false
         attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length), options: []) { attrs, range, stop in
             if attrs[.attachment] is MentionTextAttachment { return }
             let slice = fullString.substring(with: range)
-            if MentionParser.containsCandidate(slice),
-               MentionParser.parse(slice).contains(where: { if case .mention = $0 { return true }; return false }) {
+            if MentionParser.containsCandidate(slice, knownInvocations: knownInvocations),
+               MentionParser.parse(
+                slice,
+                knownInvocations: knownInvocations,
+                requireTrailingBoundaryForInvocations: requireTrailingBoundaryForInvocations
+               ).contains(where: { if case .mention = $0 { return true }; return false }) {
                 found = true
                 stop.pointee = true
             }
@@ -652,20 +893,32 @@ enum MentionAttributedCodec {
     }
 }
 
-/// SwiftUI inline rich text that styles agent/file/bot/session mentions and optional Keysmith dashed-underlined spans
-/// while preserving native wrapping, truncation, and per-span tap targets.
+/// SwiftUI inline rich text that styles agent/file/bot/session mentions, slash commands/skills,
+/// and optional Keysmith dashed-underlined spans while preserving native wrapping, truncation, and per-span tap targets.
 struct MentionInlineText: View {
     static let ksSpanURLScheme = "codeg-ks"
 
+    @Environment(\.knownInvocations) private var envKnownInvocations
     let text: String
     var fontSize: CGFloat = 15.5
     var textColor: Color
     var isDark: Bool
     var rewriteSpans: [KsRewriteSpan] = []
+    var knownInvocations: Set<String>? = nil
+
+    private var effectiveKnownInvocations: Set<String> {
+        knownInvocations ?? envKnownInvocations
+    }
 
     var body: some View {
         if rewriteSpans.isEmpty {
-            Self.renderMentionText(text, fontSize: fontSize, textColor: textColor, isDark: isDark)
+            Self.renderMentionText(
+                text,
+                fontSize: fontSize,
+                textColor: textColor,
+                isDark: isDark,
+                knownInvocations: effectiveKnownInvocations
+            )
         } else {
             renderWithKeysmithSpans
         }
@@ -677,7 +930,13 @@ struct MentionInlineText: View {
         return slices.reduce(Text("")) { partial, slice in
             switch slice {
             case .plain(let plain):
-                return partial + Self.renderMentionText(plain, fontSize: fontSize, textColor: textColor, isDark: isDark)
+                return partial + Self.renderMentionText(
+                    plain,
+                    fontSize: fontSize,
+                    textColor: textColor,
+                    isDark: isDark,
+                    knownInvocations: effectiveKnownInvocations
+                )
             case .rewrite(let matched, _, let index):
                 var attr = AttributedString(matched)
                 attr.swiftUI.foregroundColor = textColor
@@ -701,12 +960,17 @@ struct MentionInlineText: View {
         _ raw: String,
         fontSize: CGFloat,
         textColor: Color,
-        isDark: Bool
+        isDark: Bool,
+        knownInvocations: Set<String> = []
     ) -> Text {
-        guard MentionParser.containsCandidate(raw) else {
+        guard MentionParser.containsCandidate(raw, knownInvocations: knownInvocations) else {
             return Text(raw)
         }
-        let segments = MentionParser.parse(raw)
+        let segments = MentionParser.parse(
+            raw,
+            knownInvocations: knownInvocations,
+            requireTrailingBoundaryForInvocations: false
+        )
         guard segments.contains(where: { if case .mention = $0 { return true }; return false }) else {
             return Text(raw)
         }

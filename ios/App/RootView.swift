@@ -706,10 +706,15 @@ private struct DrawerHorizontalPanInstaller: UIViewRepresentable {
             guard isEnabled, !isAuxOpen(), let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
                 return false
             }
+            let loc = pan.location(in: view)
+            // Never intercept drags originating inside a UITextView (e.g. scrolling long composer text
+            // when the keyboard raises the composer into the middle of the screen).
+            if !isOpen, let hit = view.hitTest(loc, with: nil), Self.isInsideTextInput(hit) {
+                return false
+            }
             let velocity = pan.velocity(in: view)
             // Require clear horizontal intent so vertical scrolling & taps are untouched
             guard abs(velocity.x) > abs(velocity.y) * 1.45 else { return false }
-            let loc = pan.location(in: view)
             // Avoid hijacking horizontal chip/tab strips near the very top/bottom chrome
             if !isOpen {
                 guard velocity.x > 0, loc.x <= view.bounds.width * 0.72 else { return false }
@@ -721,13 +726,27 @@ private struct DrawerHorizontalPanInstaller: UIViewRepresentable {
             }
         }
 
+        private static func isInsideTextInput(_ view: UIView) -> Bool {
+            var cur: UIView? = view
+            while let node = cur {
+                if node is UITextView || node is UITextField {
+                    return true
+                }
+                cur = node.superview
+            }
+            return false
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             // Never allow simultaneous tap/button or horizontal-scroll firing once the drawer swipe begins
             false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // Yield to horizontal ScrollViews (e.g., parameter strip / code horizontal scroll / sidebar tabs)
+            // Yield to horizontal ScrollViews and scrollable UITextViews so composer scrolling never fights drawer pan.
+            if let textView = otherGestureRecognizer.view as? UITextView, textView.isScrollEnabled {
+                return true
+            }
             if let scrollView = otherGestureRecognizer.view as? UIScrollView,
                scrollView.contentSize.width > scrollView.bounds.width + 4 {
                 return true

@@ -94,14 +94,23 @@ struct GrokChildStrip: View {
 struct GrokChildPanelLink: View {
     @ObservedObject var session: ChatSession
     let childId: String
+    var label: String = "进入子会话"
+    @Environment(\.codegPalette) private var palette
     @State private var selection: ChildRoute?
 
     var body: some View {
         Button { selection = ChildRoute(id: childId) } label: {
-            Label("打开子会话", systemImage: "rectangle.stack")
-                .frame(maxWidth: .infinity, minHeight: 34)
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.right.square")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(palette.accentForeground)
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(CodegButtonStyle())
         .sheet(item: $selection) { route in
             ChildTranscriptSheet(session: session, childId: route.id)
         }

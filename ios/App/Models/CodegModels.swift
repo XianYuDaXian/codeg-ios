@@ -908,16 +908,26 @@ struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
     let name: String
     let description: String
     let inputHint: String?
+    let skill: Bool
+    let skillPath: String?
     var id: String { name }
 
     private enum CodingKeys: String, CodingKey {
-        case name, description, inputHint
+        case name, description, inputHint, skill, skillPath
     }
 
-    init(name: String, description: String, inputHint: String? = nil) {
+    init(
+        name: String,
+        description: String,
+        inputHint: String? = nil,
+        skill: Bool = false,
+        skillPath: String? = nil
+    ) {
         self.name = name
         self.description = description
         self.inputHint = inputHint
+        self.skill = skill
+        self.skillPath = skillPath
     }
 
     init(from decoder: Decoder) throws {
@@ -925,6 +935,8 @@ struct AvailableCommandInfo: Decodable, Equatable, Identifiable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         inputHint = try c.decodeIfPresent(String.self, forKey: .inputHint)
+        skill = try c.decodeIfPresent(Bool.self, forKey: .skill) ?? false
+        skillPath = try c.decodeIfPresent(String.self, forKey: .skillPath)
     }
 }
 

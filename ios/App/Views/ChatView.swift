@@ -20,7 +20,6 @@ struct ChatView: View {
     @State private var showFolderPicker = false
     @State private var showAsyncTaskSheet = false
     @State private var scrollTargetTurnId: String? = nil
-    @State private var expandedPendingUser = false
 
     // Isolated controller (NOT @ObservedObject on ChatView) so aux panel transitions never re-render ChatView
     @State private var auxController = AuxPanelController()
@@ -44,7 +43,8 @@ struct ChatView: View {
                             scrollTargetTurnId = turnId
                         }
                     }
-                }
+                },
+                onOpenConversation: onOpenConversation
             )
             .zIndex(10)
         }
@@ -663,7 +663,7 @@ struct ChatContent: View {
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) { expandedPendingUser = false }
                         } label: {
-                            Label("收起长消息", systemImage: "chevron.down")
+                            Label("收起长消息", systemImage: "chevron.up")
                                 .font(CodegTheme.caption.weight(.semibold))
                                 .foregroundStyle(palette.text)
                                 .padding(.horizontal, 14).padding(.vertical, 8)
@@ -703,6 +703,13 @@ struct ChatContent: View {
             }
         }
         .background(palette.background)
+        .environment(
+            \.knownInvocations,
+            model.knownInvocations(for: session.agentType, sessionCommands: session.availableCommands)
+        )
+        .onChange(of: session.availableCommands) { _, cmds in
+            model.recordAdvertisedCommands(cmds, for: session.agentType)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
         }
