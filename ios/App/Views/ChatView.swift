@@ -311,12 +311,7 @@ private struct ChatViewportHeightPreferenceKey: PreferenceKey {
 
 final class ChatScrollController: ObservableObject {
     weak var scrollView: UIScrollView?
-    private struct Anchor {
-        var savedOffset: CGFloat
-        var lastHeight: CGFloat
-        var expectedOffset: CGFloat
-    }
-    private var anchors: [String: Anchor] = [:]
+    private var savedOffsets: [String: CGFloat] = [:]
 
     /// Distance from the scroll view's real bottom, independent of safe-area insets.
     func isNearBottom(threshold: CGFloat = 80) -> Bool {
@@ -327,39 +322,12 @@ final class ChatScrollController: ObservableObject {
 
     func beginExpansion(_ id: String) {
         guard let sv = scrollView else { return }
-        let y = sv.contentOffset.y
-        anchors[id] = Anchor(savedOffset: y, lastHeight: 0, expectedOffset: y)
-    }
-
-    func updateExpansion(_ id: String, height: CGFloat) {
-        guard let sv = scrollView, var anchor = anchors[id] else { return }
-        // Never fight an active scroll gesture: the user's drag wins.
-        guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
-        let delta = height - anchor.lastHeight
-        guard abs(delta) > 0.5 else { return }
-        anchor.lastHeight = height
-        let current = sv.contentOffset.y
-        if abs(current - anchor.expectedOffset) <= 3 {
-            anchor.expectedOffset += delta
-            anchors[id] = anchor
-            setOffset(anchor.expectedOffset, scrollView: sv)
-            // contentSize can lag the preference callback by one layout pass; re-apply once settled.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let sv = self.scrollView, let latest = self.anchors[id] else { return }
-                guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
-                if abs(sv.contentOffset.y - latest.expectedOffset) > 0.5 {
-                    self.setOffset(latest.expectedOffset, scrollView: sv)
-                }
-            }
-        } else {
-            anchors[id] = anchor
-        }
+        savedOffsets[id] = sv.contentOffset.y
     }
 
     func endExpansion(_ id: String) {
-        guard let sv = scrollView, let anchor = anchors[id] else { return }
-        anchors.removeValue(forKey: id)
-        let saved = anchor.savedOffset
+        guard let sv = scrollView, let saved = savedOffsets[id] else { return }
+        savedOffsets.removeValue(forKey: id)
         let restore = { [weak self] in
             guard let self, let sv = self.scrollView else { return }
             guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
@@ -656,7 +624,6 @@ struct ChatContent: View {
                         }
                         .environment(\.chatScrollActions, ChatScrollActions(
                             beginExpansion: { scrollController.beginExpansion($0) },
-                            updateExpansion: { scrollController.updateExpansion($0, height: $1) },
                             endExpansion: { scrollController.endExpansion($0) }
                         ))
                         .scrollDismissesKeyboard(.interactively)

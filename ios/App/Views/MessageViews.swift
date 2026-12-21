@@ -923,7 +923,6 @@ struct TurnStepsExpandedPreferenceKey: PreferenceKey {
 
 struct ChatScrollActions {
     var beginExpansion: (String) -> Void = { _ in }
-    var updateExpansion: (String, CGFloat) -> Void = { _, _ in }
     var endExpansion: (String) -> Void = { _ in }
 }
 
@@ -936,11 +935,6 @@ extension EnvironmentValues {
         get { self[ChatScrollActionsKey.self] }
         set { self[ChatScrollActionsKey.self] = newValue }
     }
-}
-
-private struct StepsContentHeightPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
@@ -997,10 +991,10 @@ struct TurnStepsCollapseGroup: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            collapsedRow
             if expanded {
                 expandedSteps
             }
-            collapsedRow
         }
         .preference(key: TurnStepsExpandedPreferenceKey.self, value: expanded)
     }
@@ -1039,6 +1033,7 @@ struct TurnStepsCollapseGroup: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(.easeInOut(duration: 0.18), value: expanded)
                 }
                 .padding(.horizontal, 11)
                 .frame(height: 30)
@@ -1086,7 +1081,7 @@ struct TurnStepsCollapseGroup: View {
         .padding(.leading, 30)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .padding(.bottom, 4)
+        .padding(.top, 4)
         .overlay(alignment: .leading) {
             Color.clear
                 .frame(width: 26)
@@ -1116,16 +1111,6 @@ struct TurnStepsCollapseGroup: View {
                         }
                 )
                 .accessibilityLabel("按住收起步骤")
-        }
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(key: StepsContentHeightPreferenceKey.self, value: geo.size.height)
-            }
-        )
-        .onPreferenceChange(StepsContentHeightPreferenceKey.self) { height in
-            if expanded {
-                scrollActions.updateExpansion(groupId, height)
-            }
         }
     }
 
