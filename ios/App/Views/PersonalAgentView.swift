@@ -1425,20 +1425,16 @@ private struct PersonalAgentContent: View {
                         isNearBottom = true
                         scrollToBottom(proxy, animated: true)
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 13, weight: .bold))
-                            Text("回到底部")
-                                .font(CodegTheme.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(palette.text)
-                        .padding(.horizontal, 14)
-                        .frame(height: 36)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 0.7))
-                        .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(palette.text)
+                            .frame(width: 40, height: 40)
+                            .background(palette.elevated, in: Circle())
+                            .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
+                            .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
                     }
                     .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("回到底部")
                     .padding(.bottom, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }

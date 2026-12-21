@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @EnvironmentObject private var model: AppModel
@@ -308,6 +309,93 @@ private struct ChatViewportHeightPreferenceKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+final class ChatScrollController: ObservableObject {
+    weak var scrollView: UIScrollView?
+    /// Latest content-bottom position in global coordinates; plain storage so per-frame
+    /// scroll updates never invalidate the view.
+    var latestBottomY: CGFloat = 0
+    private struct Anchor {
+        var savedOffset: CGFloat
+        var lastHeight: CGFloat
+        var expectedOffset: CGFloat
+    }
+    private var anchors: [String: Anchor] = [:]
+
+    func beginExpansion(_ id: String) {
+        guard let sv = scrollView else { return }
+        let y = sv.contentOffset.y
+        anchors[id] = Anchor(savedOffset: y, lastHeight: 0, expectedOffset: y)
+    }
+
+    func updateExpansion(_ id: String, height: CGFloat) {
+        guard let sv = scrollView, var anchor = anchors[id] else { return }
+        // Never fight an active scroll gesture: the user's drag wins.
+        guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
+        let delta = height - anchor.lastHeight
+        guard abs(delta) > 0.5 else { return }
+        anchor.lastHeight = height
+        let current = sv.contentOffset.y
+        if abs(current - anchor.expectedOffset) <= 3 {
+            anchor.expectedOffset += delta
+            anchors[id] = anchor
+            setOffset(anchor.expectedOffset, scrollView: sv)
+            // contentSize can lag the preference callback by one layout pass; re-apply once settled.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let sv = self.scrollView, let latest = self.anchors[id] else { return }
+                guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
+                if abs(sv.contentOffset.y - latest.expectedOffset) > 0.5 {
+                    self.setOffset(latest.expectedOffset, scrollView: sv)
+                }
+            }
+        } else {
+            anchors[id] = anchor
+        }
+    }
+
+    func endExpansion(_ id: String) {
+        guard let sv = scrollView, let anchor = anchors[id] else { return }
+        anchors.removeValue(forKey: id)
+        let saved = anchor.savedOffset
+        let restore = { [weak self] in
+            guard let self, let sv = self.scrollView else { return }
+            guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return }
+            self.setOffset(saved, scrollView: sv)
+        }
+        DispatchQueue.main.async {
+            restore()
+            DispatchQueue.main.async(execute: restore)
+        }
+    }
+
+    private func setOffset(_ y: CGFloat, scrollView sv: UIScrollView) {
+        let minY = -sv.adjustedContentInset.top
+        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: min(max(y, minY), maxY)), animated: false)
+    }
+}
+
+private struct ChatScrollViewFinder: UIViewRepresentable {
+    let controller: ChatScrollController
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            var node: UIView? = uiView
+            while let current = node {
+                if let sv = current as? UIScrollView {
+                    if controller.scrollView !== sv { controller.scrollView = sv }
+                    break
+                }
+                node = current.superview
+            }
+        }
+    }
+}
+
 struct ChatContent: View {
     @ObservedObject var session: ChatSession
     @EnvironmentObject private var model: AppModel
@@ -324,7 +412,8 @@ struct ChatContent: View {
 
     @State private var isNearBottom = true
     @State private var hasExpandedSteps = false
-    @State private var chatViewportHeight: CGFloat = 0
+    @State private var chatViewportBottom: CGFloat = 0
+    @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
     @State private var visibleTurnLimit = 24
@@ -542,29 +631,35 @@ struct ChatContent: View {
                                 GeometryReader { geo in
                                     Color.clear.preference(
                                         key: ChatBottomYPreferenceKey.self,
-                                        value: geo.frame(in: .named("chatScroll")).maxY
+                                        value: geo.frame(in: .global).maxY
                                     )
                                 }
                             )
+                            .background(ChatScrollViewFinder(controller: scrollController))
                         }
-                        .coordinateSpace(name: "chatScroll")
                         .background(
                             GeometryReader { geo in
-                                Color.clear.preference(key: ChatViewportHeightPreferenceKey.self, value: geo.size.height)
+                                Color.clear.preference(key: ChatViewportHeightPreferenceKey.self, value: geo.frame(in: .global).maxY)
                             }
                         )
-                        .scrollDisabled(hasExpandedSteps)
                         .onPreferenceChange(ChatBottomYPreferenceKey.self) { bottomY in
-                            guard chatViewportHeight > 1 else { return }
-                            let near = bottomY - chatViewportHeight <= 90
-                            if near != isNearBottom { isNearBottom = near }
+                            scrollController.latestBottomY = bottomY
+                            refreshNearBottom()
                         }
-                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { height in
-                            if abs(chatViewportHeight - height) > 1 { chatViewportHeight = height }
+                        .onPreferenceChange(ChatViewportHeightPreferenceKey.self) { bottom in
+                            if abs(chatViewportBottom - bottom) > 1 {
+                                chatViewportBottom = bottom
+                                refreshNearBottom()
+                            }
                         }
                         .onPreferenceChange(TurnStepsExpandedPreferenceKey.self) { expanded in
                             if hasExpandedSteps != expanded { hasExpandedSteps = expanded }
                         }
+                        .environment(\.chatScrollActions, ChatScrollActions(
+                            beginExpansion: { scrollController.beginExpansion($0) },
+                            updateExpansion: { scrollController.updateExpansion($0, height: $1) },
+                            endExpansion: { scrollController.endExpansion($0) }
+                        ))
                         .scrollDismissesKeyboard(.interactively)
                         .environment(\.messageActions, MessageInteractionActions(
                             onQuote: { excerpt in
@@ -712,25 +807,21 @@ struct ChatContent: View {
                     }
 
                     // Bottom-centered floating "Scroll to Bottom" button
-                    if !isNearBottom && !session.isDraft && !hasExpandedSteps && !(session.isLoadingHistory && session.turns.isEmpty) {
+                    if !isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
                         Button {
                             isNearBottom = true
-                            scroll(proxy, animated: true)
+                            scroll(proxy, animated: true, force: true)
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 13, weight: .bold))
-                                Text("回到底部")
-                                    .font(CodegTheme.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(palette.text)
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .background(palette.elevated, in: Capsule())
-                            .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 0.7))
-                            .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(palette.text)
+                                .frame(width: 40, height: 40)
+                                .background(palette.elevated, in: Circle())
+                                .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
+                                .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
                         }
                         .buttonStyle(CodegButtonStyle())
+                        .accessibilityLabel("回到底部")
                         .padding(.bottom, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -1109,8 +1200,14 @@ struct ChatContent: View {
         }
     }
 
-    private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true) {
-        guard !hasExpandedSteps else { return }
+    private func refreshNearBottom() {
+        guard chatViewportBottom > 1 else { return }
+        let near = scrollController.latestBottomY <= chatViewportBottom + 80
+        if near != isNearBottom { isNearBottom = near }
+    }
+
+    private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true, force: Bool = false) {
+        guard force || !hasExpandedSteps else { return }
         let target = { proxy.scrollTo("chat-bottom", anchor: .bottom) }
         if !animated || reduceMotion {
             target()

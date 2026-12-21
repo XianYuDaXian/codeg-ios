@@ -79,7 +79,7 @@ struct FileLinkTarget: Identifiable, Equatable {
         return FileLinkTarget(rawURL: url, path: rawPath, lineStart: lineStart, lineEnd: lineEnd)
     }
 
-    private static func parseLineRange(_ raw: String) -> (Int?, Int?) {
+    static func parseLineRange(_ raw: String) -> (Int?, Int?) {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "L", with: "")
             .replacingOccurrences(of: "l", with: "")
@@ -91,43 +91,76 @@ struct FileLinkTarget: Identifiable, Equatable {
         return (start, nil)
     }
 
+    /// Builds a target from a decoded path plus an optional URL fragment, splitting
+    /// `path:12` / `#L12` line suffixes the same way `parse` does.
+    static func make(rawURL: URL, rawPath: String, fragment: String?) -> FileLinkTarget? {
+        var path = normalizePath(rawPath.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !path.isEmpty else { return nil }
+        var lineStart: Int? = nil
+        var lineEnd: Int? = nil
+        if let frag = fragment, !frag.isEmpty {
+            let parsed = parseLineRange(frag)
+            lineStart = parsed.0
+            lineEnd = parsed.1
+        } else if let colonRange = path.range(of: #":(\d+)(?:-(\d+))?$"#, options: .regularExpression) {
+            let suffix = String(path[colonRange]).dropFirst()
+            let parsed = parseLineRange(String(suffix))
+            lineStart = parsed.0
+            lineEnd = parsed.1
+            path = String(path[..<colonRange.lowerBound])
+        }
+        return FileLinkTarget(rawURL: rawURL, path: path, lineStart: lineStart, lineEnd: lineEnd)
+    }
+
     /// Resolves into `(rootPath, relPath, isInsideWorkspace)` for Codeg's `read_file_preview` / `read_workspace_file_base64`.
     func resolveForServer(workspaceRoot: String?) -> (rootPath: String, relPath: String, isInsideWorkspace: Bool)? {
-        let normPath = Self.normalizePath(path)
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" || trimmed.hasPrefix("~/") || trimmed.hasPrefix("~\\") { return nil }
+        let normPath = Self.normalizePath(trimmed)
         let isAbsolute = normPath.hasPrefix("/") || Self.isWindowsAbsolute(normPath)
 
         if let root = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty {
             let normRoot = Self.normalizePath(root)
             let prefix = normRoot.hasSuffix("/") ? normRoot : normRoot + "/"
             let windows = Self.isWindowsAbsolute(normRoot) || normRoot.hasPrefix("//")
+            let options: String.CompareOptions = windows ? [.anchored, .caseInsensitive] : [.anchored]
 
-            if !isAbsolute {
-                let rel = normPath.hasPrefix("./") ? String(normPath.dropFirst(2)) : normPath
-                return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
+            let candidate: String
+            if isAbsolute {
+                candidate = normPath
+            } else {
+                let joined = normRoot.hasSuffix("/") ? normRoot + normPath : normRoot + "/" + normPath
+                candidate = Self.normalizePath(joined)
             }
 
             // Foundation may escape percent signs again in links mixing escaped spaces and Unicode.
             // Prefer the original name; undo one layer only when it restores the known workspace.
-            let options: String.CompareOptions = windows ? [.anchored, .caseInsensitive] : [.anchored]
-            var candidate = normPath
-            if candidate.range(of: prefix, options: options) == nil,
-               let decoded = candidate.removingPercentEncoding,
+            var effective = candidate
+            if isAbsolute, effective.range(of: prefix, options: options) == nil,
+               let decoded = effective.removingPercentEncoding,
                decoded.range(of: prefix, options: options) != nil {
-                candidate = decoded
+                effective = Self.normalizePath(decoded)
             }
-            if let match = candidate.range(of: prefix, options: options) {
-                let rel = String(candidate[match.upperBound...])
+            if let match = effective.range(of: prefix, options: options) {
+                let rel = String(effective[match.upperBound...])
                 if !rel.isEmpty {
                     return (rootPath: normRoot, relPath: rel, isInsideWorkspace: true)
                 }
             }
+            // Outside the active workspace (or a relative link that climbed out of it):
+            // split into (parentDir, fileName) so the server can read any existing file.
+            return Self.splitOutside(effective)
         }
 
         // Outside active workspace (or chat mode without workspace): split into (parentDir, fileName)
         guard isAbsolute else { return nil }
-        guard let separator = normPath.lastIndex(of: "/") else { return nil }
-        let dir = String(normPath[...separator])
-        let file = String(normPath[normPath.index(after: separator)...])
+        return Self.splitOutside(normPath)
+    }
+
+    private static func splitOutside(_ path: String) -> (rootPath: String, relPath: String, isInsideWorkspace: Bool)? {
+        guard let separator = path.lastIndex(of: "/") else { return nil }
+        let dir = String(path[...separator])
+        let file = String(path[path.index(after: separator)...])
         guard !dir.isEmpty, !file.isEmpty else { return nil }
         return (rootPath: dir, relPath: file, isInsideWorkspace: false)
     }
@@ -138,11 +171,43 @@ struct FileLinkTarget: Identifiable, Equatable {
         while s.contains("//") && !s.hasPrefix("//") {
             s = s.replacingOccurrences(of: "//", with: "/")
         }
-        return s
+        let hasDrive = isWindowsAbsolute(s)
+        let hasUNC = !hasDrive && s.hasPrefix("//")
+        let hasRoot = !hasDrive && !hasUNC && s.hasPrefix("/")
+        guard hasDrive || hasUNC || hasRoot else { return s }
+
+        let prefix: String
+        let body: String
+        if hasDrive {
+            prefix = String(s.prefix(2)) + "/"
+            body = String(s.dropFirst(2))
+        } else if hasUNC {
+            prefix = "//"
+            body = String(s.dropFirst(2))
+        } else {
+            prefix = "/"
+            body = String(s.dropFirst(1))
+        }
+        let hadTrailingSlash = body.hasSuffix("/") && body.count > 1
+        let floor = hasUNC ? 2 : 0
+        var parts: [String] = []
+        for segment in body.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." { continue }
+            if segment == ".." {
+                if parts.count > floor { parts.removeLast() }
+                continue
+            }
+            parts.append(String(segment))
+        }
+        var out = prefix + parts.joined(separator: "/")
+        if hadTrailingSlash && !out.hasSuffix("/") { out += "/" }
+        return out
     }
 
     private static func isWindowsAbsolute(_ p: String) -> Bool {
-        p.count >= 2 && p.first?.isLetter == true && p[p.index(after: p.startIndex)] == ":"
+        guard p.count >= 3, p.first?.isLetter == true, p[p.index(after: p.startIndex)] == ":" else { return false }
+        let sep = p[p.index(p.startIndex, offsetBy: 2)]
+        return sep == "/" || sep == "\\"
     }
 }
 
@@ -163,6 +228,14 @@ enum WorkspacePreviewKind: Equatable {
 
 enum AssistantPaths {
     struct Match: Equatable { let path: String; let lineStart: Int?; let lineEnd: Int? }
+    private struct ScannedMatch { let match: Match; let range: NSRange }
+    private struct MarkdownLinkSpan {
+        let fullRange: NSRange
+        let destinationRange: NSRange
+        let destination: String
+        let isImage: Bool
+    }
+    private struct Edit { let range: NSRange; let replacement: String }
     private static let scheme = "codeg-path"
     private static let boundary = #"(?=$|[\s，。；;、`\)])"#
     private static let lineSuffix = #"(?:#L(\d+)(?:-L?(\d+))?)?"#
@@ -172,23 +245,63 @@ enum AssistantPaths {
         #"(?:[A-Za-z0-9_.-]+/)+[^\n`<>"'，。；;()\[\]]*?\.(?:[A-Za-z][A-Za-z0-9]{0,11})"# + lineSuffix + boundary,
         #"[^\s`<>"'，。；;()\[\]/]+\.(?:[A-Za-z][A-Za-z0-9]{0,11})"# + lineSuffix + boundary
     ].joined(separator: "|")
+    private static let webSuffixes: Set<String> = [
+        "com", "net", "org", "io", "dev", "ai", "app", "co", "cn",
+        "me", "xyz", "info", "edu", "gov", "uk", "de", "jp", "kr", "tw", "hk"
+    ]
 
     static func parse(_ url: URL) -> FileLinkTarget? {
-        guard url.scheme?.lowercased() == scheme else { return nil }
-        let raw = url.absoluteString.replacingOccurrences(of: "\(scheme):", with: "file:")
-        return FileLinkTarget.parse(URL(string: raw) ?? url)
+        guard let scheme = url.scheme?.lowercased() else {
+            let path = url.path
+            guard !path.isEmpty, !path.hasPrefix("#") else { return nil }
+            return FileLinkTarget.make(rawURL: url, rawPath: path, fragment: url.fragment)
+        }
+        if scheme == Self.scheme {
+            let host = url.host?.lowercased() ?? ""
+            if host == "relative" || host == "home" || host == "unc" {
+                guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                      let raw = components.queryItems?.first(where: { $0.name == "p" })?.value else { return nil }
+                let path: String
+                if host == "home" { path = "~/" + raw }
+                else if host == "unc" { path = "//" + raw }
+                else { path = raw }
+                return FileLinkTarget.make(rawURL: url, rawPath: path, fragment: url.fragment)
+            }
+            let abs = url.absoluteString
+            if abs.lowercased().hasPrefix("\(Self.scheme):") {
+                let raw = "file:" + String(abs.dropFirst(Self.scheme.count + 1))
+                return FileLinkTarget.parse(URL(string: raw) ?? url)
+            }
+            return nil
+        }
+        if scheme == "file" {
+            if let host = url.host, !host.isEmpty, host.lowercased() != "localhost" {
+                return FileLinkTarget.make(rawURL: url, rawPath: "//" + host + url.path, fragment: url.fragment)
+            }
+            return FileLinkTarget.parse(url)
+        }
+        if scheme.count == 1, let first = scheme.first, first.isLetter {
+            return FileLinkTarget.parse(url)
+        }
+        return nil
     }
 
     static func matches(in source: String) -> [Match] {
+        scan(source, excluding: []).map(\.match)
+    }
+
+    private static func scan(_ source: String, excluding: [NSRange]) -> [ScannedMatch] {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = source as NSString
         var directory: String?
-        return regex.matches(in: source, range: NSRange(location: 0, length: ns.length)).compactMap { result in
+        var results: [ScannedMatch] = []
+        for result in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
+            if excluding.contains(where: { NSIntersectionRange($0, result.range).length > 0 }) { continue }
             let rawMatch = ns.substring(with: result.range)
             let startUTF16 = result.range.location
             if startUTF16 > 0 {
                 let previous = ns.substring(with: NSRange(location: startUTF16 - 1, length: 1))
-                if previous == "/" || previous == ":" || previous == "@" || previous.rangeOfCharacter(from: .alphanumerics) != nil { return nil }
+                if previous == "/" || previous == ":" || previous == "@" || previous.rangeOfCharacter(from: .alphanumerics) != nil { continue }
             }
             var raw = rawMatch.replacingOccurrences(of: "\\", with: "/")
             var start: Int?
@@ -208,17 +321,18 @@ enum AssistantPaths {
                 let parent = (raw as NSString).deletingLastPathComponent
                 directory = parent.isEmpty ? nil : parent + "/"
             }
-            return Match(path: raw, lineStart: start, lineEnd: end)
+            results.append(ScannedMatch(match: Match(path: raw, lineStart: start, lineEnd: end), range: result.range))
         }
+        return results
     }
 
     static func markdown(_ source: String) -> String {
-        guard !source.contains("\(scheme):") else { return source }
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
         var inFence = false
         let result = lines.map { line -> String in
             let text = String(line)
-            if text.trimmingCharacters(in: .whitespaces).hasPrefix("```") || text.trimmingCharacters(in: .whitespaces).hasPrefix("~~~") {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 inFence.toggle()
                 return text
             }
@@ -229,33 +343,215 @@ enum AssistantPaths {
     }
 
     private static func linkLine(_ source: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
-        let ns = source as NSString
-        var output = ""
-        var cursor = 0
-        for result in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
-            var range = result.range
-            if range.location > 0 {
-                let previous = ns.substring(with: NSRange(location: range.location - 1, length: 1))
-                if previous == "/" || previous == ":" || previous == "@" || previous.rangeOfCharacter(from: .alphanumerics) != nil { continue }
+        let spans = markdownLinkSpans(in: source)
+        let exclusions = spans.map(\.fullRange)
+        var edits: [Edit] = []
+
+        for span in spans where !span.isImage {
+            if let url = destinationURL(span.destination) {
+                edits.append(Edit(range: span.destinationRange, replacement: url))
             }
-            if range.location > 0, ns.substring(with: NSRange(location: range.location - 1, length: 1)) == "`", range.location + range.length < ns.length, ns.substring(with: NSRange(location: range.location + range.length, length: 1)) == "`" {
+        }
+
+        let ns = source as NSString
+        for item in scan(source, excluding: exclusions) {
+            var range = item.range
+            if range.location > 0,
+               ns.substring(with: NSRange(location: range.location - 1, length: 1)) == "`",
+               range.location + range.length < ns.length,
+               ns.substring(with: NSRange(location: range.location + range.length, length: 1)) == "`" {
                 range = NSRange(location: range.location - 1, length: range.length + 2)
             }
+            if edits.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) { continue }
+            if exclusions.contains(where: { NSIntersectionRange($0, range).length > 0 }) { continue }
             let rawText = ns.substring(with: range)
-            let match = matches(in: rawText).first
-            let path = match?.path ?? rawText
+            let label = rawText.hasPrefix("`") && rawText.hasSuffix("`") ? String(rawText.dropFirst().dropLast()) : rawText
+            let url = fileURL(path: item.match.path, lineStart: item.match.lineStart, lineEnd: item.match.lineEnd)
+            edits.append(Edit(range: range, replacement: "[\(label)](\(url))"))
+        }
+
+        guard !edits.isEmpty else { return source }
+        let mutable = NSMutableString(string: source)
+        for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
+            mutable.replaceCharacters(in: edit.range, with: edit.replacement)
+        }
+        return mutable as String
+    }
+
+    private static func markdownLinkSpans(in source: String) -> [MarkdownLinkSpan] {
+        let ns = source as NSString
+        let len = ns.length
+        var spans: [MarkdownLinkSpan] = []
+        var i = 0
+        while i < len {
+            let c = ns.character(at: i)
+            var isImage = false
+            var bracket = i
+            if c == 0x21, i + 1 < len, ns.character(at: i + 1) == 0x5B {
+                isImage = true
+                bracket = i + 1
+            } else if c != 0x5B {
+                i += 1
+                continue
+            }
+            guard let closeBracket = matchClosing(ns, open: bracket, openChar: 0x5B, closeChar: 0x5D),
+                  closeBracket + 1 < len,
+                  ns.character(at: closeBracket + 1) == 0x28,
+                  let closeParen = matchClosing(ns, open: closeBracket + 1, openChar: 0x28, closeChar: 0x29) else {
+                i += 1
+                continue
+            }
+            var destRange = NSRange(location: closeBracket + 2, length: closeParen - closeBracket - 2)
+            let rawDest = ns.substring(with: destRange)
+            let trimmed = rawDest.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, let rangeInRaw = rawDest.range(of: trimmed) {
+                let loc = destRange.location + rawDest.utf16.distance(from: rawDest.startIndex, to: rangeInRaw.lowerBound)
+                destRange = NSRange(location: loc, length: trimmed.utf16.count)
+            }
+            spans.append(MarkdownLinkSpan(
+                fullRange: NSRange(location: i, length: closeParen - i + 1),
+                destinationRange: destRange,
+                destination: trimmed,
+                isImage: isImage
+            ))
+            i = closeParen + 1
+        }
+        return spans
+    }
+
+    private static func matchClosing(_ ns: NSString, open: Int, openChar: unichar, closeChar: unichar) -> Int? {
+        var depth = 0
+        var i = open
+        while i < ns.length {
+            let ch = ns.character(at: i)
+            if ch == 0x5C { i += 2; continue }
+            if ch == openChar { depth += 1 }
+            else if ch == closeChar {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func destinationURL(_ raw: String) -> String? {
+        var dest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dest.isEmpty, !dest.hasPrefix("#") else { return nil }
+        if dest.hasPrefix("<"), dest.hasSuffix(">") {
+            dest = String(dest.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        } else {
+            dest = stripTitle(dest)
+        }
+        guard !dest.isEmpty else { return nil }
+        if dest.lowercased().hasPrefix("file://") {
+            guard let components = URLComponents(string: dest) else { return nil }
+            let path: String
+            if let host = components.host, !host.isEmpty, host.lowercased() != "localhost" {
+                path = "//" + host + components.path
+            } else {
+                path = components.path
+            }
+            let decoded = path.removingPercentEncoding ?? path
+            return fileURL(path: decoded, fragment: components.fragment)
+        }
+        if dest.lowercased().hasPrefix("\(scheme):") { return nil }
+        if dest.hasPrefix("//") { return nil }
+        if !isWindowsAbsolute(dest), dest.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil {
+            return nil
+        }
+        var base = dest
+        var fragment: String? = nil
+        if let hash = base.firstIndex(of: "#") {
+            fragment = String(base[base.index(after: hash)...])
+            base = String(base[..<hash])
+        }
+        let decoded = base.removingPercentEncoding ?? base
+        guard isLocalPath(decoded) else { return nil }
+        return fileURL(path: decoded, fragment: fragment)
+    }
+
+    private static func stripTitle(_ raw: String) -> String {
+        guard let range = raw.range(of: #"\s+(?:"[^"]*"|'[^']*')\s*$"#, options: .regularExpression) else { return raw }
+        return String(raw[..<range.lowerBound])
+    }
+
+    private static func isLocalPath(_ raw: String) -> Bool {
+        if raw.hasPrefix("\\\\") { return true }
+        let p = raw.replacingOccurrences(of: "\\", with: "/")
+        if p.isEmpty || p.hasPrefix("//") { return false }
+        if p.hasPrefix("~/") { return p.count > 2 }
+        if p.hasPrefix("/") { return true }
+        if isWindowsAbsolute(raw) { return true }
+        if p.hasPrefix("./") || p.hasPrefix("../") { return true }
+        let first = p.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        if isWebHost(first) { return false }
+        if p.contains("/") { return true }
+        return isFileName(p)
+    }
+
+    private static func isWebHost(_ segment: String) -> Bool {
+        let host = segment.lowercased()
+        if host.isEmpty { return false }
+        if host == "localhost" || host.hasPrefix("www.") { return true }
+        if host.range(of: #"^\d{1,3}(?:\.\d{1,3}){3}$"#, options: .regularExpression) != nil { return true }
+        guard host.first != ".", let dot = host.lastIndex(of: ".") else { return false }
+        return webSuffixes.contains(String(host[host.index(after: dot)...]))
+    }
+
+    private static func isFileName(_ name: String) -> Bool {
+        guard !name.isEmpty, !isWebHost(name) else { return false }
+        if name.hasPrefix("."), !name.hasPrefix(".."), name.count > 1 { return true }
+        if name.range(of: #"\.[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*$"#, options: .regularExpression) != nil { return true }
+        return ["DOCKERFILE", "MAKEFILE", "JUSTFILE", "README", "LICENSE", "CHANGELOG", "PROCFILE", "GEMFILE"].contains(name.uppercased())
+    }
+
+    private static func isWindowsAbsolute(_ p: String) -> Bool {
+        guard p.count >= 3, p.first?.isLetter == true, p[p.index(after: p.startIndex)] == ":" else { return false }
+        let sep = p[p.index(p.startIndex, offsetBy: 2)]
+        return sep == "/" || sep == "\\"
+    }
+
+    private static func fileURL(path raw: String, lineStart: Int?, lineEnd: Int?) -> String {
+        var fragment: String? = nil
+        if let start = lineStart {
+            fragment = lineEnd.map { "L\(start)-L\($0)" } ?? "L\(start)"
+        }
+        return fileURL(path: raw, fragment: fragment)
+    }
+
+    private static func fileURL(path raw: String, fragment: String?) -> String {
+        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+        let kind: String
+        let body: String
+        if normalized.hasPrefix("//") {
+            kind = "unc"; body = String(normalized.dropFirst(2))
+        } else if normalized.hasPrefix("~/") {
+            kind = "home"; body = String(normalized.dropFirst(2))
+        } else if normalized.hasPrefix("/") {
+            kind = "abs"; body = normalized
+        } else if isWindowsAbsolute(normalized) {
+            kind = "abs"; body = normalized
+        } else {
+            kind = "relative"; body = normalized
+        }
+        var url: String
+        if kind == "abs" {
             var allowed = CharacterSet.urlPathAllowed
             allowed.insert(":")
-            let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
-            output += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
-            let label = rawText.hasPrefix("`") && rawText.hasSuffix("`") ? String(rawText.dropFirst().dropLast()) : rawText
-            let linkPrefix = path.hasPrefix("/") ? "\(scheme)://" : "\(scheme):///"
-            output += "[\(label)](\(linkPrefix)\(encoded))"
-            cursor = range.location + range.length
+            let encoded = body.addingPercentEncoding(withAllowedCharacters: allowed) ?? body
+            url = "\(scheme)://" + (body.hasPrefix("/") ? "" : "/") + encoded
+        } else {
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "&=+#?")
+            let encoded = body.addingPercentEncoding(withAllowedCharacters: allowed) ?? body
+            url = "\(scheme)://\(kind)?p=\(encoded)"
         }
-        output += ns.substring(from: cursor)
-        return output
+        if let fragment, !fragment.isEmpty {
+            let encoded = fragment.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? fragment
+            url += "#" + encoded
+        }
+        return url
     }
 }
 

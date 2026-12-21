@@ -50,6 +50,44 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertEqual(AssistantPaths.parse(linkURL)?.path, "C:/a b/test.pdf")
     }
 
+    func testMarkdownFileLinksAndRelativePaths() throws {
+        let md = AssistantPaths.markdown("下载 [Codeg-unsigned.ipa](C:\\Users\\Demo\\build\\Codeg-unsigned.ipa)")
+        XCTAssertFalse(md.contains("[["))
+        let absURL = try XCTUnwrap(md.range(of: #"codeg-path:///[^)]+"#, options: .regularExpression).flatMap { URL(string: String(md[$0])) })
+        XCTAssertEqual(AssistantPaths.parse(absURL)?.path, "C:/Users/Demo/build/Codeg-unsigned.ipa")
+        XCTAssertEqual(AssistantPaths.markdown(md), md)
+
+        let relMD = AssistantPaths.markdown("见 [main.swift](src/main.swift#L10-L12)")
+        let relURL = try XCTUnwrap(relMD.range(of: #"codeg-path://relative[^)]+"#, options: .regularExpression).flatMap { URL(string: String(relMD[$0])) })
+        let relTarget = try XCTUnwrap(AssistantPaths.parse(relURL))
+        XCTAssertEqual(relTarget.path, "src/main.swift")
+        XCTAssertEqual(relTarget.lineStart, 10)
+        XCTAssertEqual(relTarget.lineEnd, 12)
+        XCTAssertEqual(relTarget.resolveForServer(workspaceRoot: "C:/repo")?.relPath, "src/main.swift")
+        XCTAssertEqual(relTarget.resolveForServer(workspaceRoot: "C:/repo")?.isInsideWorkspace, true)
+
+        let bare = AssistantPaths.markdown("见 src/main.swift#L3")
+        let bareURL = try XCTUnwrap(bare.range(of: #"codeg-path://relative[^)]+"#, options: .regularExpression).flatMap { URL(string: String(bare[$0])) })
+        XCTAssertEqual(AssistantPaths.parse(bareURL)?.path, "src/main.swift")
+        XCTAssertEqual(AssistantPaths.parse(bareURL)?.lineStart, 3)
+
+        let fileMD = AssistantPaths.markdown("见 [a.md](file:///C:/My%20Project/a.md)")
+        let fileURL = try XCTUnwrap(fileMD.range(of: #"codeg-path:///[^)]+"#, options: .regularExpression).flatMap { URL(string: String(fileMD[$0])) })
+        XCTAssertEqual(AssistantPaths.parse(fileURL)?.path, "C:/My Project/a.md")
+
+        let outside = try XCTUnwrap(FileLinkTarget.parse(URL(string: "file:///C:/Users/Demo/other/a.md")!))
+        let resolved = try XCTUnwrap(outside.resolveForServer(workspaceRoot: "C:/Users/Demo/repo"))
+        XCTAssertFalse(resolved.isInsideWorkspace)
+        XCTAssertEqual(resolved.rootPath, "C:/Users/Demo/other/")
+        XCTAssertEqual(resolved.relPath, "a.md")
+
+        let dotdot = try XCTUnwrap(FileLinkTarget.parse(URL(string: "file:///C:/Users/Demo/repo/other/sub/../a.md")!))
+        let dotResolved = try XCTUnwrap(dotdot.resolveForServer(workspaceRoot: "C:/Users/Demo/repo/sub"))
+        XCTAssertFalse(dotResolved.isInsideWorkspace)
+        XCTAssertEqual(dotResolved.rootPath, "C:/Users/Demo/repo/other/")
+        XCTAssertEqual(dotResolved.relPath, "a.md")
+    }
+
     func testPreviewTypes() {
         for name in ["readme.md", "test.py", "test.tsx", "app.yml", "data.csv", "Dockerfile", "config.json", "a.txt"] { XCTAssertEqual(WorkspacePreviewKind.classify(name), .text) }
         for name in ["photo.HEIC", "img.png", "a.webp", "a.jpg"] { XCTAssertEqual(WorkspacePreviewKind.classify(name), .image) }

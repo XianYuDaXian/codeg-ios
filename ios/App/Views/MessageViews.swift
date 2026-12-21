@@ -420,6 +420,7 @@ struct TurnView: View {
                 if !split.steps.isEmpty {
                     TurnStepsCollapseGroup(
                         steps: split.steps,
+                        groupId: "\(turn.id)-steps-\(section.id)",
                         isLive: false,
                         latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
                         durationMs: sections.count == 1 ? turn.durationMs : nil
@@ -920,9 +921,35 @@ struct TurnStepsExpandedPreferenceKey: PreferenceKey {
     }
 }
 
+struct ChatScrollActions {
+    var beginExpansion: (String) -> Void = { _ in }
+    var updateExpansion: (String, CGFloat) -> Void = { _, _ in }
+    var endExpansion: (String) -> Void = { _ in }
+}
+
+private struct ChatScrollActionsKey: EnvironmentKey {
+    static let defaultValue = ChatScrollActions()
+}
+
+extension EnvironmentValues {
+    var chatScrollActions: ChatScrollActions {
+        get { self[ChatScrollActionsKey.self] }
+        set { self[ChatScrollActionsKey.self] = newValue }
+    }
+}
+
+private struct StepsContentHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Collapsible turn-steps summary matching Codeg Web/Desktop:
+/// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
     @Environment(\.codegPalette) private var palette
+    @Environment(\.chatScrollActions) private var scrollActions
     let steps: [TurnPiece]
+    let groupId: String
     let isLive: Bool
     let latestActionText: String
     var durationMs: Int? = nil
@@ -968,27 +995,19 @@ struct TurnStepsCollapseGroup: View {
         return base
     }
 
-    private var panelHeight: CGFloat {
-        min(360, max(112, CGFloat(min(max(stepCount, 1), 8)) * 48 + 20))
-    }
-
     var body: some View {
-        collapsedRow
-            .overlay(alignment: .bottomLeading) {
-                if expanded {
-                    expandedPanel
-                        .offset(y: -38)
-                        .transition(.opacity)
-                        .zIndex(20)
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            if expanded {
+                expandedSteps
             }
-            .zIndex(expanded ? 20 : 0)
-            .preference(key: TurnStepsExpandedPreferenceKey.self, value: expanded)
+            collapsedRow
+        }
+        .preference(key: TurnStepsExpandedPreferenceKey.self, value: expanded)
     }
 
     private var collapsedRow: some View {
         Button {
-            expanded.toggle()
+            toggleExpanded()
         } label: {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
@@ -1058,72 +1077,71 @@ struct TurnStepsCollapseGroup: View {
         .buttonStyle(CodegButtonStyle())
     }
 
-    private var expandedPanel: some View {
-        HStack(alignment: .top, spacing: 4) {
+    private var expandedSteps: some View {
+        LazyVStack(alignment: .leading, spacing: 8) {
+            ForEach(steps) { piece in
+                stepPieceView(piece)
+            }
+        }
+        .padding(.leading, 30)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .padding(.bottom, 4)
+        .overlay(alignment: .leading) {
             Color.clear
-                .frame(width: 26, height: panelHeight)
+                .frame(width: 26)
                 .contentShape(Rectangle())
-                .overlay(alignment: .leading) {
+                .overlay(alignment: .center) {
                     Capsule()
                         .fill(isLive ? palette.accent : palette.textSecondary)
-                        .frame(width: railPressed ? 7 : 3)
+                        .frame(width: 7)
+                        .frame(maxHeight: .infinity)
+                        .scaleEffect(x: railPressed ? 1 : 0.35, y: railPressed ? 1 : 0.94, anchor: .center)
                         .opacity(railPressed ? 0.55 : 0)
                         .frame(width: 26, alignment: .center)
+                        .animation(.easeOut(duration: 0.14), value: railPressed)
                 }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { _ in
                             if !railPressed {
-                                withAnimation(.easeOut(duration: 0.14)) { railPressed = true }
+                                withAnimation(.easeOut(duration: 0.12)) { railPressed = true }
                             }
                         }
                         .onEnded { _ in
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                railPressed = false
-                                expanded = false
+                            withAnimation(.easeOut(duration: 0.14)) { railPressed = false }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                collapse()
                             }
                         }
                 )
                 .accessibilityLabel("按住收起步骤")
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(steps) { piece in
-                            stepPieceView(piece)
-                                .id(piece.id)
-                        }
-                    }
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 12)
-                }
-                .scrollDisabled(false)
-                .frame(height: panelHeight)
-                .onAppear {
-                    scrollToLast(proxy)
-                }
-                .onChange(of: steps.count) { _, _ in
-                    // Keep the live panel stable; do not auto-scroll while the model is producing output.
-                }
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: StepsContentHeightPreferenceKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(StepsContentHeightPreferenceKey.self) { height in
+            if expanded {
+                scrollActions.updateExpansion(groupId, height)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.elevated.opacity(0.98), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isLive ? palette.accent.opacity(0.35) : palette.borderStrong, lineWidth: 0.7)
-        )
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
     }
 
-    private func scrollToLast(_ proxy: ScrollViewProxy) {
-        guard let last = steps.last?.id else { return }
-        DispatchQueue.main.async {
-            proxy.scrollTo(last, anchor: .bottom)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                proxy.scrollTo(last, anchor: .bottom)
-            }
+    private func toggleExpanded() {
+        if expanded {
+            collapse()
+        } else {
+            scrollActions.beginExpansion(groupId)
+            expanded = true
         }
+    }
+
+    private func collapse() {
+        guard expanded else { return }
+        scrollActions.endExpansion(groupId)
+        expanded = false
     }
 
     @ViewBuilder
@@ -1190,7 +1208,7 @@ struct LiveTurnView: View {
             ForEach(LiveTurnSegment.split(blocks)) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
-                    LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active)
+                    LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active, groupId: "live-\(segment.id)")
                 }
                 if let item = segment.feedback { SteeringBubble(item: item).id("steering-\(item.id)") }
                 if let status = segment.compactionStatus { CompactionDivider(status: status) }
@@ -1231,6 +1249,7 @@ private struct LiveAssistantSegment: View {
     @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
+    let groupId: String
 
     var body: some View {
         let pieces = groupedLiveItems
@@ -1239,6 +1258,7 @@ private struct LiveAssistantSegment: View {
             if !split.steps.isEmpty {
                 TurnStepsCollapseGroup(
                     steps: split.steps,
+                    groupId: groupId,
                     isLive: isPrompting,
                     latestActionText: TurnView.latestActionSummary(from: split.steps, isLive: isPrompting)
                 )

@@ -2091,6 +2091,25 @@ struct AuxiliaryPanelView: View {
     }
 
     private func openFileLinkTarget(_ target: FileLinkTarget) async {
+        var target = target
+        let rawPath = target.path
+        if rawPath == "~" || rawPath.hasPrefix("~/") || rawPath.hasPrefix("~\\") {
+            guard let client = model.apiClient else { return }
+            do {
+                let home = FileLinkTarget.normalizePath(try await client.getHomeDirectory())
+                let rest = String(rawPath.dropFirst(2)).replacingOccurrences(of: "\\", with: "/")
+                let expanded = home.hasSuffix("/") ? home + rest : home + "/" + rest
+                target = FileLinkTarget(rawURL: target.rawURL, path: expanded, lineStart: target.lineStart, lineEnd: target.lineEnd)
+            } catch {
+                previewFilePath = target.fileName
+                previewFullPath = target.path
+                previewInsideWorkspace = false
+                previewLineStart = target.lineStart
+                previewLineEnd = target.lineEnd
+                previewBinaryInfo = "无法解析主目录路径：\(error.localizedDescription)"
+                return
+            }
+        }
         guard let resolved = target.resolveForServer(workspaceRoot: workspaceRoot) else {
             previewFilePath = target.fileName
             previewFullPath = target.path
@@ -2170,15 +2189,15 @@ struct AuxiliaryPanelView: View {
                 try data.write(to: destination, options: .atomic)
                 previewLocalURL = destination
                 previewPlayer = AVPlayer(url: destination)
+            } else if kind == .document {
+                // Office/iWork files are binary: QuickLook renders them directly instead of a text read.
+                let data = try await client.downloadWorkspaceFile(rootPath: root, path: relPath)
+                let destination = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-preview-\(UUID().uuidString)-\((relPath as NSString).lastPathComponent)")
+                try data.write(to: destination, options: .atomic)
+                previewLocalURL = destination
             } else {
                 let preview = try await client.readFilePreview(rootPath: root, path: relPath)
                 previewFileContent = preview.content
-                if preview.content.isEmpty, kind == .document {
-                    let data = try await client.downloadWorkspaceFile(rootPath: root, path: relPath)
-                    let destination = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-preview-\(UUID().uuidString)-\((relPath as NSString).lastPathComponent)")
-                    try data.write(to: destination, options: .atomic)
-                    previewLocalURL = destination
-                }
             }
         } catch {
             previewError = error.localizedDescription
