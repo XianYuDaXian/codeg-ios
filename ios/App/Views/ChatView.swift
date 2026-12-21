@@ -672,7 +672,9 @@ final class ChatScrollController: NSObject, ObservableObject {
             stickToBottom = blocksAutoFollowForExpansion ? false : near
         } else if activeWriter == .userDrag || activeWriter == .userInertia {
             activeWriter = .none
-            stickToBottom = blocksAutoFollowForExpansion ? false : near
+            // UIKit can report the unchanged offset before notifying us of content growth.
+            // Preserve the last drag's bottom intent until the size observer catches up.
+            stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
         }
         publishNear(near)
     }
