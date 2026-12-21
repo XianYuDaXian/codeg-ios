@@ -1249,6 +1249,10 @@ struct GrokInteractionResult: Decodable, Equatable, Identifiable {
         return command
     }
 
+    var isInterjection: Bool {
+        kind == "interject"
+    }
+
     var isAcceptedInterjection: Bool {
         kind == "interject" && ["queued", "submitted", "delivered", "completed"].contains(status)
     }

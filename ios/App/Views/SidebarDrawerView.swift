@@ -329,11 +329,18 @@ struct SidebarDrawerView: View {
                                         Text("暂无会话")
                                             .font(CodegTheme.micro)
                                             .foregroundStyle(palette.textTertiary)
-                                            .padding(.leading, 30)
+                                            .padding(.leading, ConversationTreeMetrics.sidebar.contentOriginX(hasFolderRootGuide: true) + ConversationTreeMetrics.sidebar.chevronSlotWidth)
                                             .padding(.vertical, 6)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .overlay(alignment: .leading) {
+                                                Rectangle()
+                                                    .fill(palette.borderStrong.opacity(0.65))
+                                                    .frame(width: ConversationTreeMetrics.sidebar.guideLineWidth)
+                                                    .offset(x: ConversationTreeMetrics.sidebar.folderGuideX - ConversationTreeMetrics.sidebar.guideLineWidth / 2)
+                                            }
                                     } else {
                                         ForEach(convs) { conv in
-                                            conversationBranch(conv, byCreation: true, leadingIndent: 12)
+                                            conversationBranch(conv, byCreation: true, hasFolderRootGuide: true)
                                         }
                                     }
                                 }
@@ -577,6 +584,7 @@ struct SidebarDrawerView: View {
                     Image(systemName: expanded ? "folder.fill" : "folder")
                         .font(.system(size: 13))
                         .foregroundStyle(expanded ? palette.accent : palette.textSecondary)
+                        .frame(width: 16, alignment: .center)
                     Text(label)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(palette.text)
@@ -601,7 +609,7 @@ struct SidebarDrawerView: View {
                 onNewConversationInFolder(folder.id)
             }
         }
-        .padding(.leading, 18)
+        .padding(.leading, 12)
         .padding(.trailing, 12)
         .background(palette.drawerBackground)
     }
@@ -778,18 +786,23 @@ struct SidebarDrawerView: View {
         _ root: DbConversationSummary,
         showFolderHint: Bool = false,
         byCreation: Bool = false,
-        leadingIndent: CGFloat = 0
+        hasFolderRootGuide: Bool = false
     ) -> some View {
-        ConversationBranch(root: root, listing: cachedListing, expanded: $expandedConversations) { item in
-            conversationRow(item, showFolderHint: showFolderHint, byCreation: byCreation, leadingIndent: leadingIndent)
+        ConversationBranch(
+            root: root,
+            listing: cachedListing,
+            expanded: $expandedConversations,
+            hasFolderRootGuide: hasFolderRootGuide,
+            metrics: .sidebar
+        ) { item in
+            conversationRow(item, showFolderHint: showFolderHint, byCreation: byCreation)
         }
     }
 
     private func conversationRow(
         _ conversation: DbConversationSummary,
         showFolderHint: Bool,
-        byCreation: Bool,
-        leadingIndent: CGFloat = 0
+        byCreation: Bool
     ) -> some View {
         let isSelected = selectedConversationId == conversation.id
         let isRunning = conversation.status == "in_progress"
@@ -815,6 +828,7 @@ struct SidebarDrawerView: View {
                         .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(palette.text)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     if let snippet = conversation.searchSnippet?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !snippet.isEmpty, !query.isEmpty {
                         Text(snippet)
@@ -828,31 +842,39 @@ struct SidebarDrawerView: View {
                             .lineLimit(1)
                     }
                 }
+                .frame(minWidth: 0, alignment: .leading)
+                .layoutPriority(0)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
-                if conversation.pinnedAt != nil {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(palette.textTertiary)
+                HStack(spacing: 5) {
+                    if conversation.pinnedAt != nil {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+
+                    if isRunning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(palette.warning)
+                            .scaleEffect(0.85)
+                    } else if isError {
+                        Image(systemName: "xmark.circle")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.destructive)
+                    } else {
+                        Text(compactRelativeTime(byCreation || conversation.parentId != nil ? conversation.createdAt : conversation.updatedAt ?? conversation.createdAt))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(palette.textTertiary)
+                            .lineLimit(1)
+                    }
                 }
-
-                if isRunning {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(palette.warning)
-                        .scaleEffect(0.85)
-                } else if isError {
-                    Image(systemName: "xmark.circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.destructive)
-                } else {
-                    Text(compactRelativeTime(byCreation || conversation.parentId != nil ? conversation.createdAt : conversation.updatedAt ?? conversation.createdAt))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(palette.textTertiary)
-                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, 4)
+            .padding(.trailing, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -862,7 +884,6 @@ struct SidebarDrawerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(CodegButtonStyle())
-        .padding(.leading, 8 + leadingIndent)
         .padding(.trailing, 8)
         .contextMenu {
             Button {

@@ -299,26 +299,206 @@ struct ChatView: View {
     }
 }
 
+enum ChatScrollWriter: String, Equatable {
+    case none
+    case userDrag
+    case userInertia
+    case expandAnchor
+    case collapseRestore
+    case manualScrollToBottom
+    case autoFollow
+    case initialSnap
+    case turnJump
+}
+
+#if DEBUG
+struct ChatScrollDiagnosticEntry: Equatable {
+    let sessionKey: String
+    let generation: UInt64
+    let writer: ChatScrollWriter
+    let event: String
+    let turnId: String?
+    let groupId: String?
+    let offsetBefore: CGFloat
+    let offsetAfter: CGFloat
+    let minOffset: CGFloat
+    let maxOffset: CGFloat
+    let headerYBefore: CGFloat?
+    let headerYAfter: CGFloat?
+    let stickToBottom: Bool
+    let isUserInteracting: Bool
+    let note: String?
+}
+#endif
+
+private final class ChatDisplayLinkProxy: NSObject {
+    weak var owner: ChatScrollController?
+    init(owner: ChatScrollController) { self.owner = owner }
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.handleDisplayLinkTick(link)
+    }
+}
+
 final class ChatScrollController: NSObject, ObservableObject {
-    weak var scrollView: UIScrollView?
-    @Published private(set) var isNearBottom = true
-    private var stickToBottom = true
-    private var savedOffsets: [String: CGFloat] = [:]
-    private var capsuleScreenY: [String: CGFloat] = [:]
+    struct ExpansionAnchor: Equatable {
+        let sessionKey: String
+        let turnId: String
+        let groupId: String
+        let headerScrollId: String
+        let targetViewportY: CGFloat?
+        let wasNearBottom: Bool
+        let generation: UInt64
+    }
+
+    private struct SmoothScrollState {
+        let sessionKey: String
+        let generation: UInt64
+        let startOffsetY: CGFloat
+        var startTime: CFTimeInterval?
+        let duration: CFTimeInterval
+    }
+
     private final class WeakView {
         weak var value: UIView?
         init(_ value: UIView) { self.value = value }
     }
+
+    weak var scrollView: UIScrollView?
+    @Published private(set) var isNearBottom = true
+    private(set) var sessionKey: String = ""
+    private(set) var operationGeneration: UInt64 = 0
+    private(set) var activeWriter: ChatScrollWriter = .none
+    private(set) var stickToBottom = true
+    private(set) var latestTurnId: String? = nil
+    private var expandedGroupTurnIds: [String: String] = [:]
+    private var historicalExpansionLocksFollow = false
+    private var anchors: [String: ExpansionAnchor] = [:]
     private var capsuleViews: [String: WeakView] = [:]
     private var offsetObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
     private var pendingNear: Bool?
     private var nearPublishScheduled = false
+    private var pendingWorkItems: [DispatchWorkItem] = []
+    private var isApplyingProgrammaticOffset = false
+    private var displayLink: CADisplayLink?
+    private var smoothScrollState: SmoothScrollState?
+    private var collapseTurnFallbackGeneration: UInt64?
+    /// Test hook to simulate UIKit tracking/dragging/decelerating flags deterministically.
+    var interactionStateProvider: ((UIScrollView) -> (tracking: Bool, dragging: Bool, decelerating: Bool))?
 
-    var hasActiveExpansion: Bool { !savedOffsets.isEmpty }
+    #if DEBUG
+    private(set) var debugDiagnostics: [ChatScrollDiagnosticEntry] = []
+    private let maxDebugDiagnostics = 240
+
+    func clearDebugDiagnostics() {
+        debugDiagnostics.removeAll()
+    }
+    #endif
+
+    deinit {
+        for item in pendingWorkItems { item.cancel() }
+        displayLink?.invalidate()
+    }
+
+    var hasActiveExpansion: Bool { !expandedGroupTurnIds.isEmpty }
+    var hasHistoricalExpansion: Bool {
+        expandedGroupTurnIds.values.contains { !isLatestTurn($0) }
+    }
+    var hasLatestTurnExpansion: Bool {
+        expandedGroupTurnIds.values.contains { isLatestTurn($0) }
+    }
+    var blocksAutoFollowForExpansion: Bool {
+        historicalExpansionLocksFollow && hasHistoricalExpansion
+    }
+    var shouldAutoFollow: Bool {
+        stickToBottom
+            && !blocksAutoFollowForExpansion
+            && !isUserInteracting
+            && !isBlockingAutoFollowWriter
+    }
+    var isSmoothScrollingToBottom: Bool { activeWriter == .manualScrollToBottom && smoothScrollState != nil }
     var isUserInteracting: Bool {
         guard let sv = scrollView else { return false }
-        return sv.isTracking || sv.isDragging || sv.isDecelerating
+        return isUserInteracting(sv)
+    }
+
+    private var isBlockingAutoFollowWriter: Bool {
+        activeWriter == .manualScrollToBottom
+            || activeWriter == .expandAnchor
+            || activeWriter == .collapseRestore
+            || activeWriter == .turnJump
+    }
+
+    func isLatestTurn(_ turnId: String) -> Bool {
+        if let latestTurnId {
+            return turnId == latestTurnId
+        }
+        return turnId == LiveTurnView.outerAnchorId
+    }
+
+    func updateLatestTurnId(_ nextTurnId: String?, hasLiveTurn: Bool) {
+        if !hasLiveTurn {
+            let staleLiveIds = expandedGroupTurnIds.compactMap { groupId, turnId in
+                turnId == LiveTurnView.outerAnchorId ? groupId : nil
+            }
+            for groupId in staleLiveIds {
+                expandedGroupTurnIds.removeValue(forKey: groupId)
+                anchors.removeValue(forKey: groupId)
+            }
+        }
+        let changed = latestTurnId != nextTurnId
+        latestTurnId = nextTurnId
+        if !hasHistoricalExpansion {
+            historicalExpansionLocksFollow = false
+        } else if changed && !stickToBottom {
+            historicalExpansionLocksFollow = true
+        }
+    }
+
+    private func interactionFlags(_ sv: UIScrollView) -> (tracking: Bool, dragging: Bool, decelerating: Bool) {
+        if let provider = interactionStateProvider {
+            return provider(sv)
+        }
+        return (sv.isTracking, sv.isDragging, sv.isDecelerating)
+    }
+
+    private func isUserInteracting(_ sv: UIScrollView) -> Bool {
+        let flags = interactionFlags(sv)
+        return flags.tracking || flags.dragging || flags.decelerating
+    }
+
+    func configureSession(_ key: String) {
+        guard key != sessionKey else { return }
+        cancelPendingOperations(nextWriter: .none, reason: "session_switch")
+        sessionKey = key
+        latestTurnId = nil
+        expandedGroupTurnIds.removeAll()
+        historicalExpansionLocksFollow = false
+        anchors.removeAll()
+        capsuleViews.removeAll()
+        if let sv = scrollView {
+            let near = distanceFromBottom(sv) <= 80
+            stickToBottom = near
+            publishNear(near)
+            recordDebug(
+                writer: .none,
+                event: "session_reset",
+                turnId: nil,
+                groupId: nil,
+                offsetBefore: sv.contentOffset.y,
+                offsetAfter: sv.contentOffset.y,
+                sv: sv,
+                headerYBefore: nil,
+                headerYAfter: nil,
+                note: key
+            )
+        } else {
+            stickToBottom = true
+        }
     }
 
     func attach(to sv: UIScrollView) {
@@ -333,16 +513,49 @@ final class ChatScrollController: NSObject, ObservableObject {
             self?.handleSizeChange(sv)
         }
         let near = distanceFromBottom(sv) <= 80
-        stickToBottom = near
+        if activeWriter == .none && !blocksAutoFollowForExpansion {
+            stickToBottom = near
+        }
         publishNear(near)
     }
 
-    private func maxOffset(_ sv: UIScrollView) -> CGFloat {
-        max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+    func minOffset(_ sv: UIScrollView) -> CGFloat {
+        -sv.adjustedContentInset.top
     }
 
-    private func distanceFromBottom(_ sv: UIScrollView) -> CGFloat {
+    func maxOffset(_ sv: UIScrollView) -> CGFloat {
+        let minY = minOffset(sv)
+        return max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+    }
+
+    func clampedOffset(_ y: CGFloat, in sv: UIScrollView) -> CGFloat {
+        let minY = minOffset(sv)
+        let maxY = maxOffset(sv)
+        guard y.isFinite else { return minY }
+        return min(max(y, minY), maxY)
+    }
+
+    func distanceFromBottom(_ sv: UIScrollView) -> CGFloat {
         maxOffset(sv) - sv.contentOffset.y
+    }
+
+    func headerViewportY(for groupId: String, in sv: UIScrollView) -> CGFloat? {
+        guard let view = capsuleViews[groupId]?.value,
+              view.isDescendant(of: sv),
+              !view.isHidden,
+              view.bounds.height > 0 else { return nil }
+        if sv.window != nil && view.window == nil { return nil }
+        let rectInContent = view.convert(view.bounds, to: sv)
+        let y = rectInContent.minY - sv.contentOffset.y
+        return y.isFinite ? y : nil
+    }
+
+    private func isHeaderVisibleOnScreen(viewportY: CGFloat, headerHeight: CGFloat, in sv: UIScrollView) -> Bool {
+        let topVisible = sv.adjustedContentInset.top
+        let bottomVisible = sv.bounds.height - sv.adjustedContentInset.bottom
+        guard bottomVisible > topVisible else { return false }
+        let headerBottom = viewportY + max(headerHeight, 24)
+        return headerBottom > topVisible + 2 && viewportY < bottomVisible - 2
     }
 
     private func recomputeNearBottom(_ sv: UIScrollView) {
@@ -364,23 +577,150 @@ final class ChatScrollController: NSObject, ObservableObject {
         }
     }
 
+    private func cancelPendingOperations(nextWriter: ChatScrollWriter = .none, reason: String) {
+        for item in pendingWorkItems {
+            item.cancel()
+        }
+        pendingWorkItems.removeAll()
+        stopSmoothScrollLink()
+        smoothScrollState = nil
+        let previousWriter = activeWriter
+        operationGeneration &+= 1
+        activeWriter = nextWriter
+        if previousWriter != .none, let sv = scrollView {
+            recordDebug(
+                writer: nextWriter,
+                event: "cancel_\(previousWriter.rawValue)",
+                turnId: nil,
+                groupId: nil,
+                offsetBefore: sv.contentOffset.y,
+                offsetAfter: sv.contentOffset.y,
+                sv: sv,
+                headerYBefore: nil,
+                headerYAfter: nil,
+                note: reason
+            )
+        }
+    }
+
+    private func schedule(after delay: TimeInterval, block: @escaping () -> Void) {
+        let work = DispatchWorkItem(block: block)
+        pendingWorkItems.append(work)
+        if delay <= 0 {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func stopSmoothScrollLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @discardableResult
+    private func applyOffset(
+        _ desiredY: CGFloat,
+        in sv: UIScrollView,
+        writer: ChatScrollWriter,
+        event: String,
+        turnId: String? = nil,
+        groupId: String? = nil,
+        headerYBefore: CGFloat? = nil,
+        note: String? = nil
+    ) -> CGFloat {
+        let beforeY = sv.contentOffset.y
+        let clamped = clampedOffset(desiredY, in: sv)
+        if abs(beforeY - clamped) > 0.25 {
+            isApplyingProgrammaticOffset = true
+            sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: clamped), animated: false)
+            isApplyingProgrammaticOffset = false
+        }
+        let afterY = sv.contentOffset.y
+        let headerAfter = groupId.flatMap { headerViewportY(for: $0, in: sv) }
+        recordDebug(
+            writer: writer,
+            event: event,
+            turnId: turnId,
+            groupId: groupId,
+            offsetBefore: beforeY,
+            offsetAfter: afterY,
+            sv: sv,
+            headerYBefore: headerYBefore,
+            headerYAfter: headerAfter,
+            note: note
+        )
+        return afterY
+    }
+
     private func handleOffsetChange(_ sv: UIScrollView) {
         let near = distanceFromBottom(sv) <= 80
-        // Only user-driven scrolling may change the follow decision.
-        if sv.isTracking || sv.isDragging || sv.isDecelerating {
-            stickToBottom = near
+        if isApplyingProgrammaticOffset {
+            publishNear(near)
+            return
+        }
+        let flags = interactionFlags(sv)
+        if flags.tracking || flags.dragging {
+            if activeWriter != .userDrag {
+                cancelPendingOperations(nextWriter: .userDrag, reason: "user_drag")
+            }
+            stickToBottom = blocksAutoFollowForExpansion ? false : near
+        } else if flags.decelerating {
+            if activeWriter != .userInertia {
+                cancelPendingOperations(nextWriter: .userInertia, reason: "user_inertia")
+            }
+            stickToBottom = blocksAutoFollowForExpansion ? false : near
+        } else if activeWriter == .userDrag || activeWriter == .userInertia {
+            activeWriter = .none
+            stickToBottom = blocksAutoFollowForExpansion ? false : near
         }
         publishNear(near)
     }
 
     private func handleSizeChange(_ sv: UIScrollView) {
-        // Content growth follows the bottom only while the user is still pinned there,
-        // is not interacting, and no step panel is expanded. This is the same
-        // "ResizeObserver + stick flag" pattern used by web chat scrollers.
-        if stickToBottom, !hasActiveExpansion, !sv.isTracking, !sv.isDragging, !sv.isDecelerating {
+        let flags = interactionFlags(sv)
+        let interacting = flags.tracking || flags.dragging || flags.decelerating
+        if !interacting && (activeWriter == .userDrag || activeWriter == .userInertia) {
+            activeWriter = .none
+        }
+        if isBlockingAutoFollowWriter {
+            recordDebug(
+                writer: .autoFollow,
+                event: "yield_size_change",
+                turnId: nil,
+                groupId: nil,
+                offsetBefore: sv.contentOffset.y,
+                offsetAfter: sv.contentOffset.y,
+                sv: sv,
+                headerYBefore: nil,
+                headerYAfter: nil,
+                note: "owner=\(activeWriter.rawValue)"
+            )
+            recomputeNearBottom(sv)
+            return
+        }
+        if blocksAutoFollowForExpansion {
+            if !interacting {
+                recordDebug(
+                    writer: .autoFollow,
+                    event: "yield_size_change",
+                    turnId: nil,
+                    groupId: nil,
+                    offsetBefore: sv.contentOffset.y,
+                    offsetAfter: sv.contentOffset.y,
+                    sv: sv,
+                    headerYBefore: nil,
+                    headerYAfter: nil,
+                    note: "historical_expansion"
+                )
+            }
+            recomputeNearBottom(sv)
+            return
+        }
+        if stickToBottom, !interacting {
             let target = maxOffset(sv)
             if abs(sv.contentOffset.y - target) > 0.5 {
-                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: target), animated: false)
+                applyOffset(target, in: sv, writer: .autoFollow, event: "auto_follow_size_change")
             }
         }
         recomputeNearBottom(sv)
@@ -395,83 +735,506 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     func detachFollow() {
+        cancelPendingOperations(nextWriter: .none, reason: "detach_follow")
         stickToBottom = false
     }
 
-    func scrollToBottom(animated: Bool) {
-        guard let sv = scrollView else { return }
+    @discardableResult
+    func beginTurnJump() -> (sessionKey: String, generation: UInt64) {
+        cancelPendingOperations(nextWriter: .turnJump, reason: "turn_jump")
+        stickToBottom = false
+        return (sessionKey, operationGeneration)
+    }
+
+    func finishTurnJump(sessionKey scope: String, generation gen: UInt64) {
+        guard scope == sessionKey, gen == operationGeneration, activeWriter == .turnJump else { return }
+        activeWriter = .none
+        if let sv = scrollView {
+            recomputeNearBottom(sv)
+        }
+    }
+
+    func canExecuteOperation(sessionKey scope: String, generation gen: UInt64) -> Bool {
+        guard scope == sessionKey, gen == operationGeneration else { return false }
+        if let sv = scrollView, isUserInteracting(sv) { return false }
+        return true
+    }
+
+    func snapToBottomImmediate(fallbackScroll: (() -> Void)? = nil) {
+        cancelPendingOperations(nextWriter: .initialSnap, reason: "initial_snap")
+        let scope = sessionKey
+        let gen = operationGeneration
+        historicalExpansionLocksFollow = false
         stickToBottom = true
-        let target = maxOffset(sv)
-        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: target), animated: animated)
-        if !animated { recomputeNearBottom(sv) }
-    }
-
-    func beginExpansion(_ id: String) {
-        guard let sv = scrollView else { return }
-        savedOffsets[id] = sv.contentOffset.y
-        if let view = capsuleViews[id]?.value, let window = view.window {
-            capsuleScreenY[id] = view.convert(view.bounds, to: window).minY
-        } else {
-            capsuleScreenY.removeValue(forKey: id)
-        }
-    }
-
-    func endExpansion(_ id: String) {
-        guard scrollView != nil else {
-            savedOffsets.removeValue(forKey: id)
-            capsuleScreenY.removeValue(forKey: id)
-            return
-        }
-        let saved = savedOffsets[id]
-        let restore = { [weak self] in
-            guard let self, let sv = self.scrollView else { return }
-            guard !sv.isTracking, !sv.isDragging else { return }
+        if let sv = scrollView {
             sv.layoutIfNeeded()
-            if let view = self.capsuleViews[id]?.value, let window = view.window,
-               let targetY = self.capsuleScreenY[id] {
-                // Anchor on the capsule's actual on-screen position: after collapse it must
-                // land exactly where it was before the user opened the panel.
-                let currentY = view.convert(view.bounds, to: window).minY
-                let delta = currentY - targetY
-                if abs(delta) > 0.5 {
-                    self.setOffset(sv.contentOffset.y + delta, scrollView: sv)
-                }
-            } else if let saved {
-                self.setOffset(saved, scrollView: sv)
-            }
-            self.recomputeNearBottom(sv)
-        }
-        let finish = { [weak self] in
-            guard let self else { return }
-            self.savedOffsets.removeValue(forKey: id)
-            self.capsuleScreenY.removeValue(forKey: id)
-            if let sv = self.scrollView {
-                self.stickToBottom = self.distanceFromBottom(sv) <= 80
+            applyOffset(maxOffset(sv), in: sv, writer: .initialSnap, event: "initial_snap")
+            recomputeNearBottom(sv)
+            schedule(after: 0) { [weak self] in
+                guard let self, self.canExecuteOperation(sessionKey: scope, generation: gen),
+                      self.activeWriter == .initialSnap, let sv = self.scrollView else { return }
+                sv.layoutIfNeeded()
+                self.applyOffset(self.maxOffset(sv), in: sv, writer: .initialSnap, event: "initial_snap_settle")
+                self.activeWriter = .none
                 self.recomputeNearBottom(sv)
             }
+        } else {
+            fallbackScroll?()
+            activeWriter = .none
         }
-        DispatchQueue.main.async {
-            restore()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                restore()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    restore()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        restore()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            restore()
-                            finish()
-                        }
-                    }
-                }
+    }
+
+    func scrollToBottom(animated: Bool, reduceMotion: Bool = false, fallbackScroll: (() -> Void)? = nil) {
+        guard let sv = scrollView else {
+            stickToBottom = true
+            fallbackScroll?()
+            return
+        }
+        cancelPendingOperations(nextWriter: .manualScrollToBottom, reason: "manual_scroll_to_bottom")
+        let scope = sessionKey
+        let gen = operationGeneration
+
+        // Halt any coasting inertia cleanly before driving the smooth glide.
+        let flags = interactionFlags(sv)
+        if flags.decelerating {
+            isApplyingProgrammaticOffset = true
+            sv.setContentOffset(sv.contentOffset, animated: false)
+            isApplyingProgrammaticOffset = false
+        }
+
+        let startY = sv.contentOffset.y
+        let targetY = maxOffset(sv)
+        let distance = abs(targetY - startY)
+
+        if !animated || reduceMotion || distance <= 1.0 {
+            applyOffset(
+                targetY,
+                in: sv,
+                writer: .manualScrollToBottom,
+                event: reduceMotion ? "manual_bottom_reduce_motion" : "manual_bottom_snap"
+            )
+            activeWriter = .none
+            historicalExpansionLocksFollow = false
+            stickToBottom = true
+            recomputeNearBottom(sv)
+            return
+        }
+
+        // Disable auto-follow while smooth scrolling; restore it only on natural completion.
+        stickToBottom = false
+        let duration = min(0.42, max(0.22, Double(distance) / 4500.0 + 0.22))
+        smoothScrollState = SmoothScrollState(
+            sessionKey: scope,
+            generation: gen,
+            startOffsetY: startY,
+            startTime: nil,
+            duration: duration
+        )
+        recordDebug(
+            writer: .manualScrollToBottom,
+            event: "manual_bottom_start",
+            turnId: nil,
+            groupId: nil,
+            offsetBefore: startY,
+            offsetAfter: startY,
+            sv: sv,
+            headerYBefore: nil,
+            headerYAfter: nil,
+            note: "dist=\(Int(distance)) dur=\(String(format: "%.2f", duration))"
+        )
+        let proxy = ChatDisplayLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(ChatDisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
+        stepSmoothScroll(at: link.timestamp)
+    }
+
+    func stepSmoothScroll(at timestamp: CFTimeInterval) {
+        guard var state = smoothScrollState,
+              let sv = scrollView,
+              state.sessionKey == sessionKey,
+              state.generation == operationGeneration,
+              activeWriter == .manualScrollToBottom else {
+            stopSmoothScrollLink()
+            smoothScrollState = nil
+            return
+        }
+
+        let flags = interactionFlags(sv)
+        if flags.tracking || flags.dragging {
+            cancelPendingOperations(nextWriter: .userDrag, reason: "manual_bottom_user_interrupt")
+            stickToBottom = false
+            recomputeNearBottom(sv)
+            return
+        }
+
+        let startTime: CFTimeInterval
+        if let existing = state.startTime {
+            startTime = existing
+        } else {
+            startTime = timestamp
+            state.startTime = timestamp
+            smoothScrollState = state
+        }
+
+        let elapsed = max(0, timestamp - startTime)
+        let progress = state.duration > 0 ? min(1.0, elapsed / state.duration) : 1.0
+        let eased = 1.0 - pow(1.0 - progress, 3.0)
+        let liveTarget = maxOffset(sv)
+        let nextY = state.startOffsetY + (liveTarget - state.startOffsetY) * CGFloat(eased)
+
+        if progress >= 1.0 || abs(liveTarget - nextY) <= 0.5 {
+            applyOffset(liveTarget, in: sv, writer: .manualScrollToBottom, event: "manual_bottom_finish")
+            stopSmoothScrollLink()
+            smoothScrollState = nil
+            activeWriter = .none
+            historicalExpansionLocksFollow = false
+            stickToBottom = true
+            recomputeNearBottom(sv)
+            return
+        }
+
+        applyOffset(nextY, in: sv, writer: .manualScrollToBottom, event: "manual_bottom_tick")
+        recomputeNearBottom(sv)
+    }
+
+    func beginExpansion(turnId: String, groupId: String, headerScrollId: String) {
+        cancelPendingOperations(nextWriter: .expandAnchor, reason: "begin_expansion")
+        let scope = sessionKey
+        let gen = operationGeneration
+        stickToBottom = false
+        expandedGroupTurnIds[groupId] = turnId
+        if isLatestTurn(turnId) {
+            historicalExpansionLocksFollow = false
+        } else {
+            historicalExpansionLocksFollow = true
+        }
+
+        guard let sv = scrollView else {
+            activeWriter = .none
+            return
+        }
+
+        let wasNearBottom = distanceFromBottom(sv) <= 80
+        let headerY = headerViewportY(for: groupId, in: sv)
+        anchors[groupId] = ExpansionAnchor(
+            sessionKey: scope,
+            turnId: turnId,
+            groupId: groupId,
+            headerScrollId: headerScrollId,
+            targetViewportY: headerY,
+            wasNearBottom: wasNearBottom,
+            generation: gen
+        )
+        recordDebug(
+            writer: .expandAnchor,
+            event: "expand_begin",
+            turnId: turnId,
+            groupId: groupId,
+            offsetBefore: sv.contentOffset.y,
+            offsetAfter: sv.contentOffset.y,
+            sv: sv,
+            headerYBefore: headerY,
+            headerYAfter: headerY,
+            note: "expandedCount=\(expandedGroupTurnIds.count) latest=\(isLatestTurn(turnId))"
+        )
+
+        let delays: [TimeInterval] = [0, 0.032, 0.09]
+        for (idx, delay) in delays.enumerated() {
+            let isFinal = idx == delays.count - 1
+            schedule(after: delay) { [weak self] in
+                self?.performExpandCorrectionPass(
+                    turnId: turnId,
+                    groupId: groupId,
+                    sessionKey: scope,
+                    generation: gen,
+                    isFinal: isFinal
+                )
             }
         }
     }
 
-    private func setOffset(_ y: CGFloat, scrollView sv: UIScrollView) {
-        let minY = -sv.adjustedContentInset.top
-        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: min(max(y, minY), maxY)), animated: false)
+    func performExpandCorrectionPass(
+        turnId: String,
+        groupId: String,
+        sessionKey scope: String,
+        generation gen: UInt64,
+        isFinal: Bool
+    ) {
+        guard scope == sessionKey,
+              gen == operationGeneration,
+              activeWriter == .expandAnchor,
+              let sv = scrollView,
+              !isUserInteracting(sv) else { return }
+
+        sv.layoutIfNeeded()
+        if let anchor = anchors[groupId],
+           anchor.sessionKey == scope,
+           let targetY = anchor.targetViewportY,
+           let currentY = headerViewportY(for: groupId, in: sv) {
+            let delta = currentY - targetY
+            if abs(delta) > 0.5 {
+                applyOffset(
+                    sv.contentOffset.y + delta,
+                    in: sv,
+                    writer: .expandAnchor,
+                    event: isFinal ? "expand_correct_final" : "expand_correct",
+                    turnId: turnId,
+                    groupId: groupId,
+                    headerYBefore: currentY
+                )
+            } else {
+                let clamped = clampedOffset(sv.contentOffset.y, in: sv)
+                if abs(clamped - sv.contentOffset.y) > 0.5 {
+                    applyOffset(
+                        clamped,
+                        in: sv,
+                        writer: .expandAnchor,
+                        event: "expand_clamp",
+                        turnId: turnId,
+                        groupId: groupId,
+                        headerYBefore: currentY
+                    )
+                }
+            }
+        }
+        recomputeNearBottom(sv)
+        if isFinal, gen == operationGeneration, activeWriter == .expandAnchor {
+            activeWriter = .none
+            if isLatestTurn(turnId),
+               !blocksAutoFollowForExpansion,
+               anchors[groupId]?.wasNearBottom == true,
+               distanceFromBottom(sv) <= 80 {
+                stickToBottom = true
+            }
+        }
+    }
+
+    func endExpansion(
+        turnId: String,
+        groupId: String,
+        headerScrollId: String,
+        fromSideRail: Bool = false,
+        scrollToId: ((String, UnitPoint) -> Void)? = nil
+    ) {
+        cancelPendingOperations(nextWriter: .collapseRestore, reason: "end_expansion")
+        let scope = sessionKey
+        let gen = operationGeneration
+        stickToBottom = false
+        expandedGroupTurnIds.removeValue(forKey: groupId)
+        if !hasHistoricalExpansion {
+            historicalExpansionLocksFollow = false
+        }
+
+        guard let sv = scrollView else {
+            anchors.removeValue(forKey: groupId)
+            activeWriter = .none
+            return
+        }
+
+        let priorAnchor = anchors[groupId].flatMap { $0.sessionKey == scope ? $0 : nil }
+        let currentHeaderY = headerViewportY(for: groupId, in: sv)
+        let headerHeight = capsuleViews[groupId]?.value?.bounds.height ?? 30
+        let wasOnScreen = currentHeaderY.map {
+            isHeaderVisibleOnScreen(viewportY: $0, headerHeight: headerHeight, in: sv)
+        } ?? false
+
+        let topVisible = sv.adjustedContentInset.top
+        let bottomVisible = max(topVisible + 44, sv.bounds.height - sv.adjustedContentInset.bottom)
+        let visibleHeight = max(44, bottomVisible - topVisible)
+        let desiredViewportY: CGFloat
+        if wasOnScreen, let currentHeaderY {
+            desiredViewportY = min(max(currentHeaderY, topVisible + 8), bottomVisible - 36)
+        } else if let savedY = priorAnchor?.targetViewportY {
+            let maxBandY = max(topVisible + 12, min(visibleHeight * 0.42, bottomVisible - 56))
+            desiredViewportY = min(max(savedY, topVisible + 12), maxBandY)
+        } else {
+            desiredViewportY = topVisible + 12
+        }
+
+        recordDebug(
+            writer: .collapseRestore,
+            event: "collapse_begin",
+            turnId: turnId,
+            groupId: groupId,
+            offsetBefore: sv.contentOffset.y,
+            offsetAfter: sv.contentOffset.y,
+            sv: sv,
+            headerYBefore: currentHeaderY,
+            headerYAfter: currentHeaderY,
+            note: "onScreen=\(wasOnScreen) rail=\(fromSideRail) targetY=\(Int(desiredViewportY))"
+        )
+
+        collapseTurnFallbackGeneration = nil
+        if !wasOnScreen, let scrollToId {
+            // Off-screen header: first locate by stable header ID so SwiftUI ScrollView/LazyVStack brings it back.
+            recordDebug(
+                writer: .collapseRestore,
+                event: "collapse_locate_header_id",
+                turnId: turnId,
+                groupId: groupId,
+                offsetBefore: sv.contentOffset.y,
+                offsetAfter: sv.contentOffset.y,
+                sv: sv,
+                headerYBefore: currentHeaderY,
+                headerYAfter: nil,
+                note: headerScrollId
+            )
+            scrollToId(headerScrollId, .top)
+        }
+
+        let delays: [TimeInterval] = [0, 0.032, 0.09, 0.16]
+        for (idx, delay) in delays.enumerated() {
+            let isFinal = idx == delays.count - 1
+            schedule(after: delay) { [weak self] in
+                self?.performCollapseCorrectionPass(
+                    turnId: turnId,
+                    groupId: groupId,
+                    headerScrollId: headerScrollId,
+                    desiredViewportY: desiredViewportY,
+                    wasOnScreen: wasOnScreen,
+                    sessionKey: scope,
+                    generation: gen,
+                    isFinal: isFinal,
+                    scrollToId: scrollToId
+                )
+            }
+        }
+    }
+
+    func performCollapseCorrectionPass(
+        turnId: String,
+        groupId: String,
+        headerScrollId: String,
+        desiredViewportY: CGFloat,
+        wasOnScreen: Bool,
+        sessionKey scope: String,
+        generation gen: UInt64,
+        isFinal: Bool,
+        scrollToId: ((String, UnitPoint) -> Void)?
+    ) {
+        guard scope == sessionKey,
+              gen == operationGeneration,
+              activeWriter == .collapseRestore,
+              let sv = scrollView,
+              !isUserInteracting(sv) else { return }
+
+        sv.layoutIfNeeded()
+        if let currentY = headerViewportY(for: groupId, in: sv) {
+            let delta = currentY - desiredViewportY
+            let targetOffset = sv.contentOffset.y + delta
+            let clampedTarget = clampedOffset(targetOffset, in: sv)
+            if abs(sv.contentOffset.y - clampedTarget) > 0.5 || isFinal {
+                applyOffset(
+                    clampedTarget,
+                    in: sv,
+                    writer: .collapseRestore,
+                    event: isFinal ? "collapse_final_clamp" : "collapse_correct",
+                    turnId: turnId,
+                    groupId: groupId,
+                    headerYBefore: currentY
+                )
+            }
+        } else {
+            // Header view is still unmaterialized in outer LazyVStack: scroll outer turn ID first, then header ID.
+            if collapseTurnFallbackGeneration != gen, let scrollToId {
+                collapseTurnFallbackGeneration = gen
+                recordDebug(
+                    writer: .collapseRestore,
+                    event: "collapse_locate_turn_id",
+                    turnId: turnId,
+                    groupId: groupId,
+                    offsetBefore: sv.contentOffset.y,
+                    offsetAfter: sv.contentOffset.y,
+                    sv: sv,
+                    headerYBefore: nil,
+                    headerYAfter: nil,
+                    note: turnId
+                )
+                scrollToId(turnId, .top)
+                scrollToId(headerScrollId, .top)
+            }
+            // Keep the ID lookup in control while SwiftUI materializes the header.
+            let clampedFallback = clampedOffset(sv.contentOffset.y, in: sv)
+            if abs(sv.contentOffset.y - clampedFallback) > 0.5 || isFinal {
+                applyOffset(
+                    clampedFallback,
+                    in: sv,
+                    writer: .collapseRestore,
+                    event: isFinal ? "collapse_final_clamp" : "collapse_fallback_clamp",
+                    turnId: turnId,
+                    groupId: groupId,
+                    headerYBefore: nil,
+                    note: wasOnScreen ? "missing_onscreen_view" : "offscreen_fallback"
+                )
+            }
+        }
+
+        recomputeNearBottom(sv)
+        if isFinal, gen == operationGeneration, activeWriter == .collapseRestore {
+            anchors.removeValue(forKey: groupId)
+            activeWriter = .none
+        }
+    }
+
+    private func recordDebug(
+        writer: ChatScrollWriter,
+        event: String,
+        turnId: String?,
+        groupId: String?,
+        offsetBefore: CGFloat,
+        offsetAfter: CGFloat,
+        sv: UIScrollView,
+        headerYBefore: CGFloat?,
+        headerYAfter: CGFloat?,
+        note: String?
+    ) {
+        #if DEBUG
+        let minY = minOffset(sv)
+        let maxY = maxOffset(sv)
+        let entry = ChatScrollDiagnosticEntry(
+            sessionKey: sessionKey,
+            generation: operationGeneration,
+            writer: writer,
+            event: event,
+            turnId: turnId,
+            groupId: groupId,
+            offsetBefore: offsetBefore,
+            offsetAfter: offsetAfter,
+            minOffset: minY,
+            maxOffset: maxY,
+            headerYBefore: headerYBefore,
+            headerYAfter: headerYAfter,
+            stickToBottom: stickToBottom,
+            isUserInteracting: isUserInteracting(sv),
+            note: note
+        )
+        debugDiagnostics.append(entry)
+        if debugDiagnostics.count > maxDebugDiagnostics {
+            debugDiagnostics.removeFirst(debugDiagnostics.count - maxDebugDiagnostics)
+        }
+        let scopeKey = sessionKey
+        let emitLog: @MainActor () -> Void = {
+            if ClientLog.shared.collecting {
+                let hBefore = headerYBefore.map { String(format: "%.1f", $0) } ?? "nil"
+                let hAfter = headerYAfter.map { String(format: "%.1f", $0) } ?? "nil"
+                let scopeDesc = [scopeKey, turnId ?? "-", groupId ?? "-"].joined(separator: "/")
+                let extra = note.map { " \($0)" } ?? ""
+                ClientLog.shared.record(
+                    "scroll",
+                    "gen=\(entry.generation) writer=\(writer.rawValue) ev=\(event) scope=\(scopeDesc) y=\(String(format: "%.1f", offsetBefore))->\(String(format: "%.1f", offsetAfter)) range=[\(String(format: "%.1f", minY)),\(String(format: "%.1f", maxY))] headerY=\(hBefore)->\(hAfter) stick=\(entry.stickToBottom)\(extra)"
+                )
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(emitLog)
+        } else {
+            Task { @MainActor in emitLog() }
+        }
+        #endif
     }
 }
 
@@ -726,6 +1489,7 @@ struct ChatContent: View {
                                     }
                                     if !session.liveStore.blocks.isEmpty || session.isPrompting {
                                         LiveTurnView(live: session.liveStore, isPrompting: session.isPrompting)
+                                            .id(LiveTurnView.outerAnchorId)
                                     }
                                 }
                             }
@@ -738,8 +1502,32 @@ struct ChatContent: View {
                             .background(ChatScrollViewFinder(controller: scrollController))
                         }
                         .environment(\.chatScrollActions, ChatScrollActions(
-                            beginExpansion: { scrollController.beginExpansion($0) },
-                            endExpansion: { scrollController.endExpansion($0) },
+                            beginExpansion: { turnId, groupId, headerScrollId in
+                                scrollController.configureSession(scrollSessionKey)
+                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                                scrollController.beginExpansion(
+                                    turnId: turnId,
+                                    groupId: groupId,
+                                    headerScrollId: headerScrollId
+                                )
+                            },
+                            endExpansion: { turnId, groupId, headerScrollId, fromSideRail in
+                                scrollController.configureSession(scrollSessionKey)
+                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                                scrollController.endExpansion(
+                                    turnId: turnId,
+                                    groupId: groupId,
+                                    headerScrollId: headerScrollId,
+                                    fromSideRail: fromSideRail,
+                                    scrollToId: { targetId, anchor in
+                                        var tx = Transaction()
+                                        tx.disablesAnimations = true
+                                        withTransaction(tx) {
+                                            proxy.scrollTo(targetId, anchor: anchor)
+                                        }
+                                    }
+                                )
+                            },
                             registerCapsule: { scrollController.registerCapsule($0, view: $1) }
                         ))
                         .scrollDismissesKeyboard(.interactively)
@@ -807,13 +1595,19 @@ struct ChatContent: View {
                             return .systemAction
                         })
                         .onChange(of: session.turns.count) { oldCount, newCount in
+                            scrollController.configureSession(scrollSessionKey)
+                            scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if oldCount == 0 && newCount > 0 {
                                 // First history load: snap instantly without top-to-bottom scroll hitch
                                 scroll(proxy, animated: false, force: true)
                                 didInitialScroll = true
-                            } else if scrollController.isNearBottom {
+                            } else if scrollController.shouldAutoFollow {
                                 scroll(proxy, animated: true)
                             }
+                        }
+                        .onChange(of: latestTurnId) { _, nextId in
+                            scrollController.configureSession(scrollSessionKey)
+                            scrollController.updateLatestTurnId(nextId, hasLiveTurn: hasLiveTurn)
                         }
                         .onChange(of: session.pendingUserText) { _, _ in
                             scroll(proxy, animated: true, force: true)
@@ -826,7 +1620,8 @@ struct ChatContent: View {
                         }
                         .onChange(of: scrollTargetTurnId) { _, target in
                             guard let target else { return }
-                            scrollController.detachFollow()
+                            scrollController.configureSession(scrollSessionKey)
+                            let token = scrollController.beginTurnJump()
                             // If jumping to a turn older than the current window, expand window first
                             if let idx = session.turns.firstIndex(where: { $0.id == target }) {
                                 let needed = session.turns.count - idx + 4
@@ -835,21 +1630,32 @@ struct ChatContent: View {
                                 }
                             }
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                                withAnimation(.easeOut(duration: 0.25)) {
+                                guard scrollController.canExecuteOperation(
+                                    sessionKey: token.sessionKey,
+                                    generation: token.generation
+                                ) else { return }
+                                if reduceMotion {
                                     proxy.scrollTo(target, anchor: .top)
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.25)) {
+                                        proxy.scrollTo(target, anchor: .top)
+                                    }
                                 }
+                                scrollController.finishTurnJump(
+                                    sessionKey: token.sessionKey,
+                                    generation: token.generation
+                                )
                             }
                             scrollTargetTurnId = nil
                         }
                         .onAppear {
+                            scrollController.configureSession(scrollSessionKey)
+                            scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if let cid = session.conversationId {
                                 model.setVisibleConversationId(cid)
                             }
                             if !didInitialScroll && !session.turns.isEmpty {
                                 scroll(proxy, animated: false, force: true)
-                                DispatchQueue.main.async {
-                                    proxy.scrollTo("chat-bottom", anchor: .bottom)
-                                }
                                 didInitialScroll = true
                             }
                             if session.connectionId != nil, case .idle = session.phase {
@@ -860,6 +1666,8 @@ struct ChatContent: View {
                             }
                         }
                         .onChange(of: session.conversationId) { _, nextId in
+                            scrollController.configureSession(scrollSessionKey)
+                            scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if let nextId {
                                 model.setVisibleConversationId(nextId)
                             }
@@ -885,11 +1693,21 @@ struct ChatContent: View {
                     // Bottom-centered floating "Scroll to Bottom" button
                     if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
                         Button {
-                            if scrollController.scrollView != nil {
-                                scrollController.scrollToBottom(animated: true)
-                            } else {
-                                scroll(proxy, animated: true, force: true)
-                            }
+                            scrollController.configureSession(scrollSessionKey)
+                            scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                            scrollController.scrollToBottom(
+                                animated: true,
+                                reduceMotion: reduceMotion,
+                                fallbackScroll: {
+                                    if reduceMotion {
+                                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                    } else {
+                                        withAnimation(.easeOut(duration: 0.25)) {
+                                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                        }
+                                    }
+                                }
+                            )
                         } label: {
                             Image(systemName: "arrow.down")
                                 .font(.system(size: 15, weight: .bold))
@@ -1317,17 +2135,43 @@ struct ChatContent: View {
         }
     }
 
+    private var hasLiveTurn: Bool {
+        !session.liveStore.blocks.isEmpty || session.isPrompting
+    }
+
+    private var latestTurnId: String? {
+        if hasLiveTurn {
+            return LiveTurnView.outerAnchorId
+        }
+        return session.turns.last?.id
+    }
+
+    private var scrollSessionKey: String {
+        if let cid = session.conversationId {
+            return "conv-\(cid)"
+        }
+        return "draft-\(ObjectIdentifier(session).hashValue)"
+    }
+
     private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true, force: Bool = false) {
-        guard force || !scrollController.hasActiveExpansion else { return }
-        if !force && scrollController.isUserInteracting { return }
-        if force { scrollController.pinToBottom() }
-        let target = { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+        scrollController.configureSession(scrollSessionKey)
+        scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+        guard force || scrollController.shouldAutoFollow else { return }
+
         if !animated || reduceMotion {
-            target()
-            DispatchQueue.main.async(execute: target)
+            scrollController.snapToBottomImmediate {
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            }
         } else {
-            withAnimation(.easeOut(duration: 0.2)) { target() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { target() }
+            scrollController.scrollToBottom(
+                animated: true,
+                reduceMotion: reduceMotion,
+                fallbackScroll: {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                    }
+                }
+            )
         }
     }
 }

@@ -210,14 +210,11 @@ enum CodegSnapshotParser {
                 return false
             }
         }
-        // Older snapshots have feedback but no in-stream steering anchors.
-        if !live.isEmpty || CodegJSONRead.string(raw["status"]) == "prompting" {
-            for value in CodegJSONRead.array(raw["feedback"]) {
-                if let item = LiveFeedbackBubble(raw: CodegJSONRead.object(value)), item.isVisible {
-                    blocks.adoptFeedback(item)
-                }
-            }
-        }
+        let status = CodegJSONRead.string(raw["status"])
+        let pendingPermission = CodegJSONRead.pendingPermission(raw["pending_permission"])
+        let pendingQuestion = CodegJSONRead.pendingQuestion(raw["pending_question"])
+        let pendingPlanApproval = CodegJSONRead.pendingPlan(raw["pending_plan_approval"])
+        let pendingUserMessage = CodegJSONRead.pendingUser(raw["pending_user_message"])
         let startedMs: Int64? = {
             for candidate in [live["started_at"], live["startedAt"], raw["turn_started_at"], raw["turn_started_at_ms"]] {
                 if let n = candidate as? NSNumber {
@@ -230,16 +227,36 @@ enum CodegSnapshotParser {
             }
             return nil
         }()
+        let resolvedStartedMs = originalCount > 0 && blocks.isEmpty ? nil : startedMs
+        let allInteractions = CodegJSONRead.array(raw["grok_interactions"]).compactMap(CodegJSONRead.grokInteraction)
+        let hasActiveTurn = status != "error" && status != "disconnected" && (
+            status == "prompting"
+            || resolvedStartedMs != nil
+            || pendingUserMessage != nil
+            || pendingPermission != nil
+            || pendingQuestion != nil
+            || pendingPlanApproval != nil
+            || !blocks.isEmpty
+        )
+        // Older snapshots and cross-client reconnects carry feedback / interjections separately from live_message.
+        // grok_interactions spans turns. Only current steering and feedback belong in this turn.
+        if hasActiveTurn {
+            for value in CodegJSONRead.array(raw["feedback"]) {
+                if let item = LiveFeedbackBubble(raw: CodegJSONRead.object(value)), item.isVisible {
+                    blocks.adoptFeedback(item)
+                }
+            }
+        }
         return LiveSnapshotState(
             conversationId: CodegJSONRead.int(raw["conversation_id"]),
             folderId: CodegJSONRead.int(raw["folder_id"]),
-            status: CodegJSONRead.string(raw["status"]),
+            status: status,
             liveBlocks: blocks,
-            liveStartedAtMs: originalCount > 0 && blocks.isEmpty ? nil : startedMs,
-            pendingPermission: CodegJSONRead.pendingPermission(raw["pending_permission"]),
-            pendingQuestion: CodegJSONRead.pendingQuestion(raw["pending_question"]),
-            pendingPlanApproval: CodegJSONRead.pendingPlan(raw["pending_plan_approval"]),
-            pendingUserMessage: CodegJSONRead.pendingUser(raw["pending_user_message"]),
+            liveStartedAtMs: resolvedStartedMs,
+            pendingPermission: pendingPermission,
+            pendingQuestion: pendingQuestion,
+            pendingPlanApproval: pendingPlanApproval,
+            pendingUserMessage: pendingUserMessage,
             eventSeq: eventSeq,
             modes: CodegJSONRead.decodeModes(raw["modes"]),
             configOptions: CodegJSONRead.decodeConfigOptions(raw["config_options"]),
@@ -248,7 +265,7 @@ enum CodegSnapshotParser {
             supportsFork: CodegJSONRead.bool(raw["fork_supported"]) ?? CodegJSONRead.bool(raw["supports_fork"]) ?? false,
             supportsRewind: CodegJSONRead.bool(raw["supports_rewind"]) ?? false,
             nativeSideAvailable: CodegJSONRead.bool(raw["native_side_available"]) ?? false,
-            grokInteractions: CodegJSONRead.array(raw["grok_interactions"]).compactMap(CodegJSONRead.grokInteraction).filter { $0.kind != "interject" },
+            grokInteractions: allInteractions.filter { !$0.isInterjection },
             grokUnavailableInteractions: CodegJSONRead.array(raw["grok_unavailable_interactions"]).compactMap { CodegJSONRead.string($0) }
         )
     }

@@ -62,14 +62,28 @@ struct ConversationListView: View {
                 if !pinned.isEmpty {
                     Section("置顶") {
                         ForEach(pinned) { conversation in
-                            ConversationBranch(root: conversation, listing: listing, expanded: $expanded, content: link)
+                            ConversationBranch(
+                                root: conversation,
+                                listing: listing,
+                                expanded: $expanded,
+                                hasFolderRootGuide: false,
+                                metrics: .list,
+                                content: link
+                            )
                         }
                     }
                 }
                 if !others.isEmpty {
                     Section("全部") {
                         ForEach(others) { conversation in
-                            ConversationBranch(root: conversation, listing: listing, expanded: $expanded, content: link)
+                            ConversationBranch(
+                                root: conversation,
+                                listing: listing,
+                                expanded: $expanded,
+                                hasFolderRootGuide: false,
+                                metrics: .list,
+                                content: link
+                            )
                         }
                     }
                 }
@@ -124,50 +138,220 @@ struct ConversationListView: View {
     }
 }
 
-struct ConversationBranch<Content: View>: View {
-    let root: DbConversationSummary
-    let listing: ConversationListing
-    @Binding var expanded: Set<Int>
-    let content: (DbConversationSummary) -> Content
+struct ConversationTreeMetrics: Equatable {
+    let baseLeading: CGFloat
+    let folderIndent: CGFloat
+    let folderGuideX: CGFloat
+    let depthStep: CGFloat
+    let maxVisualDepth: Int
+    let chevronSlotWidth: CGFloat
+    let guideLineWidth: CGFloat
 
-    private struct Row: Identifiable {
-        let item: DbConversationSummary
-        let depth: Int
-        var id: Int { item.id }
+    static let sidebar = ConversationTreeMetrics(
+        baseLeading: 8,
+        folderIndent: 18,
+        folderGuideX: 20,
+        depthStep: 18,
+        maxVisualDepth: 6,
+        chevronSlotWidth: 22,
+        guideLineWidth: 1.5
+    )
+
+    static let list = ConversationTreeMetrics(
+        baseLeading: 0,
+        folderIndent: 16,
+        folderGuideX: 8,
+        depthStep: 18,
+        maxVisualDepth: 6,
+        chevronSlotWidth: 24,
+        guideLineWidth: 1.5
+    )
+
+    func contentOriginX(hasFolderRootGuide: Bool) -> CGFloat {
+        baseLeading + (hasFolderRootGuide ? folderIndent : 0)
     }
 
-    private var rows: [Row] {
-        var result: [Row] = []
-        var stack = [Row(item: root, depth: 0)]
-        while let row = stack.popLast() {
+    func chevronSlotLeadingX(visualDepth: Int, hasFolderRootGuide: Bool) -> CGFloat {
+        contentOriginX(hasFolderRootGuide: hasFolderRootGuide) + CGFloat(visualDepth) * depthStep
+    }
+
+    func guideX(forDepth level: Int, hasFolderRootGuide: Bool) -> CGFloat {
+        chevronSlotLeadingX(visualDepth: level, hasFolderRootGuide: hasFolderRootGuide) + chevronSlotWidth / 2
+    }
+}
+
+struct ConversationTreeRow: Identifiable, Equatable {
+    let item: DbConversationSummary
+    let depth: Int
+    let visualDepth: Int
+    let hasChildren: Bool
+    let isExpanded: Bool
+    let showsChevron: Bool
+    let hasFolderRootGuide: Bool
+    let folderGuideX: CGFloat?
+    let ancestorGuideXs: [CGFloat]
+    let ownGuideX: CGFloat
+    let showsOwnSubtreeStem: Bool
+    let chevronSlotLeadingX: CGFloat
+    let chevronSlotWidth: CGFloat
+    let contentLeadingX: CGFloat
+
+    var id: Int { item.id }
+}
+
+enum ConversationTreeLayout {
+    static func rows(
+        root: DbConversationSummary,
+        listing: ConversationListing,
+        expanded: Set<Int>,
+        hasFolderRootGuide: Bool = false,
+        metrics: ConversationTreeMetrics = .sidebar
+    ) -> [ConversationTreeRow] {
+        var result: [ConversationTreeRow] = []
+        var visited = Set<Int>()
+        var stack: [(item: DbConversationSummary, depth: Int)] = [(root, 0)]
+        while let current = stack.popLast() {
+            guard visited.insert(current.item.id).inserted else { continue }
+            let childList = listing.children[current.item.id] ?? []
+            let hasChildren = !childList.isEmpty
+            let isExpanded = hasChildren && (listing.searching || expanded.contains(current.item.id))
+            let showsChevron = hasChildren && !listing.searching
+            let visualDepth = min(current.depth, metrics.maxVisualDepth)
+            let slotLeadingX = metrics.chevronSlotLeadingX(
+                visualDepth: visualDepth,
+                hasFolderRootGuide: hasFolderRootGuide
+            )
+            let ownGuideX = metrics.guideX(
+                forDepth: visualDepth,
+                hasFolderRootGuide: hasFolderRootGuide
+            )
+            let ancestorGuideXs = (0..<visualDepth).map { level in
+                metrics.guideX(forDepth: level, hasFolderRootGuide: hasFolderRootGuide)
+            }
+            let row = ConversationTreeRow(
+                item: current.item,
+                depth: current.depth,
+                visualDepth: visualDepth,
+                hasChildren: hasChildren,
+                isExpanded: isExpanded,
+                showsChevron: showsChevron,
+                hasFolderRootGuide: hasFolderRootGuide,
+                folderGuideX: hasFolderRootGuide ? metrics.folderGuideX : nil,
+                ancestorGuideXs: ancestorGuideXs,
+                ownGuideX: ownGuideX,
+                showsOwnSubtreeStem: isExpanded && visualDepth < metrics.maxVisualDepth,
+                chevronSlotLeadingX: slotLeadingX,
+                chevronSlotWidth: metrics.chevronSlotWidth,
+                contentLeadingX: slotLeadingX + metrics.chevronSlotWidth
+            )
             result.append(row)
-            guard listing.searching || expanded.contains(row.id), let children = listing.children[row.id] else { continue }
-            for child in children.reversed() {
-                stack.append(Row(item: child, depth: row.depth + 1))
+            if isExpanded {
+                for child in childList.reversed() {
+                    stack.append((child, current.depth + 1))
+                }
             }
         }
         return result
+    }
+}
+
+private struct ConversationTreeGuideOverlay: View {
+    let row: ConversationTreeRow
+    let lineWidth: CGFloat
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let height = max(geo.size.height, 1)
+            ZStack(alignment: .topLeading) {
+                if let fx = row.folderGuideX {
+                    Rectangle()
+                        .fill(color)
+                        .frame(width: lineWidth, height: height)
+                        .offset(x: fx - lineWidth / 2, y: 0)
+                }
+                ForEach(Array(row.ancestorGuideXs.enumerated()), id: \.offset) { _, x in
+                    Rectangle()
+                        .fill(color)
+                        .frame(width: lineWidth, height: height)
+                        .offset(x: x - lineWidth / 2, y: 0)
+                }
+                if row.showsOwnSubtreeStem {
+                    let stemTop = height * 0.5 + 8
+                    let stemHeight = max(0, height - stemTop)
+                    if stemHeight > 0 {
+                        Rectangle()
+                            .fill(color)
+                            .frame(width: lineWidth, height: stemHeight)
+                            .offset(x: row.ownGuideX - lineWidth / 2, y: stemTop)
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct ConversationBranch<Content: View>: View {
+    @Environment(\.codegPalette) private var palette
+    let root: DbConversationSummary
+    let listing: ConversationListing
+    @Binding var expanded: Set<Int>
+    var hasFolderRootGuide: Bool = false
+    var metrics: ConversationTreeMetrics = .list
+    let content: (DbConversationSummary) -> Content
+
+    private var rows: [ConversationTreeRow] {
+        ConversationTreeLayout.rows(
+            root: root,
+            listing: listing,
+            expanded: expanded,
+            hasFolderRootGuide: hasFolderRootGuide,
+            metrics: metrics
+        )
     }
 
     var body: some View {
         ForEach(rows) { row in
             HStack(spacing: 0) {
-                if listing.children[row.id] != nil && !listing.searching {
-                    let open = expanded.contains(row.id)
+                if row.chevronSlotLeadingX > 0 {
+                    Color.clear
+                        .frame(width: row.chevronSlotLeadingX, height: 1)
+                        .allowsHitTesting(false)
+                }
+
+                if row.showsChevron {
                     Button {
-                        if open { expanded.remove(row.id) } else { expanded.insert(row.id) }
+                        if row.isExpanded {
+                            expanded.remove(row.id)
+                        } else {
+                            expanded.insert(row.id)
+                        }
                     } label: {
-                        Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.caption)
-                            .frame(width: 30, height: 36)
+                        Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                            .frame(width: row.chevronSlotWidth, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(open ? "收起子会话" : "展开子会话")
+                    .accessibilityLabel(row.isExpanded ? "收起子会话" : "展开子会话")
+                } else {
+                    Color.clear
+                        .frame(width: row.chevronSlotWidth, height: 1)
+                        .allowsHitTesting(false)
                 }
+
                 content(row.item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.leading, CGFloat(min(row.depth, 6)) * 18)
+            .overlay(alignment: .leading) {
+                ConversationTreeGuideOverlay(
+                    row: row,
+                    lineWidth: metrics.guideLineWidth,
+                    color: palette.borderStrong.opacity(0.65)
+                )
+            }
         }
     }
 }
@@ -183,6 +367,8 @@ private struct ConversationRow: View {
                     .font(CodegTheme.body.weight(.semibold))
                     .foregroundStyle(CodegTheme.text)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, alignment: .leading)
                 if conversation.pinnedAt != nil {
                     Image(systemName: "pin.fill")
                         .font(CodegTheme.caption)
@@ -194,6 +380,8 @@ private struct ConversationRow: View {
                     .font(CodegTheme.caption)
                     .foregroundStyle(CodegTheme.textSecondary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             HStack(spacing: CodegTheme.s8) {
                 Text(conversation.agentType)
@@ -205,7 +393,10 @@ private struct ConversationRow: View {
                         .font(CodegTheme.secondary)
                         .foregroundStyle(CodegTheme.textSecondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(minWidth: 0, alignment: .leading)
                 }
+                Spacer(minLength: 8)
                 if let status = statusLabel {
                     Text(status)
                         .font(CodegTheme.caption)
@@ -213,11 +404,13 @@ private struct ConversationRow: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(CodegTheme.muted, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
             }
         }
         .padding(.vertical, CodegTheme.s4)
-        .frame(minHeight: 44)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 

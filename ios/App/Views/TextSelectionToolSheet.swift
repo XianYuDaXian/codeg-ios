@@ -221,7 +221,12 @@ enum WorkspacePreviewKind: Equatable {
         if ext == "pdf" { return .pdf }
         if ["mp4", "mov", "m4v", "webm", "mkv", "mp3", "wav", "m4a", "aac", "ogg"].contains(ext) { return .media }
         if ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "rtf"].contains(ext) { return .document }
-        if ["zip", "7z", "rar", "tar", "gz", "ipa", "exe", "dmg", "dll", "so", "wasm", "sqlite", "db"].contains(ext) { return .archive }
+        if [
+            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst",
+            "deb", "rpm", "pkg", "apk", "aab", "ipa", "msi", "exe", "dmg", "iso",
+            "dll", "so", "dylib", "o", "a", "bin", "wasm", "jar", "class", "pyc",
+            "sqlite", "db", "woff", "woff2", "ttf", "otf", "eot",
+        ].contains(ext) { return .archive }
         return .text
     }
 }

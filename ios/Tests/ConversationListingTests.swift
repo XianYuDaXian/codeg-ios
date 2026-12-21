@@ -63,4 +63,123 @@ final class ConversationListingTests: XCTestCase {
         XCTAssertEqual(remote.children[2]?.map(\.id), [3])
         XCTAssertEqual(remote.children[2]?.first?.searchSnippet, "body")
     }
+
+    func testTreeLayoutUnifiesSameLevelChevronSlotAndShiftsDescendantsPerLevel() throws {
+        let items = try [
+            item(1, updated: 5, title: "parent"),
+            item(2, parent: 1, created: 4, title: "child"),
+            item(3, parent: 2, created: 3, title: "grandchild"),
+            item(4, updated: 4, title: "leaf sibling"),
+        ]
+        let listing = ConversationListing(items)
+        let expanded: Set<Int> = [1, 2]
+
+        for metrics in [ConversationTreeMetrics.sidebar, ConversationTreeMetrics.list] {
+            let parentRows = ConversationTreeLayout.rows(
+                root: try XCTUnwrap(listing.roots.first(where: { $0.id == 1 })),
+                listing: listing,
+                expanded: expanded,
+                hasFolderRootGuide: false,
+                metrics: metrics
+            )
+            let leafRows = ConversationTreeLayout.rows(
+                root: try XCTUnwrap(listing.roots.first(where: { $0.id == 4 })),
+                listing: listing,
+                expanded: expanded,
+                hasFolderRootGuide: false,
+                metrics: metrics
+            )
+
+            XCTAssertEqual(parentRows.map(\.id), [1, 2, 3])
+            XCTAssertEqual(leafRows.map(\.id), [4])
+
+            // Same-level root siblings share the exact same chevron slot and content leading X.
+            let rootWithChildren = parentRows[0]
+            let rootWithoutChildren = leafRows[0]
+            XCTAssertTrue(rootWithChildren.showsChevron)
+            XCTAssertFalse(rootWithoutChildren.showsChevron)
+            XCTAssertEqual(rootWithChildren.chevronSlotLeadingX, rootWithoutChildren.chevronSlotLeadingX)
+            XCTAssertEqual(rootWithChildren.chevronSlotWidth, rootWithoutChildren.chevronSlotWidth)
+            XCTAssertEqual(rootWithChildren.contentLeadingX, rootWithoutChildren.contentLeadingX)
+
+            // Descendants shift right by depthStep per level and draw parent-child vertical guide lines.
+            let child = parentRows[1]
+            let grandchild = parentRows[2]
+            XCTAssertEqual(child.depth, 1)
+            XCTAssertEqual(grandchild.depth, 2)
+            XCTAssertEqual(child.contentLeadingX - rootWithChildren.contentLeadingX, metrics.depthStep)
+            XCTAssertEqual(grandchild.contentLeadingX - child.contentLeadingX, metrics.depthStep)
+
+            XCTAssertEqual(rootWithChildren.ancestorGuideXs, [])
+            XCTAssertTrue(rootWithChildren.showsOwnSubtreeStem)
+            XCTAssertEqual(child.ancestorGuideXs, [rootWithChildren.ownGuideX])
+            XCTAssertTrue(child.showsOwnSubtreeStem)
+            XCTAssertEqual(grandchild.ancestorGuideXs, [rootWithChildren.ownGuideX, child.ownGuideX])
+            XCTAssertFalse(grandchild.showsOwnSubtreeStem)
+            XCTAssertNil(rootWithChildren.folderGuideX)
+            XCTAssertNil(child.folderGuideX)
+            XCTAssertNil(grandchild.folderGuideX)
+        }
+    }
+
+    func testTreeLayoutFolderRootGuideCoversAllFolderRowsAndDescendants() throws {
+        let items = try [
+            item(10, updated: 5, title: "folder root"),
+            item(11, parent: 10, created: 4, title: "folder child"),
+            item(12, parent: 11, created: 3, title: "folder grandchild"),
+        ]
+        let listing = ConversationListing(items)
+        let root = try XCTUnwrap(listing.roots.first)
+        let normalRows = ConversationTreeLayout.rows(
+            root: root,
+            listing: listing,
+            expanded: [10, 11],
+            hasFolderRootGuide: false,
+            metrics: .sidebar
+        )
+        let folderRows = ConversationTreeLayout.rows(
+            root: root,
+            listing: listing,
+            expanded: [10, 11],
+            hasFolderRootGuide: true,
+            metrics: .sidebar
+        )
+
+        XCTAssertEqual(folderRows.count, 3)
+        for (normal, folder) in zip(normalRows, folderRows) {
+            XCTAssertEqual(folder.folderGuideX, ConversationTreeMetrics.sidebar.folderGuideX)
+            XCTAssertEqual(folder.contentLeadingX - normal.contentLeadingX, ConversationTreeMetrics.sidebar.folderIndent)
+            for ancestorX in folder.ancestorGuideXs {
+                XCTAssertGreaterThan(ancestorX, ConversationTreeMetrics.sidebar.folderGuideX)
+            }
+        }
+    }
+
+    func testTreeLayoutSearchModeAndDepthClampingPreserveParentIdTree() throws {
+        let items = try [
+            item(1, title: "r"),
+            item(2, parent: 1, title: "c1"),
+            item(3, parent: 2, title: "c2"),
+            item(4, parent: 3, title: "c3"),
+            item(5, parent: 4, title: "c4"),
+            item(6, parent: 5, title: "c5"),
+            item(7, parent: 6, title: "c6"),
+            item(8, parent: 7, title: "target-deep"),
+        ]
+        let searchListing = ConversationListing(items, query: "target-deep")
+        let root = try XCTUnwrap(searchListing.roots.first)
+        let rows = ConversationTreeLayout.rows(
+            root: root,
+            listing: searchListing,
+            expanded: [],
+            hasFolderRootGuide: false,
+            metrics: .sidebar
+        )
+
+        XCTAssertEqual(rows.map(\.id), [1, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertTrue(rows.allSatisfy { !$0.showsChevron })
+        XCTAssertEqual(rows.last?.depth, 7)
+        XCTAssertEqual(rows.last?.visualDepth, ConversationTreeMetrics.sidebar.maxVisualDepth)
+        XCTAssertEqual(rows.last?.ancestorGuideXs.count, ConversationTreeMetrics.sidebar.maxVisualDepth)
+    }
 }

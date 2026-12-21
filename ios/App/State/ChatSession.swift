@@ -44,6 +44,19 @@ struct LiveFeedbackBubble: Identifiable, Equatable {
     var isVisible: Bool {
         ["delivered", "sent", "pending", "queued", "submitted", "completed"].contains(status)
     }
+
+    static func statusRank(_ status: String) -> Int {
+        switch status {
+        case "delivered", "completed": return 3
+        case "queued", "submitted", "sent": return 2
+        case "pending": return 1
+        default: return 0
+        }
+    }
+
+    static func mergedStatus(old: String, incoming: String) -> String {
+        statusRank(incoming) >= statusRank(old) ? incoming : old
+    }
 }
 
 extension Array where Element == LiveBlock {
@@ -51,9 +64,10 @@ extension Array where Element == LiveBlock {
         let key = "steering-\(item.id)"
         if let i = firstIndex(where: { $0.id == key }) {
             guard case .steering(let old) = self[i].kind else { return }
-            let status = old.status == "delivered" ? old.status : item.status
-            self[i].kind = .steering(LiveFeedbackBubble(id: item.id, text: item.text,
-                images: item.images.isEmpty ? old.images : item.images, status: status))
+            let status = LiveFeedbackBubble.mergedStatus(old: old.status, incoming: item.status)
+            let text = item.text.isEmpty ? old.text : item.text
+            let images = item.images.isEmpty ? old.images : item.images
+            self[i].kind = .steering(LiveFeedbackBubble(id: item.id, text: text, images: images, status: status))
         } else {
             append(LiveBlock(id: key, kind: .steering(item)))
         }
@@ -211,6 +225,7 @@ final class ChatSession: ObservableObject {
     private var checkPollTask: Task<Void, Never>?
     private var workspaceSyncTask: Task<Void, Never>?
     private var reconcileTerminalSnapshot = false
+    private var consumedFeedbackIds = Set<String>()
     @Published private(set) var turnStartedAtMs: Int64?
     private(set) var turnEpoch: UInt64 = 0
 
@@ -1557,7 +1572,7 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Frames
 
-    private func handleFrame(_ frame: [String: Any]) {
+    func handleFrame(_ frame: [String: Any]) {
         guard !stopped, let type = frame["type"] as? String else { return }
         if let id = frame["connection_id"] as? String, id != connectionIdValue { return }
         if let sub = frame["subscription_id"] as? String, sub != subscriptionId { return }
@@ -1579,6 +1594,7 @@ final class ChatSession: ObservableObject {
 
     private func clearTurnState() {
         reconcileTerminalSnapshot = false
+        consumedFeedbackIds.removeAll()
         isPrompting = false
         clearPendingText()
         lastTextActivityAt = .distantPast
@@ -1610,6 +1626,7 @@ final class ChatSession: ObservableObject {
         }
         if reconcileTerminalSnapshot && !snapshot.hasActiveTurn { clearTurnState() }
         reconcileTerminalSnapshot = false
+        consumedFeedbackIds.removeAll()
         lastAppliedSeq = snapshot.eventSeq
         clearPendingText()
         lastTextActivityAt = .distantPast
@@ -1637,7 +1654,21 @@ final class ChatSession: ObservableObject {
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         nativeSideAvailable = snapshot.nativeSideAvailable
         grokUnavailableInteractions = snapshot.grokUnavailableInteractions
-        let restoredInteractions = snapshot.grokInteractions.filter { $0.kind != "interject" }
+        let existingById = Dictionary(grokInteractions.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let restoredInteractions = snapshot.grokInteractions
+            .filter { !$0.isInterjection }
+            .map { incoming -> GrokInteractionResult in
+                if incoming.text == nil, let prior = existingById[incoming.id], let priorText = prior.text {
+                    return GrokInteractionResult(
+                        id: incoming.id,
+                        kind: incoming.kind,
+                        status: incoming.status,
+                        text: priorText,
+                        reason: incoming.reason
+                    )
+                }
+                return incoming
+            }
         if restoredInteractions.isEmpty {
             grokInteractions.removeAll { $0.status == "pending" }
         } else {
@@ -1769,7 +1800,7 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    private func apply(_ envelope: [String: Any]) {
+    func apply(_ envelope: [String: Any]) {
         if let seq = intValue(envelope["seq"]) {
             if seq <= lastAppliedSeq { return }
             lastAppliedSeq = seq
@@ -1947,11 +1978,20 @@ final class ChatSession: ObservableObject {
                 Task { [weak self] in await self?.loadMessageChecks() }
             }
         case .feedbackSubmitted(let item):
-            if item.isVisible { liveBlocks.adoptFeedback(item) }
+            if item.isVisible {
+                var resolved = item
+                if consumedFeedbackIds.contains(item.id) {
+                    resolved.status = LiveFeedbackBubble.mergedStatus(old: resolved.status, incoming: "delivered")
+                }
+                liveBlocks.adoptFeedback(resolved)
+            } else if item.status == "failed" || item.status == "unsupported" {
+                liveBlocks.removeAll { $0.id == "steering-\(item.id)" }
+            }
         case .feedbackConsumed(let ids):
+            consumedFeedbackIds.formUnion(ids)
             for index in liveBlocks.indices {
                 guard case .steering(var item) = liveBlocks[index].kind, ids.contains(item.id) else { continue }
-                item.status = "delivered"
+                item.status = LiveFeedbackBubble.mergedStatus(old: item.status, incoming: "delivered")
                 liveBlocks[index].kind = .steering(item)
             }
         case .feedbackFailed(let id, let message):
@@ -1964,6 +2004,7 @@ final class ChatSession: ObservableObject {
                                                            images: extractedUserImages(message), status: "delivered"))
                 return
             }
+            consumedFeedbackIds.removeAll()
             promptMessageId = message.messageId
             promptSuggestion = nil
             completedSummary = nil
@@ -2009,9 +2050,15 @@ final class ChatSession: ObservableObject {
         case .availableCommands(let commands):
             availableCommands = commands
         case .interactionResult(let result):
-            if result.kind == "interject" {
-                if isPrompting, result.isAcceptedInterjection, let text = result.text, !text.isEmpty {
-                    liveBlocks.adoptFeedback(LiveFeedbackBubble(id: result.id, text: text, status: result.status))
+            if result.isInterjection {
+                let turnActive = isPrompting || pendingUserText != nil || !pendingUserImages.isEmpty || !liveBlocks.isEmpty
+                if turnActive, result.isAcceptedInterjection, let text = result.text, !text.isEmpty {
+                    let status = consumedFeedbackIds.contains(result.id)
+                        ? LiveFeedbackBubble.mergedStatus(old: result.status, incoming: "delivered")
+                        : result.status
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(id: result.id, text: text, status: status))
+                } else if result.status == "failed" || result.status == "unsupported" {
+                    liveBlocks.removeAll { $0.id == "steering-\(result.id)" }
                 }
             } else {
                 upsertGrokInteraction(result)

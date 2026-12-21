@@ -111,4 +111,189 @@ final class InterjectionTests: XCTestCase {
         XCTAssertEqual(snapshot.grokInteractions.map(\.id), ["b2"])
         XCTAssertEqual(snapshot.grokUnavailableInteractions, ["goal"])
     }
+
+    @MainActor
+    private func makeSession(agentType: String = "grok") -> ChatSession {
+        ChatSession(
+            client: CodegClient(baseURL: "http://127.0.0.1:1", token: "test"),
+            serverId: UUID(),
+            agentType: agentType,
+            agentDisplayName: agentType.capitalized,
+            conversation: nil,
+            folder: nil
+        )
+    }
+
+    @MainActor
+    func testOnlineDesktopInterjectionMergesByServerIdAndPreservesIdenticalTexts() throws {
+        let session = makeSession(agentType: "grok")
+
+        // PC/Desktop starts a turn and sends an interjection while iOS is online.
+        session.apply([
+            "seq": 1,
+            "type": "user_message",
+            "message_id": "prompt-1",
+            "blocks": [["type": "text", "text": "主任务"]],
+        ])
+        session.apply([
+            "seq": 2,
+            "type": "grok_interaction",
+            "result": ["id": "op-1", "kind": "interject", "status": "pending", "text": "继续"],
+        ])
+        XCTAssertTrue(session.grokInteractions.isEmpty)
+        XCTAssertTrue(session.liveBlocks.isEmpty)
+
+        session.apply([
+            "seq": 3,
+            "type": "grok_interaction",
+            "result": ["id": "op-1", "kind": "interject", "status": "queued", "text": "继续"],
+        ])
+        session.apply([
+            "seq": 4,
+            "type": "feedback_submitted",
+            "item": [
+                "id": "op-1",
+                "text": "继续",
+                "status": "queued",
+                "blocks": [["type": "image", "data": "AQI=", "mime_type": "image/png"]],
+            ],
+        ])
+        session.apply([
+            "seq": 5,
+            "type": "feedback_consumed",
+            "ids": ["op-1"],
+        ])
+
+        XCTAssertTrue(session.grokInteractions.isEmpty)
+        XCTAssertEqual(session.liveBlocks.map(\.id), ["steering-op-1"])
+        if case .steering(let first) = try XCTUnwrap(session.liveBlocks.first).kind {
+            XCTAssertEqual(first.text, "继续")
+            XCTAssertEqual(first.status, "delivered")
+            XCTAssertEqual(first.images.first?.data, Data([1, 2]))
+        } else {
+            return XCTFail("Expected steering block for op-1")
+        }
+
+        // A second interjection with IDENTICAL text but a DIFFERENT server operation ID must NOT be deduped by text.
+        session.apply([
+            "seq": 6,
+            "type": "grok_interaction",
+            "result": ["id": "op-2", "kind": "interject", "status": "queued", "text": "继续"],
+        ])
+        session.apply([
+            "seq": 7,
+            "type": "feedback_submitted",
+            "item": ["id": "op-2", "text": "继续", "status": "queued"],
+        ])
+
+        XCTAssertTrue(session.grokInteractions.isEmpty)
+        XCTAssertEqual(session.liveBlocks.map(\.id), ["steering-op-1", "steering-op-2"])
+    }
+
+    @MainActor
+    func testReconnectSnapshotMergesFeedbackAndInterjectByIdWhilePreservingBtwAndGoal() throws {
+        let session = makeSession(agentType: "grok")
+
+        // Seed a local pending btw with question text before reconnect.
+        session.apply([
+            "seq": 1,
+            "type": "grok_interaction",
+            "result": ["id": "btw-1", "kind": "btw", "status": "pending", "text": "旁问：为什么？"],
+        ])
+
+        // Reconnect snapshot contains both feedback and grok_interactions (overlapping op-1, distinct op-2 with same text, plus btw & goal).
+        session.handleFrame([
+            "type": "snapshot",
+            "event_seq": 12,
+            "snapshot": [
+                "status": "prompting",
+                "live_message": [
+                    "content": [
+                        ["kind": "text", "text": "processing"],
+                    ]
+                ],
+                "feedback": [
+                    [
+                        "id": "op-1",
+                        "text": "改方案",
+                        "status": "queued",
+                        "blocks": [["type": "image", "data": "AwQ=", "mime_type": "image/png"]],
+                    ],
+                    ["id": "op-2", "status": "queued", "text": "改方案"],
+                ],
+                "grok_interactions": [
+                    ["id": "previous-turn", "kind": "interject", "status": "delivered", "text": "过去的插话"],
+                    ["id": "op-1", "kind": "interject", "status": "queued", "text": "改方案"],
+                    ["id": "op-2", "kind": "interject", "status": "queued", "text": "改方案"],
+                    ["id": "btw-1", "kind": "btw", "status": "pending"],
+                    ["id": "goal-1", "kind": "goal", "status": "completed", "text": "目标已设置"],
+                ],
+            ],
+        ])
+
+        XCTAssertEqual(session.liveBlocks.map(\.id), ["text-0", "steering-op-1", "steering-op-2"])
+        if case .steering(let op1) = session.liveBlocks[1].kind {
+            XCTAssertEqual(op1.text, "改方案")
+            XCTAssertEqual(op1.images.first?.data, Data([3, 4]))
+        } else {
+            return XCTFail("Expected merged steering block for op-1")
+        }
+        if case .steering(let op2) = session.liveBlocks[2].kind {
+            XCTAssertEqual(op2.text, "改方案")
+            XCTAssertTrue(op2.images.isEmpty)
+        } else {
+            return XCTFail("Expected separate steering block for op-2")
+        }
+
+        // Interject never enters grokInteractions, while btw and goal are preserved (including btw local prompt text).
+        XCTAssertEqual(session.grokInteractions.map(\.id), ["btw-1", "goal-1"])
+        XCTAssertEqual(session.grokInteractions.first(where: { $0.id == "btw-1" })?.text, "旁问：为什么？")
+        XCTAssertEqual(session.grokInteractions.first(where: { $0.id == "goal-1" })?.text, "目标已设置")
+    }
+
+    @MainActor
+    func testReplayMergesOutOfOrderConsumedAndPreservesStatusMonotonicity() throws {
+        let session = makeSession(agentType: "grok")
+        session.handleFrame([
+            "type": "replay",
+            "high_water_seq": 25,
+            "events": [
+                ["seq": 20, "type": "status_changed", "status": "prompting"],
+                ["seq": 21, "type": "feedback_consumed", "ids": ["op-9"]],
+                ["seq": 22, "type": "feedback_submitted", "item": ["id": "op-9", "text": "优先修滚动", "status": "queued"]],
+                ["seq": 23, "type": "grok_interaction", "result": ["id": "op-9", "kind": "interject", "status": "queued", "text": ""]],
+                ["seq": 24, "type": "grok_interaction", "result": ["id": "goal-9", "kind": "goal", "status": "completed", "text": "目标继续"]],
+            ],
+        ])
+
+        XCTAssertEqual(session.liveBlocks.map(\.id), ["steering-op-9"])
+        if case .steering(let note) = try XCTUnwrap(session.liveBlocks.first).kind {
+            XCTAssertEqual(note.status, "delivered")
+            XCTAssertEqual(note.text, "优先修滚动")
+        } else {
+            return XCTFail("Expected steering block for op-9")
+        }
+        XCTAssertEqual(session.grokInteractions.map(\.id), ["goal-9"])
+    }
+
+    func testIdleOrDisconnectedSnapshotDoesNotLeakStaleInterjections() {
+        let disconnected = CodegSnapshotParser.parse([
+            "status": "disconnected",
+            "grok_interactions": [
+                ["id": "old-i", "kind": "interject", "status": "queued", "text": "stale"],
+                ["id": "g1", "kind": "goal", "status": "completed", "text": "keep goal"],
+            ],
+        ], eventSeq: 4, agentType: "grok")
+        XCTAssertTrue(disconnected.liveBlocks.isEmpty)
+        XCTAssertEqual(disconnected.grokInteractions.map(\.id), ["g1"])
+
+        let idle = CodegSnapshotParser.parse([
+            "status": "idle",
+            "grok_interactions": [
+                ["id": "old-i2", "kind": "interject", "status": "delivered", "text": "stale"],
+            ],
+        ], eventSeq: 5, agentType: "grok")
+        XCTAssertTrue(idle.liveBlocks.isEmpty)
+        XCTAssertTrue(idle.grokInteractions.isEmpty)
+    }
 }

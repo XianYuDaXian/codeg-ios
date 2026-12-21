@@ -420,6 +420,7 @@ struct TurnView: View {
                 if !split.steps.isEmpty {
                     TurnStepsCollapseGroup(
                         steps: split.steps,
+                        turnId: turn.id,
                         groupId: "\(turn.id)-steps-\(section.id)",
                         isLive: false,
                         latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
@@ -952,9 +953,9 @@ struct TurnStepsExpandedPreferenceKey: PreferenceKey {
 }
 
 struct ChatScrollActions {
-    var beginExpansion: (String) -> Void = { _ in }
-    var endExpansion: (String) -> Void = { _ in }
-    var registerCapsule: (String, UIView) -> Void = { _, _ in }
+    var beginExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String) -> Void = { _, _, _ in }
+    var endExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String, _ fromSideRail: Bool) -> Void = { _, _, _, _ in }
+    var registerCapsule: (_ groupId: String, _ view: UIView) -> Void = { _, _ in }
 }
 
 private struct CapsuleViewReporter: UIViewRepresentable {
@@ -982,18 +983,49 @@ extension EnvironmentValues {
     }
 }
 
+private struct StepCollapseRailButtonStyle: ButtonStyle {
+    let accentColor: Color
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay(alignment: .center) {
+                Capsule()
+                    .fill(accentColor)
+                    .frame(width: configuration.isPressed ? 6 : 2)
+                    .frame(maxHeight: .infinity)
+                    .opacity(configuration.isPressed ? 0.55 : 0.2)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+            }
+            .contentShape(Rectangle())
+    }
+}
+
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
 /// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
+    static func headerScrollId(for groupId: String) -> String {
+        "steps-header-\(groupId)"
+    }
+
     @Environment(\.codegPalette) private var palette
     @Environment(\.chatScrollActions) private var scrollActions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let steps: [TurnPiece]
+    var turnId: String? = nil
     let groupId: String
     let isLive: Bool
     let latestActionText: String
     var durationMs: Int? = nil
     @State private var expanded = false
-    @State private var railPressed = false
+
+    private var resolvedTurnId: String {
+        turnId ?? groupId
+    }
+
+    private var headerScrollId: String {
+        Self.headerScrollId(for: groupId)
+    }
 
     private var stepCount: Int {
         steps.reduce(0) { acc, piece in
@@ -1037,12 +1069,13 @@ struct TurnStepsCollapseGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             collapsedRow
+                .id(headerScrollId)
                 .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
             if expanded {
                 expandedSteps
-                    .transition(.opacity)
             }
         }
+        .animation(nil, value: expanded)
     }
 
     private var collapsedRow: some View {
@@ -1079,7 +1112,7 @@ struct TurnStepsCollapseGroup: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .animation(.easeInOut(duration: 0.18), value: expanded)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
                 }
                 .padding(.horizontal, 11)
                 .frame(height: 30)
@@ -1129,50 +1162,35 @@ struct TurnStepsCollapseGroup: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
         .overlay(alignment: .leading) {
-            Color.clear
-                .frame(width: 26)
-                .contentShape(Rectangle())
-                .overlay(alignment: .center) {
-                    Capsule()
-                        .fill(isLive ? palette.accent : palette.textSecondary)
-                        .frame(width: 7)
-                        .frame(maxHeight: .infinity)
-                        .scaleEffect(x: railPressed ? 1 : 0.35, y: railPressed ? 1 : 0.94, anchor: .center)
-                        .opacity(railPressed ? 0.55 : 0)
-                        .frame(width: 26, alignment: .center)
-                        .animation(.easeOut(duration: 0.14), value: railPressed)
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            if !railPressed {
-                                withAnimation(.easeOut(duration: 0.12)) { railPressed = true }
-                            }
-                        }
-                        .onEnded { _ in
-                            withAnimation(.easeOut(duration: 0.14)) { railPressed = false }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                collapse()
-                            }
-                        }
-                )
-                .accessibilityLabel("按住收起步骤")
+            Button {
+                collapse(fromSideRail: true)
+            } label: {
+                Color.clear
+                    .frame(width: 26)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(StepCollapseRailButtonStyle(
+                accentColor: isLive ? palette.accent : palette.textSecondary,
+                reduceMotion: reduceMotion
+            ))
+            .accessibilityLabel("轻点收起步骤")
         }
     }
 
     private func toggleExpanded() {
         if expanded {
-            collapse()
+            collapse(fromSideRail: false)
         } else {
-            scrollActions.beginExpansion(groupId)
-            withAnimation(.easeInOut(duration: 0.22)) { expanded = true }
+            scrollActions.beginExpansion(resolvedTurnId, groupId, headerScrollId)
+            expanded = true
         }
     }
 
-    private func collapse() {
+    private func collapse(fromSideRail: Bool) {
         guard expanded else { return }
-        scrollActions.endExpansion(groupId)
-        withAnimation(.easeInOut(duration: 0.22)) { expanded = false }
+        expanded = false
+        scrollActions.endExpansion(resolvedTurnId, groupId, headerScrollId, fromSideRail)
     }
 
     private func stepVerticalPadding(for piece: TurnPiece) -> CGFloat {
@@ -1244,6 +1262,8 @@ struct LiveTurnSegment: Identifiable {
 }
 
 struct LiveTurnView: View {
+    static let outerAnchorId = "chat-live-turn"
+
     @ObservedObject var live: LiveBlocksStore
     let isPrompting: Bool
 
@@ -1252,7 +1272,13 @@ struct LiveTurnView: View {
             ForEach(LiveTurnSegment.split(live.blocks)) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
-                    LiveAssistantSegment(blocks: segment.blocks, isPrompting: isPrompting && active, groupId: "live-\(segment.id)")
+                    LiveAssistantSegment(
+                        blocks: segment.blocks,
+                        isPrompting: isPrompting && active,
+                        turnId: Self.outerAnchorId,
+                        groupId: "live-\(segment.id)"
+                    )
+                    .id("live-segment-\(segment.id)")
                 }
                 if let item = segment.feedback { SteeringBubble(item: item).id("steering-\(item.id)") }
                 if let status = segment.compactionStatus { CompactionDivider(status: status) }
@@ -1293,6 +1319,7 @@ private struct LiveAssistantSegment: View {
     @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
+    let turnId: String
     let groupId: String
 
     var body: some View {
@@ -1302,6 +1329,7 @@ private struct LiveAssistantSegment: View {
             if !split.steps.isEmpty {
                 TurnStepsCollapseGroup(
                     steps: split.steps,
+                    turnId: turnId,
                     groupId: groupId,
                     isLive: isPrompting,
                     latestActionText: TurnView.latestActionSummary(from: split.steps, isLive: isPrompting)
