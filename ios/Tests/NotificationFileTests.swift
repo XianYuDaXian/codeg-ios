@@ -14,10 +14,12 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertEqual(target.serverId, server)
         XCTAssertEqual(target.sessionId, "external-17")
         XCTAssertNil(relay.take(ready: true))
-        XCTAssertNil(ActivityNotificationRelay.destination(["url": "https://example.com"]))
+        let invalidPayload: [AnyHashable: Any] = ["url": "https://example.com"]
+        XCTAssertNil(ActivityNotificationRelay.destination(invalidPayload))
         for id in ["49", "pa:0", "pa:12"] {
             let link = try XCTUnwrap(CodegActivityLink.url(sessionId: id, serverId: server, turnId: nil))
-            XCTAssertEqual(ActivityNotificationRelay.destination(["url": link.absoluteString]), link)
+            let payload: [AnyHashable: Any] = ["url": link.absoluteString]
+            XCTAssertEqual(ActivityNotificationRelay.destination(payload), link)
         }
     }
 
@@ -31,7 +33,9 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertEqual(swift.lineStart, 10)
         XCTAssertEqual(swift.lineEnd, 12)
         XCTAssertEqual(AssistantPaths.matches(in: "见 src/main.swift#L10-L12，或 /tmp/a.mp4").last?.path, "/tmp/a.mp4")
-        XCTAssertTrue(AssistantPaths.matches(in: "`C:\\a b\\test.pdf` ").first?.resolveForServer(workspaceRoot: "C:/a b")?.isInsideWorkspace == true)
+        XCTAssertEqual(AssistantPaths.matches(in: "`C:\\a b\\test.pdf` ").first?.path, "C:/a b/test.pdf")
+        let target = try XCTUnwrap(FileLinkTarget.parse(URL(string: "file:///C:/a%20b/test.pdf")!))
+        XCTAssertTrue(target.resolveForServer(workspaceRoot: "C:/a b")?.isInsideWorkspace == true)
     }
 
     func testNoNestedLinksOrCodeChanges() {
