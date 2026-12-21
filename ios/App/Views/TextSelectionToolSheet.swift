@@ -148,6 +148,115 @@ struct FileLinkTarget: Identifiable, Equatable {
 
 // MARK: - Message Interaction Environment
 
+enum WorkspacePreviewKind: Equatable {
+    case text, image, pdf, media, document, archive
+    static func classify(_ path: String) -> WorkspacePreviewKind {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff", "svg"].contains(ext) { return .image }
+        if ext == "pdf" { return .pdf }
+        if ["mp4", "mov", "m4v", "webm", "mkv", "mp3", "wav", "m4a", "aac", "ogg"].contains(ext) { return .media }
+        if ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "rtf"].contains(ext) { return .document }
+        if ["zip", "7z", "rar", "tar", "gz", "ipa", "exe", "dmg", "dll", "so", "wasm", "sqlite", "db"].contains(ext) { return .archive }
+        return .text
+    }
+}
+
+enum AssistantPaths {
+    struct Match: Equatable { let path: String; let lineStart: Int?; let lineEnd: Int? }
+    private static let scheme = "codeg-path"
+    private static let boundary = #"(?=$|[\s，。；;、`\)])"#
+    private static let lineSuffix = #"(?:#L(\d+)(?:-L?(\d+))?)?"#
+    private static let pattern = [
+        #"(?:[A-Za-z]:[\\/]|/(?!/)|\.{1,2}/)[^\n`<>"'，。；;()\[\]]*[\\/](?=$|[\s，。；;、`\)])"#,
+        #"(?:[A-Za-z]:[\\/]|/(?!/)|\.{1,2}/)[^\n`<>"'，。；;()\[\]]*?\.(?:[A-Za-z][A-Za-z0-9]{0,11})"# + lineSuffix + boundary,
+        #"(?:[A-Za-z0-9_.-]+/)+[^\n`<>"'，。；;()\[\]]*?\.(?:[A-Za-z][A-Za-z0-9]{0,11})"# + lineSuffix + boundary,
+        #"[^\s`<>"'，。；;()\[\]/]+\.(?:[A-Za-z][A-Za-z0-9]{0,11})"# + lineSuffix + boundary
+    ].joined(separator: "|")
+
+    static func parse(_ url: URL) -> FileLinkTarget? {
+        guard url.scheme?.lowercased() == scheme else { return nil }
+        let raw = url.absoluteString.replacingOccurrences(of: "\(scheme):", with: "file:")
+        return FileLinkTarget.parse(URL(string: raw) ?? url)
+    }
+
+    static func matches(in source: String) -> [Match] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = source as NSString
+        var directory: String?
+        return regex.matches(in: source, range: NSRange(location: 0, length: ns.length)).compactMap { result in
+            let rawMatch = ns.substring(with: result.range)
+            let startUTF16 = result.range.location
+            if startUTF16 > 0 {
+                let previous = ns.substring(with: NSRange(location: startUTF16 - 1, length: 1))
+                if previous == "/" || previous == ":" || previous == "@" || previous.rangeOfCharacter(from: .alphanumerics) != nil { return nil }
+            }
+            var raw = rawMatch.replacingOccurrences(of: "\\", with: "/")
+            var start: Int?
+            var end: Int?
+            if let suffix = raw.range(of: #"#L(\d+)(?:-L?(\d+))?$"#, options: .regularExpression) {
+                let values = raw[suffix].dropFirst(2).split(separator: "-").compactMap { Int($0.replacingOccurrences(of: "L", with: "")) }
+                start = values.first
+                end = values.count > 1 ? values[1] : nil
+                raw.removeSubrange(suffix)
+            }
+            raw = raw.trimmingCharacters(in: CharacterSet(charactersIn: ".,，。；;"))
+            if !raw.contains("/"), let directory {
+                raw = directory.hasSuffix("/") ? directory + raw : directory + "/" + raw
+            } else if raw.hasSuffix("/") {
+                directory = raw
+            } else if raw.contains("/") {
+                let parent = (raw as NSString).deletingLastPathComponent
+                directory = parent.isEmpty ? nil : parent + "/"
+            }
+            return Match(path: raw, lineStart: start, lineEnd: end)
+        }
+    }
+
+    static func markdown(_ source: String) -> String {
+        guard !source.contains("\(scheme):") else { return source }
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
+        var inFence = false
+        let result = lines.map { line -> String in
+            let text = String(line)
+            if text.trimmingCharacters(in: .whitespaces).hasPrefix("```") || text.trimmingCharacters(in: .whitespaces).hasPrefix("~~~") {
+                inFence.toggle()
+                return text
+            }
+            if inFence { return text }
+            return linkLine(text)
+        }
+        return result.joined(separator: "\n")
+    }
+
+    private static func linkLine(_ source: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+        let ns = source as NSString
+        var output = ""
+        var cursor = 0
+        for result in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
+            var range = result.range
+            if range.location > 0 {
+                let previous = ns.substring(with: NSRange(location: range.location - 1, length: 1))
+                if previous == "/" || previous == ":" || previous == "@" || previous.rangeOfCharacter(from: .alphanumerics) != nil { continue }
+            }
+            if range.location > 0, ns.substring(with: NSRange(location: range.location - 1, length: 1)) == "`", range.location + range.length < ns.length, ns.substring(with: NSRange(location: range.location + range.length, length: 1)) == "`" {
+                range = NSRange(location: range.location - 1, length: range.length + 2)
+            }
+            let rawText = ns.substring(with: range)
+            let match = matches(in: rawText).first
+            let path = match?.path ?? rawText
+            let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+            output += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+            let label = rawText.hasPrefix("`") && rawText.hasSuffix("`") ? String(rawText.dropFirst().dropLast()) : rawText
+            let linkPrefix = path.hasPrefix("/") ? "\(scheme)://" : "\(scheme):///"
+            output += "[\(label)](\(linkPrefix)\(encoded))"
+            cursor = range.location + range.length
+        }
+        output += ns.substring(from: cursor)
+        return output
+    }
+}
+
 struct ImageGalleryPayload: Identifiable {
     let id = UUID()
     let images: [UIImage]

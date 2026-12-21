@@ -604,6 +604,15 @@ final class AppModel: ObservableObject {
         return CodegClient(baseURL: server.baseURL, token: token)
     }
 
+    func setNotificationRoutingReady(_ ready: Bool) {
+        activity.setNotificationRoutingReady(ready)
+    }
+
+    func queueOpen(sessionId: String, serverId: String?) {
+        guard let serverId, let url = CodegActivityLink.url(sessionId: sessionId, serverId: serverId, turnId: nil) else { return }
+        handleOpenURL(url)
+    }
+
     func load() {
         store.load()
         servers = store.servers

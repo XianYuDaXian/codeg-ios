@@ -1,4 +1,6 @@
+import AVKit
 import PDFKit
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -202,7 +204,9 @@ struct AuxiliaryPanelView: View {
     @State private var previewFileContent: String?
     @State private var previewImage: UIImage?
     @State private var previewPDFData: Data?
-    @State private var previewBinaryInfo: String?
+    @State private var previewKind: WorkspacePreviewKind = .text
+    @State private var previewLocalURL: URL?
+    @State private var previewPlayer: AVPlayer?
     @State private var previewError: String?
     @State private var markdownShowSource = false
     @State private var showImageFullscreen = false
@@ -365,8 +369,8 @@ struct AuxiliaryPanelView: View {
                 onClose()
                 return .handled
             }
-            if let fileTarget = FileLinkTarget.parse(url) {
-                controller.openFile(fileTarget)
+            if let path = AssistantPaths.parse(url) {
+                controller.openFile(path)
                 return .handled
             }
             return .systemAction
@@ -1540,6 +1544,8 @@ struct AuxiliaryPanelView: View {
                 }
             } else if let pdfData = previewPDFData {
                 PDFPreviewRepresentable(data: pdfData)
+            } else if let mediaURL = previewLocalURL {
+                WorkspaceMediaView(url: mediaURL, player: $previewPlayer)
             } else if let binaryMsg = previewBinaryInfo {
                 ScrollView {
                     VStack(spacing: 14) {
@@ -1731,7 +1737,17 @@ struct AuxiliaryPanelView: View {
         previewImage = nil
         previewPDFData = nil
         previewBinaryInfo = nil
+        previewKind = .text
+        previewLocalURL = nil
+        previewPlayer?.pause()
+        previewPlayer = nil
         previewError = nil
+    }
+
+    private func releasePreviewMedia() {
+        previewPlayer?.pause()
+        previewPlayer = nil
+        previewLocalURL = nil
     }
 
     private func showFileFeedback(_ msg: String) {
@@ -1786,8 +1802,9 @@ struct AuxiliaryPanelView: View {
             cur = cur.isEmpty ? comps[i] : "\(cur)/\(comps[i])"
             expandedDirPaths.insert(cur)
         }
-        clearPreviewState()
-        if allWorkspaceFiles.isEmpty {
+        let loaded = dirChildrenCache[comps.dropLast().joined(separator: "/")]?.contains { $0.relPath == norm } == true
+        if loaded { clearPreviewState() }
+        if allWorkspaceFiles.isEmpty || !loaded {
             Task { await loadFiles() }
         } else {
             rebuildFlatRows()
@@ -2055,7 +2072,7 @@ struct AuxiliaryPanelView: View {
     }
 
     private func isBinaryArchiveFile(_ path: String) -> Bool {
-        ["ipa", "exe", "dmg", "pkg", "zip", "tar", "gz", "7z", "rar", "apk", "aab", "dll", "so", "dylib", "o", "a", "bin", "wasm", "mp4", "mov", "mp3", "wav", "m4a", "sqlite", "db"].contains(fileExtension(path))
+        WorkspacePreviewKind.classify(path) == .archive
     }
 
     private func loadFiles() async {
@@ -2065,6 +2082,10 @@ struct AuxiliaryPanelView: View {
         if let list = try? await client.listWorkspaceFiles(path: root) {
             allWorkspaceFiles = list
             await rebuildFileTreeCache(from: list)
+            if let previewFilePath, dirChildrenCache[(previewFilePath as NSString).deletingLastPathComponent]?.contains(where: { $0.relPath == previewFilePath }) == true {
+                releasePreviewMedia()
+                clearPreviewState()
+            }
         }
     }
 
@@ -2111,34 +2132,52 @@ struct AuxiliaryPanelView: View {
         previewImage = nil
         previewPDFData = nil
         previewBinaryInfo = nil
+        previewKind = .text
+        previewLocalURL = nil
+        previewPlayer?.pause()
+        previewPlayer = nil
         previewError = nil
         markdownShowSource = lineStart != nil
+        let kind = WorkspacePreviewKind.classify(relPath)
+        previewKind = kind
         loadingPreview = true
         defer { loadingPreview = false }
 
-        if isBinaryArchiveFile(relPath) {
-            previewBinaryInfo = "该文件为二进制/归档格式（.\(fileExtension(relPath))），不支持直接文本预览。"
+        if kind == .archive {
+            previewBinaryInfo = "该文件为压缩或二进制格式（.\(fileExtension(relPath))），不支持直接预览。"
             return
         }
 
         do {
-            if isImageFile(relPath) {
+            if kind == .image {
                 let b64 = try await client.readWorkspaceFileBase64(rootPath: root, path: relPath, maxBytes: 12_000_000)
                 if let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
                     previewImage = img
                 } else {
                     previewError = "图片格式不受支持或数据损坏"
                 }
-            } else if isPDFFile(relPath) {
+            } else if kind == .pdf {
                 let b64 = try await client.readWorkspaceFileBase64(rootPath: root, path: relPath, maxBytes: 16_000_000)
                 if let data = Data(base64Encoded: b64) {
                     previewPDFData = data
                 } else {
                     previewError = "PDF 数据解码失败"
                 }
+            } else if kind == .media {
+                let data = try await client.downloadWorkspaceFile(rootPath: root, path: relPath)
+                let destination = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-preview-\(UUID().uuidString)-\((relPath as NSString).lastPathComponent)")
+                try data.write(to: destination, options: .atomic)
+                previewLocalURL = destination
+                previewPlayer = AVPlayer(url: destination)
             } else {
                 let preview = try await client.readFilePreview(rootPath: root, path: relPath)
                 previewFileContent = preview.content
+                if preview.content.isEmpty, kind == .document {
+                    let data = try await client.downloadWorkspaceFile(rootPath: root, path: relPath)
+                    let destination = FileManager.default.temporaryDirectory.appendingPathComponent("codeg-preview-\(UUID().uuidString)-\((relPath as NSString).lastPathComponent)")
+                    try data.write(to: destination, options: .atomic)
+                    previewLocalURL = destination
+                }
             }
         } catch {
             previewError = error.localizedDescription
@@ -2240,9 +2279,43 @@ struct AuxiliaryPanelView: View {
     }
 }
 
+private struct WorkspaceMediaView: View {
+    let url: URL
+    @Binding var player: AVPlayer?
+    var body: some View {
+        if WorkspacePreviewKind.classify(url.lastPathComponent) == .media {
+            VideoPlayer(player: player)
+                .frame(maxWidth: .infinity, minHeight: 260, maxHeight: 460)
+                .onAppear { player?.play() }
+                .onDisappear { player?.pause() }
+            } else {
+                QuickLookPreview(url: url)
+            }
+        }
+    }
+
+private struct QuickLookPreview: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {
+        context.coordinator.url = url
+        controller.reloadData()
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(url) }
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        var url: URL
+        init(_ url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
+    }
+}
+
 private struct PDFPreviewRepresentable: UIViewRepresentable {
     let data: Data
-
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true

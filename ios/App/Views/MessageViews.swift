@@ -783,7 +783,7 @@ struct TurnView: View {
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(isError ? palette.destructive : palette.textSecondary)
                 .padding(.top, 1)
-            Text(text)
+            Text(LocalizedStringKey(AssistantPaths.markdown(text)))
                 .font(CodegTheme.caption)
                 .foregroundStyle(isError ? palette.destructive : palette.textSecondary)
                 .textSelection(.enabled)

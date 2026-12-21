@@ -587,8 +587,8 @@ struct ChatContent: View {
                                 model.handleOpenURL(url)
                                 return .handled
                             }
-                            if let fileTarget = FileLinkTarget.parse(url) {
-                                onOpenFileLink(fileTarget)
+                            if let path = AssistantPaths.parse(url) {
+                                onOpenFileLink(path)
                                 return .handled
                             }
                             return .systemAction

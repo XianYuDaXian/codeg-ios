@@ -1,3 +1,4 @@
+import Foundation
 import MarkdownUI
 import SwiftUI
 import UIKit
@@ -445,7 +446,7 @@ struct MarkdownText: View {
     var body: some View {
         let segments = MarkdownSpecSegment.split(text)
         if segments.count == 1, case .markdown(_, let raw) = segments[0] {
-            Markdown(raw)
+            Markdown(AssistantPaths.markdown(raw))
                 .markdownTheme(.codeg(palette: palette))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -453,7 +454,7 @@ struct MarkdownText: View {
                 ForEach(segments) { seg in
                     switch seg {
                     case .markdown(_, let md):
-                        Markdown(md)
+                        Markdown(AssistantPaths.markdown(md))
                             .markdownTheme(.codeg(palette: palette))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     case .spec(_, let spec):

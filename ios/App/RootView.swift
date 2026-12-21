@@ -204,7 +204,9 @@ struct RootView: View {
                 }
             }
             await model.refresh()
-            // Reconcile restored chat route metadata (agentType/folderId) once conversations finish loading
+            model.setNotificationRoutingReady(true)
+            if !openPending() {
+            }
             if !isViewingPersonalAgent, let cid = activeRoute.conversationId {
                 if let matched = model.conversations.first(where: { $0.id == cid }) {
                     if matched.agentType != activeRoute.agentType || matched.folderId != activeRoute.folderId {
@@ -476,21 +478,7 @@ struct RootView: View {
     }
 
     private func openSessionFromToast(_ sessionId: String) {
-        if sessionId.hasPrefix("pa:") {
-            let num = Int(sessionId.dropFirst(3)) ?? 0
-            activePersonalBotId = num > 0 ? num : nil
-            isViewingPersonalAgent = true
-            setDrawer(false)
-        } else if let cid = Int(sessionId), cid > 0 {
-            isViewingPersonalAgent = false
-            let conv = model.conversations.first { $0.id == cid }
-            activeRoute = ChatRoute(
-                conversationId: cid,
-                agentType: conv?.agentType ?? model.draftAgentType,
-                folderId: conv?.folderId
-            )
-            setDrawer(false)
-        }
+        model.queueOpen(sessionId: sessionId, serverId: model.activeServerId?.uuidString)
     }
 
     @discardableResult

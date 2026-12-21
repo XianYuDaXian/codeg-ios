@@ -319,6 +319,10 @@ final class ActivityCoordinator {
         clearNotifications()
     }
 
+    func setNotificationRoutingReady(_ ready: Bool) {
+        relay.setReady(ready)
+    }
+
     func open(_ url: URL) {
         guard let target = CodegActivityLink.parse(url) else { return }
         var payload: [String: Any] = [
@@ -911,9 +915,7 @@ final class ActivityCoordinator {
     }
 
     nonisolated static func activitiesURL(base: URL) -> URL? {
-        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
-            return nil
-        }
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
         guard components.user == nil, components.password == nil else { return nil }
         let scheme = components.scheme?.lowercased()
         guard scheme == "https" || scheme == "http", components.host != nil else { return nil }
@@ -1043,21 +1045,52 @@ private struct ServerCredentials {
     }
 }
 
-private final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegate {
+final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: (@MainActor (URL) -> Void)?
     @MainActor var visibleSessionId: String?
+    @MainActor private var queued: URL?
+    @MainActor private var ready = false
+
+    @MainActor
+    func setReady(_ value: Bool) {
+        ready = value
+        guard value, let url = queued else { return }
+        queued = nil
+        onOpen?(url)
+    }
+
+    @MainActor
+    func receive(_ url: URL) {
+        guard ready else {
+            queued = url
+            return
+        }
+        onOpen?(url)
+    }
+
+    @MainActor
+    func take(ready readyState: Bool) -> URL? {
+        ready = readyState
+        guard readyState else { return nil }
+        let url = queued
+        queued = nil
+        return url
+    }
+
+    static func destination(_ info: [AnyHashable: Any]) -> URL? {
+        if let raw = info["url"] as? String, let url = URL(string: raw), CodegActivityLink.parse(url) != nil {
+            return url
+        }
+        guard let serverId = info["serverId"] as? String, let sessionId = info["sessionId"] as? String else { return nil }
+        return CodegActivityLink.url(sessionId: sessionId, serverId: serverId, turnId: info["turnId"] as? String)
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        guard
-            let raw = response.notification.request.content.userInfo["url"] as? String,
-            let url = URL(string: raw)
-        else { return }
-        await MainActor.run {
-            onOpen?(url)
-        }
+        guard let url = Self.destination(response.notification.request.content.userInfo) else { return }
+        await MainActor.run { receive(url) }
     }
 
     func userNotificationCenter(
