@@ -1,7 +1,20 @@
 import SwiftUI
+import UIKit
+import UserNotifications
+
+final class CodegAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = ActivityNotificationRelay.shared
+        return true
+    }
+}
 
 @main
 struct CodegApp: App {
+    @UIApplicationDelegateAdaptor(CodegAppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {

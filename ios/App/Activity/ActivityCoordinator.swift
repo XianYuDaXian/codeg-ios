@@ -120,7 +120,7 @@ final class ActivityCoordinator {
 
     private let defaults: UserDefaults
     private let emit: NativeEmit
-    private let relay = ActivityNotificationRelay()
+    private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
@@ -1046,6 +1046,7 @@ private struct ServerCredentials {
 }
 
 final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ActivityNotificationRelay()
     var onOpen: (@MainActor (URL) -> Void)?
     @MainActor var visibleSessionId: String?
     @MainActor private var queued: URL?
