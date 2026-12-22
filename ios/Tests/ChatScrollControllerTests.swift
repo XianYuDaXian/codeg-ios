@@ -21,6 +21,28 @@ final class ChatScrollControllerTests: XCTestCase {
         return (controller, scrollView, header)
     }
 
+    func testBottomButtonTracksSettledOffsetAndViewportChanges() async {
+        let (controller, scrollView, _) = makeScrollFixture(initialOffset: 2300)
+        func settle() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        scrollView.contentOffset.y = 2230
+        await settle()
+        XCTAssertFalse(controller.isNearBottom)
+        scrollView.contentOffset.y = 2300
+        await settle()
+        XCTAssertTrue(controller.isNearBottom)
+        controller.detachFollow()
+        scrollView.bounds.size.height = 580
+        await settle()
+        XCTAssertFalse(controller.isNearBottom)
+        scrollView.bounds.size.height = 700
+        await settle()
+        XCTAssertTrue(controller.isNearBottom)
+    }
+
     func testExpandKeepsTappedHeaderViewportYAfterLayoutShift() {
         let (controller, scrollView, header) = makeScrollFixture(
             viewportHeight: 700,

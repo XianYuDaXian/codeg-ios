@@ -1041,7 +1041,8 @@ final class ChatScrollController: NSObject, ObservableObject {
             if isLatestTurn(turnId),
                !blocksAutoFollowForExpansion,
                anchors[groupId]?.wasNearBottom == true,
-               distanceFromBottom(sv) <= 24 {
+               // One short step can move the anchored header by more than the button threshold.
+               distanceFromBottom(sv) <= 80 {
                 stickToBottom = true
             }
         }
