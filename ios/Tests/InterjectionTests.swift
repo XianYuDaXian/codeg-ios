@@ -113,15 +113,58 @@ final class InterjectionTests: XCTestCase {
     }
 
     @MainActor
-    private func makeSession(agentType: String = "grok") -> ChatSession {
+    private func makeSession(agentType: String = "grok", serverId: UUID = UUID()) -> ChatSession {
         ChatSession(
             client: CodegClient(baseURL: "http://127.0.0.1:1", token: "test"),
-            serverId: UUID(),
+            serverId: serverId,
             agentType: agentType,
             agentDisplayName: agentType.capitalized,
             conversation: nil,
             folder: nil
         )
+    }
+
+    @MainActor
+    func testClosedSideQuestionStaysClosedAcrossReplayAndReopen() {
+        let server = UUID()
+        defer { UserDefaults.standard.removeObject(forKey: "codeg.ios.closedBtw.\(server.uuidString).42") }
+        let old = ["id": "b1", "kind": "btw", "status": "completed", "text": "同样的回答"]
+        let fresh = ["id": "b2", "kind": "btw", "status": "completed", "text": "同样的回答"]
+        let goal = ["id": "g1", "kind": "goal", "status": "completed"]
+        func snapshot(_ id: Int) -> [String: Any] {
+            ["type": "snapshot", "event_seq": 10, "snapshot": [
+                "conversation_id": id, "status": "idle", "grok_interactions": [old, fresh, goal]
+            ]]
+        }
+        let first = makeSession(serverId: server)
+        first.handleFrame(snapshot(42))
+        XCTAssertEqual(first.grokInteractions.map(\.id), ["b1", "b2", "g1"])
+        first.dismissInteraction("b1")
+        first.apply(["seq": 11, "type": "grok_interaction", "result": old])
+        XCTAssertEqual(first.grokInteractions.map(\.id), ["b2", "g1"])
+        let reopened = makeSession(serverId: server)
+        reopened.handleFrame(snapshot(42))
+        XCTAssertEqual(reopened.grokInteractions.map(\.id), ["b2", "g1"])
+        let other = makeSession(serverId: server)
+        other.handleFrame(snapshot(43))
+        XCTAssertEqual(other.grokInteractions.map(\.id), ["b1", "b2", "g1"])
+        let remote = makeSession()
+        remote.handleFrame(snapshot(42))
+        XCTAssertEqual(remote.grokInteractions.map(\.id), ["b1", "b2", "g1"])
+    }
+
+    @MainActor
+    func testClosedPendingSideQuestionSurvivesConversationLink() {
+        let server = UUID()
+        defer { UserDefaults.standard.removeObject(forKey: "codeg.ios.closedBtw.\(server.uuidString).42") }
+        let draft = makeSession(serverId: server)
+        draft.apply(["seq": 1, "type": "grok_interaction", "result": ["id": "b1", "kind": "btw", "status": "pending"]])
+        draft.dismissInteraction("b1")
+        draft.apply(["seq": 2, "type": "conversation_linked", "conversation_id": 42])
+        let next = makeSession(serverId: server)
+        next.apply(["seq": 1, "type": "conversation_linked", "conversation_id": 42])
+        next.apply(["seq": 2, "type": "grok_interaction", "result": ["id": "b1", "kind": "btw", "status": "completed"]])
+        XCTAssertTrue(next.grokInteractions.isEmpty)
     }
 
     @MainActor

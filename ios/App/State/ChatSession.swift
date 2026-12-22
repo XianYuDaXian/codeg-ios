@@ -133,7 +133,14 @@ final class ChatSession: ObservableObject {
 
     let agentType: String
     let agentDisplayName: String
-    @Published private(set) var conversationId: Int?
+    @Published private(set) var conversationId: Int? {
+        didSet {
+            if oldValue == nil, conversationId != nil, !draftClosedBtw.isEmpty {
+                rememberClosedBtw(draftClosedBtw)
+                draftClosedBtw.removeAll()
+            }
+        }
+    }
     @Published private(set) var contextUsage = ChatContextUsage()
     private(set) var folderId: Int?
     private(set) var folderName: String?
@@ -1107,6 +1114,11 @@ final class ChatSession: ObservableObject {
             return
         }
         let pendingId = UUID().uuidString
+        sendingBtw.insert(pendingId)
+        defer {
+            sendingBtw.remove(pendingId)
+            closedWhileSending.remove(pendingId)
+        }
         let pendingText = "旁问：\(trimmed)"
         grokInteractions.append(GrokInteractionResult(
             id: pendingId,
@@ -1124,6 +1136,12 @@ final class ChatSession: ObservableObject {
                 ]
             )
             grokInteractions.removeAll { $0.id == pendingId }
+            if closedWhileSending.contains(pendingId) {
+                // The optimistic card and its server result have different IDs.
+                rememberClosedBtw([result.id])
+                grokInteractions.removeAll { $0.kind == "btw" && $0.id == result.id }
+                return
+            }
             // 服务端返回的等待结果不带问题文本，补上本地提问便于区分多次旁问。
             let shown = result.text == nil
                 ? GrokInteractionResult(id: result.id, kind: result.kind, status: result.status,
@@ -1221,13 +1239,36 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private var sendingBtw = Set<String>()
+    private var closedWhileSending = Set<String>()
+    private var draftClosedBtw = Set<String>()
+
+    private var closedBtwKey: String? {
+        conversationId.map { "codeg.ios.closedBtw.\(serverId.uuidString).\($0)" }
+    }
+
+    private var closedBtw: Set<String> {
+        guard let key = closedBtwKey else { return draftClosedBtw }
+        return Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+
+    private func rememberClosedBtw(_ ids: Set<String>) {
+        guard let key = closedBtwKey else { draftClosedBtw.formUnion(ids); return }
+        UserDefaults.standard.set(Array(closedBtw.union(ids)), forKey: key)
+    }
+
     func dismissInteraction(_ id: String) {
+        if sendingBtw.contains(id) {
+            closedWhileSending.insert(id)
+        } else if grokInteractions.contains(where: { $0.kind == "btw" && $0.id == id }) {
+            rememberClosedBtw([id])
+        }
         grokInteractions.removeAll { $0.id == id }
     }
 
     private func upsertGrokInteraction(_ result: GrokInteractionResult) {
         // 插话结果走实时反馈气泡；其他客户端发的插话会随快照回来，不能当目标/旁问卡片。
-        guard result.kind != "interject" else { return }
+        guard !result.isInterjection, result.kind != "btw" || !closedBtw.contains(result.id) else { return }
         if let idx = grokInteractions.firstIndex(where: { $0.id == result.id }) {
             let prior = grokInteractions[idx]
             // 请求返回的等待状态不能覆盖已先到达的完成事件。
@@ -1751,8 +1792,9 @@ final class ChatSession: ObservableObject {
         nativeSideAvailable = snapshot.nativeSideAvailable
         grokUnavailableInteractions = snapshot.grokUnavailableInteractions
         let existingById = Dictionary(grokInteractions.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let hidden = closedBtw
         let restoredInteractions = snapshot.grokInteractions
-            .filter { !$0.isInterjection }
+            .filter { !$0.isInterjection && ($0.kind != "btw" || !hidden.contains($0.id)) }
             .map { incoming -> GrokInteractionResult in
                 if incoming.text == nil, let prior = existingById[incoming.id], let priorText = prior.text {
                     return GrokInteractionResult(
