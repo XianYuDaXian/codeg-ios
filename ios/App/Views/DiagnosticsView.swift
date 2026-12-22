@@ -42,6 +42,12 @@ struct DiagnosticsView: View {
                 }
                 LabeledContent("提交", value: lab.status)
                 LabeledContent("系统回读", value: lab.readback.isEmpty ? "暂无" : lab.readback)
+                if !lab.backgroundFrame.isEmpty {
+                    LabeledContent("后台回读", value: lab.backgroundFrame)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(lab.backgroundFrame)
+                        .accessibilityIdentifier("lab.backgroundFrame")
+                }
                 if !lab.widgetStatus.isEmpty { LabeledContent("扩展回执", value: lab.widgetStatus) }
                 if let error = lab.issue { Text(error).font(.caption).foregroundStyle(palette.destructive) }
                 if lab.running {

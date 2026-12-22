@@ -117,6 +117,7 @@ final class ActivityCoordinator {
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
+    private var deliveries: [String: ActivityDelivery] = [:]
     private var submitted: [String: CodegActivityAttributes.ContentState] = [:]
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
@@ -177,6 +178,7 @@ final class ActivityCoordinator {
             lastSummaryPushAt[key] = nil
             lastPhase[key] = nil
             lastExpansion[key] = nil
+            deliveries.removeValue(forKey: key)?.cancel()
             submitted[key] = nil
             if let old = activities.removeValue(forKey: key) {
                 Task { await old.end(nil, dismissalPolicy: .immediate) }
@@ -224,6 +226,8 @@ final class ActivityCoordinator {
         for task in observation.values { task.cancel() }
         observation.removeAll()
         lastExpansion.removeAll()
+        for delivery in deliveries.values { delivery.cancel() }
+        deliveries.removeAll()
         submitted.removeAll()
         let tracked = activities
         activities.removeAll()
@@ -313,6 +317,8 @@ final class ActivityCoordinator {
         pendingSummaries.removeAll()
         for task in observation.values { task.cancel() }
         observation.removeAll()
+        for delivery in deliveries.values { delivery.cancel() }
+        deliveries.removeAll()
         submitted.removeAll()
         for task in deferredEndTasks.values { task.cancel() }
         deferredEndTasks.removeAll()
@@ -401,7 +407,13 @@ final class ActivityCoordinator {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.isDeviceLocked = false
-                await self?.syncFromServer()
+                guard let self else { return }
+                self.enqueue { [weak self] in
+                    guard let self, self.isLiveActivityEnabled else { return }
+                    for delivery in Array(self.deliveries.values) { await delivery.resume() }
+                }
+                await IslandLab.shared.resumeDelivery()
+                await self.syncFromServer()
             }
         })
         observers.append(center.addObserver(
@@ -443,6 +455,7 @@ final class ActivityCoordinator {
         if let active = activities[key], active.activityState == .dismissed || active.activityState == .ended {
             observation.removeValue(forKey: key)?.cancel()
             activities[key] = nil
+            deliveries.removeValue(forKey: key)?.cancel()
             submitted[key] = nil
             ClientLog.shared.record("activity", "detached expired instance")
         }
@@ -556,9 +569,10 @@ final class ActivityCoordinator {
             if alertConfig != nil { lastExpansion[key] = now }
 
             if CodegActivityState.isTerminal(enriched.state) {
-                if let activity = activities[key] {
+                if let delivery = deliveries[key] {
                     submitted[key] = content.state
-                    await publish(content, to: activity, alert: alertConfig)
+                    await delivery.submit(content, alert: alertConfig)
+                    guard generation == gen, deliveries[key] === delivery else { return }
                     deliveredViaLiveActivity = true
                     deferredEndTasks[key]?.cancel()
                     deferredEndTasks[key] = Task { @MainActor [weak self] in
@@ -566,15 +580,16 @@ final class ActivityCoordinator {
                         guard !Task.isCancelled, let self, self.generation == gen else { return }
                         guard let current = self.activities[key],
                               CodegActivityState.isTerminal(self.submitted[key]?.activityState ?? current.content.state.activityState) else { return }
+                        self.deliveries.removeValue(forKey: key)?.cancel()
                         self.submitted[key] = nil
                         self.activities.removeValue(forKey: key)
                         self.observation.removeValue(forKey: key)?.cancel()
                         await current.end(current.content, dismissalPolicy: .immediate)
                     }
                 }
-            } else if let activity = activities[key] {
+            } else if let delivery = deliveries[key] {
                 submitted[key] = content.state
-                await publish(content, to: activity, alert: alertConfig)
+                await delivery.submit(content, alert: alertConfig)
                 deliveredViaLiveActivity = true
                 guard generation == gen else { return }
             } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
@@ -593,6 +608,7 @@ final class ActivityCoordinator {
                         return
                     }
                     activities[key] = activity
+                    deliveries[key] = ActivityDelivery(activity, category: "activity")
                     submitted[key] = content.state
                     ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
                     observation[key] = Task { @MainActor in
@@ -610,6 +626,8 @@ final class ActivityCoordinator {
                 }
             }
         } else if let stale = activities.removeValue(forKey: key) {
+            deliveries.removeValue(forKey: key)?.cancel()
+            submitted[key] = nil
             observation.removeValue(forKey: key)?.cancel()
             deferredEndTasks.removeValue(forKey: key)?.cancel()
             Task { await stale.end(nil, dismissalPolicy: .immediate) }
@@ -660,32 +678,6 @@ final class ActivityCoordinator {
             return "\(heading) · \(CodegPlainText.cleanSummary(update.summaryText, maxChars: maxChars))"
         }
         return heading
-    }
-
-    private func publish(_ content: ActivityContent<CodegActivityAttributes.ContentState>,
-                         to activity: Activity<CodegActivityAttributes>, alert: AlertConfiguration?) async {
-        let expected = content.state
-        ClientLog.shared.record("activity", "submit revision=\(Int64(expected.updatedAt)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil)")
-        if let alert { await activity.update(content, alertConfiguration: alert) }
-        else { await activity.update(content) }
-        ClientLog.shared.record("activity", "returned revision=\(Int64(activity.content.state.updatedAt)) matches=\(activity.content.state == expected)")
-        activityLog.info("ActivityKit revision=\(expected.updatedAt) readback=\(activity.content.state.updatedAt) terminal=\(CodegActivityState.isTerminal(expected.activityState))")
-        let key = Self.activityKey(serverId: activity.attributes.serverId, sessionId: activity.attributes.sessionId)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, self.activities[key]?.id == activity.id,
-                  self.submitted[key] == expected else { return }
-            let observed = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
-            ClientLog.shared.record("activity", "check revision=\(Int64(observed.content.state.updatedAt)) matches=\(observed.content.state == expected)")
-            guard observed.content.state != expected, observed.content.state.updatedAt <= expected.updatedAt else { return }
-            self.enqueue { [weak self] in
-                guard let self, self.isLiveActivityEnabled, self.activities[key]?.id == observed.id,
-                      self.submitted[key] == expected, observed.content.state != expected,
-                      observed.content.state.updatedAt <= expected.updatedAt else { return }
-                self.activityLog.notice("Retry unconfirmed revision=\(expected.updatedAt)")
-                await observed.update(content)
-            }
-        }
     }
 
     private static func alertConfiguration(for update: ActivityUpdate) -> AlertConfiguration {
@@ -782,6 +774,7 @@ final class ActivityCoordinator {
 
     private func endMissing(_ key: String) async {
         known[key] = nil
+        deliveries.removeValue(forKey: key)?.cancel()
         submitted[key] = nil
         lastSummaryPushAt[key] = nil
         guard let activity = activities.removeValue(forKey: key) else { return }

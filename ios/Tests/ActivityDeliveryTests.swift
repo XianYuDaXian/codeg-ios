@@ -1,0 +1,72 @@
+import ActivityKit
+import XCTest
+@testable import Codeg
+
+@MainActor
+final class ActivityDeliveryTests: XCTestCase {
+    typealias Frame = ActivityContent<CodegActivityAttributes.ContentState>
+
+    private func frame(_ index: Int) -> Frame {
+        var state = IslandScript.demo.frame(index, start: Date(timeIntervalSince1970: 1), revision: 1)
+        state.updatedAt = Double(1000 + index)
+        return Frame(state: state, staleDate: nil)
+    }
+
+    func testBackgroundDropsCollapseToLastToolAndResumeWithoutServer() async {
+        var observed = frame(0).state
+        var sends: [Double] = []
+        var foreground = false
+        let delivery = ActivityDelivery(category: "test", read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+            if foreground { observed = content.state }
+        }
+        for index in 1...6 { await delivery.submit(frame(index), alert: nil) }
+        XCTAssertEqual(sends, [1001])
+        foreground = true
+        await delivery.resume()
+        XCTAssertEqual(observed, frame(6).state)
+        XCTAssertEqual(sends, [1001, 1006])
+        await delivery.resume()
+        XCTAssertEqual(sends.count, 2)
+    }
+
+    func testRetryConfirmsQuietFrameAndNeverRepeatsAlert() async throws {
+        var observed = frame(0).state
+        var alerts: [Bool] = []
+        let delivery = ActivityDelivery(category: "test", delays: [0.01, 0.02, 0.03], read: { observed }) { content, alert in
+            alerts.append(alert != nil)
+            if alerts.count == 3 { observed = content.state }
+        }
+        await delivery.submit(frame(1), alert: AlertConfiguration(title: "Test", body: "Test", sound: .default))
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(alerts, [true, false, false])
+        XCTAssertEqual(observed, frame(1).state)
+    }
+
+    func testTerminalTakesPriorityAndNewerObservedFrameIsNeverOverwritten() async {
+        var observed = frame(0).state
+        var sends: [Double] = []
+        let delivery = ActivityDelivery(category: "test", read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+        }
+        await delivery.submit(frame(1), alert: nil)
+        await delivery.submit(frame(2), alert: nil)
+        await delivery.submit(frame(8), alert: nil)
+        XCTAssertEqual(sends, [1001, 1008])
+        observed = frame(8).state
+        observed.updatedAt = 1100
+        await delivery.resume()
+        XCTAssertEqual(sends, [1001, 1008])
+    }
+
+    func testSwitchingSessionDiscardsSleepingRetry() async throws {
+        let observed = frame(0).state
+        var count = 0
+        let delivery = ActivityDelivery(category: "test", delays: [0.01], read: { observed }) { _, _ in count += 1 }
+        await delivery.submit(frame(1), alert: nil)
+        delivery.cancel()
+        await delivery.resume()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(count, 1)
+    }
+}

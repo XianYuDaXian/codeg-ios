@@ -1,0 +1,108 @@
+import ActivityKit
+import UIKit
+
+/// One latest-value mailbox per activity. Returning from update() is not an acknowledgement.
+@MainActor
+final class ActivityDelivery {
+    typealias State = CodegActivityAttributes.ContentState
+    typealias Frame = ActivityContent<State>
+    private let category: String
+    private let delays: [TimeInterval]
+    private let read: () -> State?
+    private let send: (Frame, AlertConfiguration?) async -> Void
+    private var pending: Frame?
+    private var pendingAlert: AlertConfiguration?
+    private var retry: Task<Void, Never>?
+    private var failures = 0
+    private var sending = false
+    private var cancelled = false
+
+    convenience init(_ activity: Activity<CodegActivityAttributes>, category: String) {
+        func current() -> Activity<CodegActivityAttributes>? {
+            let item = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
+            return item.activityState == .ended || item.activityState == .dismissed ? nil : item
+        }
+        self.init(category: category, read: { current()?.content.state }) { frame, alert in
+            await current()?.update(frame, alertConfiguration: alert)
+        }
+    }
+
+    init(category: String, delays: [TimeInterval] = [1.5, 4, 8, 15, 30], read: @escaping () -> State?,
+         send: @escaping (Frame, AlertConfiguration?) async -> Void) {
+        self.category = category
+        self.delays = delays
+        self.read = read
+        self.send = send
+    }
+
+    func submit(_ frame: Frame, alert: AlertConfiguration?) async {
+        guard !cancelled else { return }
+        let next = frame.state
+        let old = pending?.state
+        let urgent = next.activityState != CodegActivityState.running || old?.turnId != next.turnId ||
+            old?.startedAt != next.startedAt || old?.activityState != next.activityState
+        pending = frame
+        pendingAlert = alert
+        if urgent || old == read() { failures = 0 }
+        if !urgent, retry != nil, failures > 0 {
+            ClientLog.shared.record(category, "coalesced revision=\(Int64(next.updatedAt))")
+            return
+        }
+        await flush(reason: "submit")
+    }
+
+    func resume() async {
+        guard pending != nil, !cancelled else { return }
+        failures = 0
+        pendingAlert = nil
+        await flush(reason: "resume")
+    }
+
+    func cancel() {
+        cancelled = true
+        clear()
+    }
+
+    private func clear() {
+        retry?.cancel()
+        retry = nil
+        pending = nil
+        pendingAlert = nil
+        failures = 0
+    }
+
+    private func flush(reason: String) async {
+        guard !sending, !cancelled else { return }
+        retry?.cancel()
+        retry = nil
+        sending = true
+        defer { sending = false }
+        while let frame = pending, !cancelled {
+            let expected = frame.state
+            guard let observed = read(), observed != expected, observed.updatedAt <= expected.updatedAt else {
+                clear()
+                return
+            }
+            let alert = pendingAlert
+            pendingAlert = nil
+            let background = UIApplication.shared.applicationState == .background
+            ClientLog.shared.record(category, "\(reason) revision=\(Int64(expected.updatedAt)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil) background=\(background) attempt=\(failures + 1)")
+            await send(frame, alert)
+            guard !cancelled, pending?.state == expected else { continue }
+            guard let actual = read() else { clear(); return }
+            ClientLog.shared.record(category, "returned revision=\(Int64(actual.updatedAt)) matches=\(actual == expected)")
+            if actual == expected || actual.updatedAt > expected.updatedAt { clear(); return }
+            // Keep the last unconfirmed frame even after the bounded retry budget runs out.
+            guard failures < delays.count else { return }
+            let delay = delays[failures]
+            failures += 1
+            retry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                self.retry = nil
+                await self.flush(reason: "retry")
+            }
+            return
+        }
+    }
+}

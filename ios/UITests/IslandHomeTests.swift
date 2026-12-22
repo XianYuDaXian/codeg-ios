@@ -19,6 +19,8 @@ final class IslandHomeTests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
         let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let pill = home.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 37 / size.height))
+        // Step 2 is still inside the initial background grace period. Require a later frame.
+        sleep(21)
         for _ in 0..<3 {
             sleep(1)
             pill.tap()
@@ -31,6 +33,11 @@ final class IslandHomeTests: XCTestCase {
             return XCTFail("Compact activity did not open Codeg: \(app.debugDescription.prefix(5000))")
         }
         XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        let background = app.descendants(matching: .any).matching(identifier: "lab.backgroundFrame").firstMatch
+        guard background.waitForExistence(timeout: 4) else { return XCTFail(app.debugDescription) }
+        let label = background.label
+        print("Background ActivityKit readback: \(label)")
+        XCTAssertTrue((4...9).contains { label.hasPrefix("1.\($0)") }, app.debugDescription)
         stop.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         #else

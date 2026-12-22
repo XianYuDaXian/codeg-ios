@@ -66,7 +66,9 @@ final class IslandLab: ObservableObject {
     @Published private(set) var status = "未开始"
     @Published private(set) var issue: String?
     @Published private(set) var readback = ""
+    @Published private(set) var backgroundFrame = ""
     @Published private(set) var widgetStatus = ""
+    private var delivery: ActivityDelivery?
     private var lifecycle: Task<Void, Never>?
     private var probe: Task<Void, Never>?
     private var activity: Activity<CodegActivityAttributes>?
@@ -92,6 +94,7 @@ final class IslandLab: ObservableObject {
         issue = nil
         readback = ""
         widgetStatus = ""
+        backgroundFrame = ""
         started = Date()
         revision = 0
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { stop("系统未允许实时活动"); return }
@@ -100,6 +103,7 @@ final class IslandLab: ObservableObject {
             let active = try Activity.request(attributes: CodegActivityAttributes(sessionId: "island-lab", serverId: UUID().uuidString),
                                               content: ActivityContent(state: state, staleDate: nil, relevanceScore: 1), pushType: nil)
             activity = active
+            delivery = ActivityDelivery(active, category: "lab")
             running = true
             model.setLabActive(true)
             inspectActivity()
@@ -125,6 +129,9 @@ final class IslandLab: ObservableObject {
                     guard !Task.isCancelled, let self, self.activity?.id == active.id else { return }
                     let number = content.state.sessionTitle.split(separator: " ").first ?? ""
                     self.readback = "\(number) · \(content.state.compactPhase)"
+                    if UIApplication.shared.applicationState == .background {
+                        self.backgroundFrame = self.readback
+                    }
                     ClientLog.shared.record("lab", "contentUpdates frame=\(number) state=\(content.state.activityState)")
                 }
             }
@@ -164,7 +171,7 @@ final class IslandLab: ObservableObject {
     func replay() { play(current) }
 
     private func play(_ script: IslandScript, skipFirst: Bool = false) {
-        guard let activity else { return }
+        guard let delivery else { return }
         current = script
         playback?.cancel()
         revision += 1
@@ -181,8 +188,7 @@ final class IslandLab: ObservableObject {
                 if !skipFirst || index > 0 {
                     if alert { self.lastAlert = Date() }
                     let config: AlertConfiguration? = alert ? AlertConfiguration(title: "灵动岛测试", body: "测试阶段已切换", sound: .default) : nil
-                    await activity.update(ActivityContent(state: state, staleDate: nil, relevanceScore: 1), alertConfiguration: config)
-                    ClientLog.shared.record("lab", "returned version=\(version) step=\(index + 1) matches=\(activity.content.state == state)")
+                    await delivery.submit(ActivityContent(state: state, staleDate: nil, relevanceScore: 1), alert: config)
                 }
                 try? await Task.sleep(for: .seconds(step.seconds))
             }
@@ -190,6 +196,10 @@ final class IslandLab: ObservableObject {
             if self.watcher == nil { self.stop("本轮测试结束") }
             else { self.status = "第 \(version) 版已结束，等待文件变化" }
         }
+    }
+
+    func resumeDelivery() async {
+        await delivery?.resume()
     }
 
     func inspectActivity() {
@@ -204,6 +214,8 @@ final class IslandLab: ObservableObject {
 
     func stop(_ message: String = "已停止") {
         inspectActivity()
+        delivery?.cancel()
+        delivery = nil
         lifecycle?.cancel(); probe?.cancel()
         lifecycle = nil; probe = nil
         playback?.cancel(); watcher?.cancel(); observer?.cancel(); expiry?.cancel()
