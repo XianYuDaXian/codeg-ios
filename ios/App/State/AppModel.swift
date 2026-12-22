@@ -290,6 +290,7 @@ final class AppModel: ObservableObject {
     var speechError: String? { voiceUI.speechError }
 
     private let store = ServerStore()
+    let sessionPicture = SessionPicture()
     private let voice = VoiceController()
     private let keepAlive = BackgroundKeepAlive()
 
@@ -301,6 +302,7 @@ final class AppModel: ObservableObject {
     private var client: CodegClient? {
         didSet {
             abandonIslandVoice()
+            sessionPicture.reset()
             activeChatSession = nil
             observedAssistant = nil
             previousBusyPersonalBotIds.removeAll()
@@ -442,6 +444,7 @@ final class AppModel: ObservableObject {
             if target.stage == .starting {
                 self.keepAlive.setAudioSuspended(true)
                 target.stage = .recording
+                ClientLog.shared.record("voice", "island first PCM")
                 target.started = Date()
             }
             self.islandVoiceTarget = target
@@ -528,6 +531,7 @@ final class AppModel: ObservableObject {
         CodegLiveActivityActionBridge.onIslandAction = { [weak self] server, id, connection, action, request in
             guard let self, self.liveActivityEnabled else { return }
             if action == "clearError", self.islandVoiceTarget == nil {
+                self.sessionPicture.overlay(nil)
                 self.activity.updateVoiceOverlay(serverId: server, sessionId: id, voice: nil)
                 return
             }
@@ -612,6 +616,8 @@ final class AppModel: ObservableObject {
         }
         CodegLiveActivityActionBridge.onToggleVoice = { [weak self] serverId, sessionId, connectionId in
             guard let self, self.liveActivityEnabled, self.islandVoiceTarget == nil else { return }
+            ClientLog.shared.record("voice", "island tap pip=\(self.sessionPicture.active) foreground=\(UIApplication.shared.applicationState == .active)")
+            self.islandTimeout?.cancel()
             guard let session = self.islandSession(serverId, sessionId, connectionId), self.isSpeechInputAvailable,
                   !self.isRecording, !self.voiceUI.isStoppingSpeech, session.pendingPermission == nil,
                   session.pendingPlanApproval == nil, session.pendingQuestion?.questions.first?.isSecret != true,
@@ -632,6 +638,12 @@ final class AppModel: ObservableObject {
             }
             self.startSpeech(sessionId: sessionId, fromIsland: true)
             if !self.isRecording, let message = self.voiceUI.speechError { self.failIslandVoice(message) }
+            // Keep the user-initiated action alive until capture has started or failed.
+            for _ in 0..<25 {
+                guard self.islandVoiceTarget?.token == target.token, self.islandVoiceTarget?.stage == .starting,
+                      !Task.isCancelled else { break }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
         }
     }
 
@@ -662,6 +674,7 @@ final class AppModel: ObservableObject {
 
     private func showVoice(_ target: IslandVoiceSession, text: String, samples: [Int] = []) {
         let voice = IslandVoice(stage: target.stage, text: text, samples: samples, started: target.started, token: target.token)
+        sessionPicture.overlay(voice)
         activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, voice: voice)
     }
 
@@ -672,6 +685,12 @@ final class AppModel: ObservableObject {
         speechContext = nil
         target.stage = .error
         showVoice(target, text: String(message.prefix(80)))
+        islandTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled, let self, self.islandVoiceTarget == nil else { return }
+            self.sessionPicture.overlay(nil)
+            self.activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, voice: nil)
+        }
     }
 
     private func abandonIslandVoice() {
@@ -682,6 +701,7 @@ final class AppModel: ObservableObject {
 
     private func clearIslandVoice() {
         islandTimeout?.cancel()
+        sessionPicture.overlay(nil)
         if let target = islandVoiceTarget {
             activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, voice: nil)
         }
@@ -1414,6 +1434,7 @@ final class AppModel: ObservableObject {
             if signal.newTurn || (conversation == nil && session.conversationId != nil) {
                 self.activity.selectActivity(serverId: server.id, sessionId: signal.sessionId)
             }
+            self.sessionPicture.update(signal)
             self.activityUpdate(signal)
         }
         session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
@@ -1434,13 +1455,15 @@ final class AppModel: ObservableObject {
         }
         session.onStopped = { [weak self, weak session] in
             guard let self, let session, self.activeChatSession === session else { return }
+            self.abandonIslandVoice()
+            self.sessionPicture.reset()
             self.keepAlive.endTurn(reason: "session_stop")
         }
         if activeChatSession !== session {
             observedAssistant = nil
             keepAlive.endTurn(reason: "session_switched")
         }
-        if activeChatSession !== session { abandonIslandVoice() }
+        if activeChatSession !== session { abandonIslandVoice(); sessionPicture.reset() }
         activeChatSession = session
         return session
     }
@@ -1800,7 +1823,7 @@ final class AppModel: ObservableObject {
         // Keep the existing playback route alive through the WebSocket handshake until the first PCM frame.
         if !fromIsland { keepAlive.setAudioSuspended(true) }
         speechContext = (server.id, sessionId.flatMap(Int.init))
-        voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
+        voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId, fromIsland: fromIsland)
     }
 
     func stopSpeech() {

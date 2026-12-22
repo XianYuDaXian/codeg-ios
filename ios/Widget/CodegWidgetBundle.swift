@@ -27,20 +27,19 @@ struct CodegLiveActivityWidget: Widget {
                             .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     }
                     .foregroundStyle(.white)
-                    .padding(.leading, 5)
+                    .padding(.leading, 16)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    activityStatus(context).padding(.trailing, 5)
+                    activityStatus(context).padding(.trailing, 16)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
                             .font(.system(size: 14, weight: .semibold)).lineLimit(1).foregroundStyle(.white)
-                        IslandBody(state: state)
-                        expandedActionBar(context: context).layoutPriority(2)
+                        activityBody(context)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 10).padding(.bottom, 4)
                 }
             } compactLeading: {
                 ActivityAgentMark(state: state, size: 18)
@@ -49,7 +48,7 @@ struct CodegLiveActivityWidget: Widget {
             } minimal: {
                 ActivityAgentMark(state: state, size: 19)
             }
-            .contentMargins(.horizontal, 10, for: .expanded)
+            .contentMargins(.horizontal, 16, for: .expanded)
             .keylineTint(accentColor(for: state.activityState))
             .widgetURL(link(for: context))
         }
@@ -65,8 +64,7 @@ struct CodegLiveActivityWidget: Widget {
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 activityStatus(context).layoutPriority(1)
             }
-            IslandBody(state: state)
-            expandedActionBar(context: context)
+            activityBody(context)
         }
         .padding(.horizontal, 15).padding(.vertical, 12)
     }
@@ -77,11 +75,26 @@ struct CodegLiveActivityWidget: Widget {
             if isLive(state.activityState) {
                 Text(timerStartDate(state.startedAt > 0 ? state.startedAt : state.updatedAt), style: .timer)
                     .monospacedDigit().multilineTextAlignment(.trailing)
-                    .frame(width: 54).foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 44).foregroundStyle(.white.opacity(0.8))
             }
             PhaseBadge(state: state, compact: false)
         }
         .font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+    }
+
+    private func activityBody(_ context: ActivityViewContext<CodegActivityAttributes>) -> some View {
+        let state = context.state
+        let attrs = context.attributes
+        let normal = state.voice == nil && state.activityState != CodegActivityState.waiting &&
+            attrs.sessionId != "island-lab" && !attrs.sessionId.hasPrefix("pa:") &&
+            state.agentName != "个人助手" && state.agentName != "助手" && state.detail?.openInApp != true
+        let buttons: CGFloat? = normal ? (isLive(state.activityState) ? 148 : 176) : nil
+        return ZStack(alignment: .bottomTrailing) {
+            IslandBody(state: state, buttons: buttons.map { $0 + 6 })
+            expandedActionBar(context: context)
+                .frame(width: buttons).padding(.horizontal, 6)
+        }
+        .frame(height: 76)
     }
 
     @ViewBuilder
@@ -132,10 +145,10 @@ struct CodegLiveActivityWidget: Widget {
                 if live { stop(attrs, cid) }
             } else {
                 Spacer(minLength: 0)
-                microphone(attrs, cid, title: question ? "语音回答" : "语音").frame(width: question ? 112 : 82)
-                if live { stop(attrs, cid).frame(width: 82) }
+                microphone(attrs, cid, title: question ? "语音回答" : "语音").frame(width: question ? 112 : 70)
+                if live { stop(attrs, cid).frame(width: 70) }
                 else if let url = link(for: context) {
-                    Link(destination: url) { IslandPill("查看会话", "bubble.left.fill", .blue, solid: true).frame(width: 114) }
+                    Link(destination: url) { IslandPill("查看会话", "bubble.left.fill", .blue, solid: true).frame(width: 98) }
                 }
             }
         }
@@ -275,46 +288,66 @@ private struct PhaseBadge: View {
 
 private struct IslandBody: View {
     let state: CodegActivityAttributes.ContentState
+    let buttons: CGFloat?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if let voice = state.voice, voice.stage == .recording {
-                HStack(spacing: 8) {
-                    HStack(spacing: 3) {
-                        let bars = Array(repeating: 0, count: max(0, 30 - voice.samples.count)) + Array(voice.samples.suffix(30))
-                        ForEach(0..<30, id: \.self) { index in
-                            Capsule().fill(Color.red.opacity(bars[index] == 0 ? 0.32 : 0.95))
-                                .frame(width: 3, height: CGFloat(2 + bars[index]))
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.35), value: voice.samples).accessibilityHidden(true)
-                    if let start = voice.started {
-                        Text(start, style: .timer).monospacedDigit().foregroundStyle(.white.opacity(0.75))
-                    }
-                }.frame(height: 18)
-                faded(state.displayText, lines: 1)
-            } else if state.voice == nil, let detail = state.detail, let file = detail.tool {
-                if let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
-                    HStack(spacing: 8) {
+        let fontSize = min(14, state.labStyle?.font ?? 13)
+        let detail = state.voice == nil ? state.detail : nil
+        let file = detail?.tool
+        let voice = state.voice
+        let recording = voice?.stage == .recording
+        let header = file != nil || recording
+        let raw = file == nil ? state.displayText : state.summaryText
+        GeometryReader { geo in
+            let lines = recording
+                ? [IslandTextFlow.recordingLine(raw, width: geo.size.width, fontSize: fontSize)]
+                : IslandTextFlow.lines(raw, width: geo.size.width, fontSize: fontSize,
+                                       fullRows: header ? 1 : 2, buttons: buttons)
+            VStack(alignment: .leading, spacing: 0) {
+                if recording, let voice {
+                    waveform(voice).frame(height: 18)
+                } else if let file {
+                    HStack(spacing: 7) {
                         Text(verbatim: file).lineLimit(1).truncationMode(.middle)
-                        Text("+\(plus)").foregroundStyle(.green).layoutPriority(1)
-                        Text("−\(minus)").foregroundStyle(.red).layoutPriority(1)
-                    }.monospacedDigit()
-                } else {
-                    faded(file, lines: state.summaryText.isEmpty ? 2 : 1)
+                        if let plus = detail?.additions, let minus = detail?.deletions, plus + minus > 0 {
+                            Text("+\(plus)").foregroundStyle(.green).layoutPriority(1)
+                            Text("−\(minus)").foregroundStyle(.red).layoutPriority(1)
+                        }
+                    }.monospacedDigit().frame(height: 18)
                 }
-                if !state.summaryText.isEmpty { faded(state.summaryText, lines: 1).opacity(0.72) }
-            } else { faded(state.displayText, lines: 2) }
+                ForEach(lines.indices, id: \.self) { index in
+                    let line = lines[index]
+                    Text(verbatim: line.text)
+                        .lineLimit(1).minimumScaleFactor(0.94)
+                        .frame(width: line.width, height: 18, alignment: .leading)
+                        .foregroundStyle(.white.opacity(file == nil ? 0.94 : 0.76))
+                        .mask {
+                            if line.fade {
+                                LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.78),
+                                                       .init(color: .clear, location: 1)], startPoint: recording ? .trailing : .leading, endPoint: recording ? .leading : .trailing)
+                            } else { Color.white }
+                        }
+                        .padding(.top, index == (header ? 1 : 2) ? 3 : 0)
+                }
+            }
+            .font(.system(size: fontSize))
+            .foregroundStyle(.white)
         }
-        .font(.system(size: state.labStyle?.font ?? 13)).foregroundStyle(.white.opacity(0.94))
-        .frame(maxWidth: .infinity, minHeight: 37, alignment: .topLeading)
     }
 
-    private func faded(_ text: String, lines: Int) -> some View {
-        Text(verbatim: text).lineLimit(lines, reservesSpace: true)
-            .truncationMode(state.voice?.stage == .recording ? .head : .tail)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .mask(LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.91),
-                                         .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
+    private func waveform(_ voice: IslandVoice) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                let bars = Array(repeating: 0, count: max(0, 30 - voice.samples.count)) + Array(voice.samples.suffix(30))
+                ForEach(0..<30, id: \.self) { index in
+                    Capsule().fill(Color.red.opacity(bars[index] == 0 ? 0.32 : 0.95))
+                        .frame(width: 3, height: CGFloat(2 + bars[index]))
+                }
+            }
+            .animation(.easeInOut(duration: 0.35), value: voice.samples).accessibilityHidden(true)
+            if let start = voice.started {
+                Text(start, style: .timer).monospacedDigit().foregroundStyle(.white.opacity(0.75))
+            }
+        }
     }
 }

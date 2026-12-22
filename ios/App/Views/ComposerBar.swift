@@ -263,6 +263,7 @@ struct ComposerBar: View {
                 )
             }
 
+            SessionPicturePanel(picture: model.sessionPicture)
             if !layout.hideSecondaryRows { parameterStrip }
 
             if voiceUI.isRecording {
@@ -533,6 +534,14 @@ struct ComposerBar: View {
                 .buttonStyle(CodegButtonStyle())
                 .disabled(!session.isDraft)
                 .accessibilityLabel(session.isDraft ? "选择工作区文件夹" : "当前工作区文件夹")
+
+                if session.conversationId != nil {
+                    Button { model.sessionPicture.toggle() } label: {
+                        parameterChip(icon: "pip.enter", text: "画中画", accent: false)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel("切换会话画中画")
+                }
 
                 if let thinking = activeThinkingLabel, !thinking.isEmpty {
                     Menu {

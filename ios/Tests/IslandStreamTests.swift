@@ -1,4 +1,6 @@
 import XCTest
+import UIKit
+import CoreMedia
 @testable import Codeg
 
 final class IslandStreamTests: XCTestCase {
@@ -27,5 +29,61 @@ final class IslandStreamTests: XCTestCase {
         let raw = "之前的输出\n读取配置\n核对版本\n执行测试\n验证结果"
         XCTAssertEqual(ActivityPreview.latestLine(raw, limit: 100), "读取配置 核对版本 执行测试 验证结果")
         XCTAssertEqual(ActivityPreview.latestLine(raw, limit: 4), "验证结果")
+    }
+    @MainActor
+    func testIslandWrapsBelowFullWidthWithoutCoveringButtons() throws {
+        for width in [CGFloat(266), 304, 350, 390] {
+            for buttons in [CGFloat(148), 176, 186] {
+                let lines = IslandTextFlow.lines(String(repeating: "连", count: 140),
+                    width: width, fontSize: 13, fullRows: 2, buttons: buttons)
+                XCTAssertEqual(lines.count, 4)
+                for (i, line) in lines.enumerated() {
+                    XCTAssertEqual(line.fade, i == 3)
+                    let actual = (line.text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 13)]).width
+                    XCTAssertLessThanOrEqual(actual, i < 2 ? width : width - buttons - 8)
+                }
+                let exact = lines.map(\.text).joined()
+                let fitting = IslandTextFlow.lines(exact, width: width, fontSize: 13, fullRows: 2, buttons: buttons)
+                XCTAssertEqual(fitting.map(\.text).joined(), exact)
+                XCTAssertFalse(fitting.contains(where: \.fade))
+            }
+        }
+    }
+
+    @MainActor
+    func testIslandFullButtonRowAndEmoji() {
+        let lines = IslandTextFlow.lines("工作中👨‍👩‍👧‍👦", width: 290, fontSize: 13, fullRows: 2, buttons: nil)
+        XCTAssertEqual(lines.first?.text, "工作中👨‍👩‍👧‍👦")
+        XCTAssertEqual(lines.first?.fade, false)
+        let long = IslandTextFlow.lines(String(repeating: "权限确认", count: 40), width: 290, fontSize: 13, fullRows: 2, buttons: nil)
+        XCTAssertEqual(long.count, 2)
+        XCTAssertEqual(long.last?.fade, true)
+    }
+
+    @MainActor
+    func testPictureRendersProgressAndHidesApprovalText() throws {
+        var signal = ActivitySignal(sessionId: "21", turnId: "4", state: CodegActivityState.running,
+                                    sessionTitle: "测试", agentName: "Codex", phaseLabel: "正在思考",
+                                    summaryText: "核对输出")
+        let frame = SessionPictureFrame(signal)
+        XCTAssertEqual(frame.body, signal.summaryText)
+        let sample = try XCTUnwrap(frame.sample())
+        XCTAssertTrue(CMSampleBufferIsValid(sample))
+        let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(sample))
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        XCTAssertEqual(size.width, 640)
+        XCTAssertEqual(size.height, 320)
+        signal.state = CodegActivityState.waiting
+        signal.summaryText = "不要展示审批内容"
+        XCTAssertFalse(SessionPictureFrame(signal).body.contains(signal.summaryText))
+    }
+
+    @MainActor
+    func testRecordingShowsLatestWords() {
+        let text = String(repeating: "很长的语音", count: 20) + "最新内容"
+        let line = IslandTextFlow.recordingLine(text, width: 266, fontSize: 13)
+        XCTAssertTrue(line.text.hasSuffix("最新内容"))
+        XCTAssertTrue(line.fade)
+        XCTAssertFalse(IslandTextFlow.recordingLine("短句", width: 266, fontSize: 13).fade)
     }
 }

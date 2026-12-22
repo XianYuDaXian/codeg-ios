@@ -702,8 +702,13 @@ final class ActivityCoordinator {
             let observed = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
             ClientLog.shared.record("activity", "check revision=\(Int64(observed.content.state.updatedAt)) matches=\(observed.content.state == expected)")
             guard observed.content.state != expected, observed.content.state.updatedAt <= expected.updatedAt else { return }
-            self.activityLog.notice("Retry unconfirmed revision=\(expected.updatedAt)")
-            await observed.update(content)
+            self.enqueue { [weak self] in
+                guard let self, self.isLiveActivityEnabled, self.activities[key]?.id == observed.id,
+                      self.submitted[key] == expected, observed.content.state != expected,
+                      observed.content.state.updatedAt <= expected.updatedAt else { return }
+                self.activityLog.notice("Retry unconfirmed revision=\(expected.updatedAt)")
+                await observed.update(content)
+            }
         }
     }
 

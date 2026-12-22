@@ -112,6 +112,7 @@ final class AudioEngine {
     }
 
     private var meter = IslandMeter()
+    private var earlyStop: Task<Data?, Never>?
     private var captureWatchdog: Task<Void, Never>?
 
     private func startSpeech(id: String, serverId: String, payload: [String: Any]) {
@@ -147,8 +148,9 @@ final class AudioEngine {
         let socket = SpeechSocket(url: targetURL, token: socketToken)
         bind(socket, generation: generation)
         socket.open()
+        let fromIsland = AudioProtocol.payloadBool(payload, "fromIsland")
         Task { [weak self] in
-            await self?.connectSpeech(socket, generation: generation, epoch: startedEpoch, id: id)
+            await self?.connectSpeech(socket, generation: generation, epoch: startedEpoch, fromIsland: fromIsland)
         }
     }
 
@@ -205,6 +207,7 @@ final class AudioEngine {
     }
 
     private func resetReplay() {
+        earlyStop = nil
         captureWatchdog?.cancel()
         captureWatchdog = nil
         recovery?.cancel()
@@ -214,55 +217,85 @@ final class AudioEngine {
         replay = SpeechReplay()
     }
 
-    private func connectSpeech(_ socket: SpeechSocket, generation: Int, epoch startedEpoch: Int, id: String) async {
+    private func connectSpeech(_ socket: SpeechSocket, generation: Int, epoch startedEpoch: Int, fromIsland: Bool) async {
         let allowed = await graph.requestRecordPermission()
         guard current(generation, startedEpoch) else { return }
         guard allowed else {
             failSpeech("麦克风权限被拒绝", generation: generation, code: "microphone_denied")
             return
         }
+        var stage = "audio_session"
         do {
             try await graph.activateAsync()
+            guard current(generation, startedEpoch) else { return }
+            if fromIsland {
+                stage = "capture"
+                try await beginCapture(generation, startedEpoch)
+                guard current(generation, startedEpoch) else { return }
+            }
+            stage = "speech_socket"
             try await socket.waitCreated()
             guard current(generation, startedEpoch) else { return }
             try await socket.send(AudioProtocol.sessionUpdateObject(sessionType: socket.createdSessionType))
             try await socket.waitUpdated()
             guard current(generation, startedEpoch) else { return }
-            acceptAudio = true
-            try await graph.startCaptureAsync()
-            guard current(generation, startedEpoch) else { return }
-            speechPhase = .streaming
-            meter = IslandMeter()
-            captureWatchdog = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard !Task.isCancelled, let self, self.current(generation, startedEpoch),
-                      self.speechPhase == .streaming, self.meter.samples.isEmpty else { return }
-                self.failSpeech("未收到麦克风音频，请在会话中重试", generation: generation)
+            if !fromIsland {
+                stage = "capture"
+                try await beginCapture(generation, startedEpoch)
+                guard current(generation, startedEpoch) else { return }
             }
+            speechPhase = .streaming
+            ClientLog.shared.record("voice", "speech socket ready")
+            for chunk in replay.chunks { sendAudio(chunk) }
             drainAudio()
+            if earlyStop != nil { stopSpeech() }
         } catch {
+            guard current(generation, startedEpoch) else { return }
+            ClientLog.shared.record("voice", "startup failed stage=\(stage) code=\((error as NSError).code)")
             let message = (error as NSError).code == 561145187
                 ? "系统未允许后台录音，请点按“打开录音”后重试" : error.localizedDescription
             failSpeech(message, generation: generation, code: "speech_failed")
         }
     }
 
-    private func drainAudio() {
-        guard acceptAudio else {
-            _ = pendingAudio.drain()
-            return
+    private func beginCapture(_ generation: Int, _ startedEpoch: Int) async throws {
+        _ = pendingAudio.drain()
+        meter = IslandMeter()
+        acceptAudio = true
+        try await graph.startCaptureAsync()
+        guard current(generation, startedEpoch) else { return }
+        ClientLog.shared.record("voice", "capture started")
+        captureWatchdog = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self, self.current(generation, startedEpoch),
+                  self.acceptAudio, self.meter.samples.isEmpty else { return }
+            self.failSpeech("未收到麦克风音频，请在会话中重试", generation: generation)
         }
-        for chunk in pendingAudio.drain() {
+    }
+
+    private func drainAudio() {
+        for chunk in pendingAudio.drain() where acceptAudio {
             enqueueAudio(chunk)
         }
     }
 
     private func enqueueAudio(_ data: Data) {
-        if speechPhase == .streaming, let samples = meter.consume(data), let speechID {
+        if speechPhase != .finishing, let samples = meter.consume(data), let speechID {
             captureWatchdog?.cancel()
             host?.noteMeter(samples, requestId: speechID)
         }
+        // Reuse the bounded reconnect buffer until the speech server accepts audio.
         replay.append(data)
+        if speechPhase == .connecting {
+            if !replay.complete || replay.chunks.count > 210 {
+                failSpeech("语音服务连接超时，请重试", generation: speechGen)
+            }
+            return
+        }
+        sendAudio(data)
+    }
+
+    private func sendAudio(_ data: Data) {
         guard recovery == nil, let socket else { return }
         let generation = speechGen
         let previous = audioQueue
@@ -280,7 +313,10 @@ final class AudioEngine {
     private func stopSpeech() {
         guard speechID != nil else { return }
         if speechPhase == .connecting {
-            finishSpeech(text: "", generation: speechGen)
+            if acceptAudio {
+                // Stop the hardware now. Commit the captured prefix after session.updated.
+                if earlyStop == nil { earlyStop = Task { [graph] in await graph.stopCaptureAsync() } }
+            } else { finishSpeech(text: "", generation: speechGen) }
             return
         }
         guard speechPhase == .streaming else { return }
@@ -289,7 +325,9 @@ final class AudioEngine {
         let generation = speechGen
         Task { [weak self] in
             guard let self else { return }
-            let tail = await self.graph.stopCaptureAsync()
+            let tail: Data?
+            if let earlyStop = self.earlyStop { tail = await earlyStop.value }
+            else { tail = await self.graph.stopCaptureAsync() }
             guard self.speechGen == generation, !self.finalSent else { return }
             self.drainAudio()
             self.acceptAudio = false
@@ -346,6 +384,7 @@ final class AudioEngine {
     private func finishSpeech(text: String, generation: Int) {
         guard speechGen == generation, !finalSent else { return }
         finalSent = true
+        _ = pendingAudio.drain()
         let id = speechID ?? ""
         speechPhase = .idle
         commitTask?.cancel()
@@ -364,6 +403,7 @@ final class AudioEngine {
         if let generation, generation != speechGen { return }
         guard speechPhase != .idle || socket != nil else { return }
         let id = speechID ?? ""
+        _ = pendingAudio.drain()
         speechPhase = .idle
         finalSent = true
         commitTask?.cancel()

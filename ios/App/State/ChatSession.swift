@@ -225,7 +225,8 @@ final class ChatSession: ObservableObject {
     private var hasOpened = false
     private var pendingTextChunks: [(text: String, thinking: Bool)] = []
     private var textFlushTask: Task<Void, Never>?
-    private var lastTextActivityAt = Date.distantPast
+    private var trailingActivity: Task<Void, Never>?
+    private var lastTextActivityAt: TimeInterval = -.infinity
     private var lastTextActivityThinking: Bool?
     private var connecting = false
     private var ownerRetries = ChatRetryBudget()
@@ -1682,7 +1683,7 @@ final class ChatSession: ObservableObject {
         consumedFeedbackIds.removeAll()
         isPrompting = false
         clearPendingText()
-        lastTextActivityAt = .distantPast
+        lastTextActivityAt = -.infinity
         lastTextActivityThinking = nil
         liveBlocks = []
         activityCommand = nil
@@ -1717,7 +1718,7 @@ final class ChatSession: ObservableObject {
         consumedFeedbackIds.removeAll()
         lastAppliedSeq = snapshot.eventSeq
         clearPendingText()
-        lastTextActivityAt = .distantPast
+        lastTextActivityAt = -.infinity
         lastTextActivityThinking = nil
         liveBlocks = snapshot.liveBlocks
         activityCommand = ActivityPreview.command(in: liveBlocks)
@@ -2244,7 +2245,7 @@ final class ChatSession: ObservableObject {
         for block in liveBlocks.reversed() {
             switch block.kind {
             case .text(let text), .thinking(let text):
-                let line = ActivityPreview.latestLine(text, limit: 72)
+                let line = ActivityPreview.latestLine(text, limit: 140)
                 if !line.isEmpty { return line }
             default: continue
             }
@@ -2635,18 +2636,33 @@ final class ChatSession: ObservableObject {
     }
 
     private func clearPendingText() {
+        cancelTrailingActivity()
         textFlushTask?.cancel()
         textFlushTask = nil
         pendingTextChunks.removeAll()
     }
 
+    private func cancelTrailingActivity() {
+        trailingActivity?.cancel()
+        trailingActivity = nil
+    }
+
     private func emitTextActivity(thinking: Bool) {
-        let now = Date()
-        if lastTextActivityThinking != thinking {
-            lastTextActivityThinking = thinking
-            lastTextActivityAt = .distantPast
+        guard !stopped, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let remaining = 1 - (now - lastTextActivityAt)
+        if lastTextActivityThinking == thinking, remaining > 0 {
+            guard trailingActivity == nil else { return }
+            trailingActivity = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(remaining))
+                guard !Task.isCancelled, let self else { return }
+                self.trailingActivity = nil
+                guard self.isPrompting else { return }
+                self.emitTextActivity(thinking: thinking)
+            }
+            return
         }
-        guard now.timeIntervalSince(lastTextActivityAt) >= 1.0 else { return }
+        lastTextActivityThinking = thinking
         lastTextActivityAt = now
         flushPendingText()
         emitActivity(
@@ -2769,6 +2785,8 @@ final class ChatSession: ObservableObject {
         pendingDenyOptionId: String? = nil,
         forceRefresh: Bool = false
     ) {
+        // A pending excerpt belongs to the previous phase, never to a tool, approval or completion.
+        cancelTrailingActivity()
         let session = conversationId.map(String.init) ?? agentSessionId ?? connectionIdValue ?? "0"
         let turn = turnId ?? "turn-\(turnEpoch)"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
