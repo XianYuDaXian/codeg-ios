@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import SwiftUI
+import os
 
 struct SessionPictureFrame: Equatable {
     var title: String
@@ -93,7 +94,8 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
     private var controller: AVPictureInPictureController?
     private weak var layer: AVSampleBufferDisplayLayer?
     private var startup: Task<Void, Never>?
-    private var paused = false
+    // AVKit may query playback synchronously outside the main actor.
+    private nonisolated let paused = OSAllocatedUnfairLock(initialState: false)
 
     func update(_ signal: ActivitySignal) {
         let next = SessionPictureFrame(signal)
@@ -164,7 +166,7 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
     }
 
     private func render() {
-        guard showing, !paused, let layer else { return }
+        guard showing, !paused.withLock({ $0 }), let layer else { return }
         if layer.status == .failed || layer.requiresFlushToResumeDecoding { layer.flush() }
         var current = frame
         if let voice {
@@ -192,7 +194,7 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
         layer = nil
         showing = false
         active = false
-        paused = false
+        paused.withLock { $0 = false }
     }
 
     private func fail(_ message: String, code: Int) {
@@ -201,36 +203,54 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
         issue = message
     }
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ pip: AVPictureInPictureController) {
-        guard controller === pip else { return }
-        active = true
-        render()
-        ClientLog.shared.record("pip", "started")
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pip: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            guard let self, self.controller === pip else { return }
+            self.active = true
+            self.render()
+            ClientLog.shared.record("pip", "started")
+        }
     }
 
-    func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
-        guard controller === pip else { return }
-        ClientLog.shared.record("pip", "stopped")
-        stop()
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            guard let self, self.controller === pip else { return }
+            ClientLog.shared.record("pip", "stopped")
+            self.stop()
+        }
     }
 
-    func pictureInPictureController(_ pip: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        guard controller === pip else { return }
-        fail("系统未能启动画中画，请稍后重试", code: (error as NSError).code)
+    nonisolated func pictureInPictureController(_ pip: AVPictureInPictureController,
+                                               failedToStartPictureInPictureWithError error: Error) {
+        let code = (error as NSError).code
+        Task { @MainActor [weak self] in
+            guard let self, self.controller === pip else { return }
+            self.fail("系统未能启动画中画，请稍后重试", code: code)
+        }
     }
 
-    func pictureInPictureController(_ pip: AVPictureInPictureController, setPlaying playing: Bool) {
-        paused = !playing
-        if playing { render() }
-        pip.invalidatePlaybackState()
+    nonisolated func pictureInPictureController(_ pip: AVPictureInPictureController, setPlaying playing: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.controller === pip else { return }
+            self.paused.withLock { $0 = !playing }
+            if playing { self.render() }
+            pip.invalidatePlaybackState()
+        }
     }
-    func pictureInPictureControllerTimeRangeForPlayback(_ pip: AVPictureInPictureController) -> CMTimeRange {
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pip: AVPictureInPictureController) -> CMTimeRange {
         CMTimeRange(start: .zero, duration: .positiveInfinity)
     }
-    func pictureInPictureControllerIsPlaybackPaused(_ pip: AVPictureInPictureController) -> Bool { paused }
-    func pictureInPictureController(_ pip: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-    func pictureInPictureController(_ pip: AVPictureInPictureController, skipByInterval interval: CMTime,
-                                    completionHandler: @escaping () -> Void) { completionHandler() }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pip: AVPictureInPictureController) -> Bool {
+        paused.withLock { $0 }
+    }
+
+    nonisolated func pictureInPictureController(_ pip: AVPictureInPictureController,
+                                               didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ pip: AVPictureInPictureController, skipByInterval interval: CMTime,
+                                               completion: @escaping () -> Void) { completion() }
 }
 
 private struct PictureSource: UIViewRepresentable {
