@@ -214,7 +214,7 @@ struct CodegLiveActivityWidget: Widget {
         .padding(.horizontal, 3)
     }
 
-    private func shortAgentLabel    private func shortAgentLabel(_ raw: String) -> String {
+    private func shortAgentLabel(_ raw: String) -> String {
         let trimmed = CodegActivityAttributes.badgeName(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let lower = trimmed.lowercased()
