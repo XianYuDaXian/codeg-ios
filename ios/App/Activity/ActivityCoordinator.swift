@@ -122,6 +122,7 @@ final class ActivityCoordinator {
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
+    private var voicePreviews: [String: String] = [:]
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
     private var deduplicator = ActivityNotificationDeduplicator()
@@ -346,13 +347,11 @@ final class ActivityCoordinator {
             guard let activity = self.activities[key] else { return }
             var next = activity.content.state
             next.isRecordingVoice = isRecording
-            if isRecording {
-                next.phaseLabel = "正在后台语音输入…"
-                let cleaned = CodegPlainText.cleanSummary(transcript, maxChars: 132)
-                if !cleaned.isEmpty {
-                    next.summaryText = cleaned
-                }
-            }
+            next.updatedAt = Date().timeIntervalSince1970 * 1000
+            let preview = String(transcript.suffix(120))
+            self.voicePreviews[key] = isRecording ? preview : nil
+            next.phaseLabel = isRecording ? "语音输入" : "录音结束"
+            next.summaryText = preview.isEmpty ? (isRecording ? "正在聆听…" : "录音结束") : preview
             let content = ActivityContent(state: next, staleDate: Self.freshStaleDate(Int64(Date().timeIntervalSince1970 * 1000)))
             await activity.update(content)
         }
@@ -534,6 +533,10 @@ final class ActivityCoordinator {
             pendingRequestId: enriched.pendingRequestId
         )
 
+        if let preview = voicePreviews[key] {
+            enriched.isRecordingVoice = true
+            enriched.summaryText = preview.isEmpty ? "正在聆听…" : preview
+        }
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
         let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
@@ -572,7 +575,8 @@ final class ActivityCoordinator {
                                              newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
                                              elapsed: elapsed)
             // Avoid double alert chime when a system notification will be posted for the same event.
-            let alertConfig = (preliminaryRoute != .systemNotification && progressAlert) ? Self.alertConfiguration(for: enriched) : nil
+            let needsAction = wantsAlert && enriched.state == CodegActivityState.waiting && !isAppForeground && !locked
+            let alertConfig = (preliminaryRoute != .systemNotification && (progressAlert || needsAction)) ? Self.alertConfiguration(for: enriched) : nil
             if alertConfig != nil { lastExpansion[key] = now }
 
             if CodegActivityState.isTerminal(enriched.state) {
@@ -1090,6 +1094,13 @@ final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegat
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        if let reply = response as? UNTextInputNotificationResponse, response.actionIdentifier == IslandReply.action {
+            let info = response.notification.request.content.userInfo
+            guard let server = info["serverId"] as? String, let session = info["sessionId"] as? String,
+                  let connection = info["connectionId"] as? String, let question = info["questionId"] as? String else { return }
+            await IslandReply.receive(server, session, connection, question, reply.userText, response.notification.date)
+            return
+        }
         guard let url = Self.destination(response.notification.request.content.userInfo) else { return }
         await MainActor.run { receive(url) }
     }
@@ -1099,6 +1110,7 @@ final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegat
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         _ = center
+        if notification.request.content.categoryIdentifier == IslandReply.category { return [.banner] }
         // Foreground alerts use the in-app banner; suppress duplicate system banners while active.
         let isActive = await MainActor.run {
             UIApplication.shared.applicationState == .active

@@ -9,7 +9,7 @@ final class ActivityPreviewTests: XCTestCase {
         let reply = ActivityRefreshPhase(state: "running", label: "正在回复", command: nil)
         let done = ActivityRefreshPhase(state: "completed", label: "回复已完成", command: nil)
         XCTAssertEqual(thinking.delay(after: nil, elapsed: 0, newTurn: false), 0)
-        XCTAssertEqual(thinking.delay(after: thinking, elapsed: 1, newTurn: false), 4)
+        XCTAssertEqual(thinking.delay(after: thinking, elapsed: 0.25, newTurn: false), 0.75)
         XCTAssertEqual(thinking.delay(after: thinking, elapsed: 5, newTurn: false), 0)
         XCTAssertEqual(tool.delay(after: thinking, elapsed: 0, newTurn: false), 0)
         XCTAssertEqual(reply.delay(after: tool, elapsed: 0, newTurn: false), 0)

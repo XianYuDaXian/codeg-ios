@@ -85,7 +85,7 @@ struct QuestionCard: View {
                 .font(CodegTheme.body)
                 .foregroundStyle(CodegTheme.text)
                 .fixedSize(horizontal: false, vertical: true)
-            ChipWrap(spacing: CodegTheme.s8) {
+            VStack(alignment: .leading, spacing: CodegTheme.s8) {
                 ForEach(Array(spec.options.enumerated()), id: \.offset) { _, option in
                     chip(spec, label: option.label, description: option.description)
                 }
@@ -116,13 +116,15 @@ struct QuestionCard: View {
                 if let description, !description.isEmpty {
                     Text(description)
                         .font(CodegTheme.caption)
-                        .lineLimit(2)
                 }
             }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 9)
             .foregroundStyle(selected ? Color.white : CodegTheme.text)
             .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(selected ? CodegTheme.accent : CodegTheme.muted, in: Capsule())
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(selected ? CodegTheme.accent : CodegTheme.muted, in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(CodegButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])

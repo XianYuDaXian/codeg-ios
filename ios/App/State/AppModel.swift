@@ -316,6 +316,8 @@ final class AppModel: ObservableObject {
     private weak var activeChatSession: ChatSession?
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
+    private var speechContext: (server: UUID, conversation: Int?)?
+    private var islandQuestionId: String?
     private var islandVoiceTarget: (serverId: String, sessionId: String, connectionId: String)?
 
     var apiClient: CodegClient? { client }
@@ -442,6 +444,10 @@ final class AppModel: ObservableObject {
         voice.onFinal = { [weak self] text in
             guard let self else { return }
             let islandTarget = self.islandVoiceTarget
+            let question = self.islandQuestionId ?? ""
+            let context = self.speechContext
+            self.islandQuestionId = nil
+            self.speechContext = nil
             self.islandVoiceTarget = nil
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
@@ -459,7 +465,7 @@ final class AppModel: ObservableObject {
             }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            if self.isSpeechPolishEnabled, let client = self.client {
+            if self.isSpeechPolishEnabled, context?.server == self.activeServerId, let client = self.client {
                 let revision = self.voiceUI.speechFinalRevisionToken
                 self.voiceUI.isPolishingSpeech = true
                 self.voiceUI.polishedSpeechCandidate = nil
@@ -468,7 +474,7 @@ final class AppModel: ObservableObject {
                         if self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
                     }
                     var finalText = trimmed
-                    if let resp = try? await client.polishSpeech(text: trimmed),
+                    if let resp = try? await client.polishSpeech(text: trimmed, conversationId: context?.conversation),
                        resp.polished,
                        !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finalText = resp.text
@@ -479,12 +485,12 @@ final class AppModel: ObservableObject {
                         }
                     }
                     if let target = islandTarget {
-                        await self?.dispatchIslandVoiceText(finalText, target: target)
+                        await self?.dispatchIslandVoiceText(finalText, target: target, question: question)
                     }
                 }
             } else if let target = islandTarget {
                 Task { @MainActor [weak self] in
-                    await self?.dispatchIslandVoiceText(trimmed, target: target)
+                    await self?.dispatchIslandVoiceText(trimmed, target: target, question: question)
                 }
             }
         }
@@ -499,6 +505,7 @@ final class AppModel: ObservableObject {
         }
         voice.onError = { [weak self] message in
             guard let self else { return }
+            self.clearIslandVoice()
             self.voiceUI.speechError = message
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
@@ -511,9 +518,28 @@ final class AppModel: ObservableObject {
     }
 
     private func registerLiveActivityIntents() {
+        CodegLiveActivityActionBridge.onCompose = { [weak self] server, id, connection, question in
+            guard let self, let session = self.islandSession(server, id, connection) else {
+                await IslandReply.present(server, id, connection, question, title: "Codeg · 会话未连接",
+                                          body: "请打开原会话重新连接。", interactive: false)
+                return
+            }
+            let pending = session.pendingQuestion
+            let canReply = question.isEmpty ? pending == nil && session.pendingPlanApproval == nil :
+                pending?.questionId == question && pending?.questions.count == 1 && pending?.questions.first?.isSecret != true
+            let title = session.title ?? "Codeg"
+            await IslandReply.present(server, id, connection, question, title: title,
+                                      body: canReply ? "长按通知，选择“回复”输入并发送。" : "请在原会话中处理此请求。",
+                                      interactive: canReply)
+        }
+        IslandReply.send = { [weak self] server, id, connection, question, text in
+            guard let self else { return false }
+            return await self.sendIslandText(text, server, id, connection, question)
+        }
         CodegLiveActivityActionBridge.onRespondPermission = { [weak self] serverId, connectionId, requestId, optionId in
             guard let self else { return }
-            if let session = self.activeChatSession, session.connectionId == connectionId {
+            if self.activeServerId == UUID(uuidString: serverId), let session = self.activeChatSession, session.connectionId == connectionId {
+                guard session.pendingPermission?.requestId == requestId else { return }
                 await session.respondPermission(optionId: optionId)
                 return
             }
@@ -526,17 +552,17 @@ final class AppModel: ObservableObject {
                 let raw = String(connectionId.dropFirst(3))
                 let parsed = Int(raw) ?? 0
                 let targetBotId: Int? = parsed > 0 ? parsed : nil
-                if let client = self.clientForServer(serverId) ?? self.client {
+                if let client = self.clientForServer(serverId) {
                     try? await client.cancelPersonalAgent(botId: targetBotId)
                 }
                 return
             }
-            if let session = self.activeChatSession,
+            if self.activeServerId == UUID(uuidString: serverId), let session = self.activeChatSession,
                (session.connectionId == connectionId || session.conversationId.map(String.init) == connectionId) {
                 await session.cancel()
                 return
             }
-            guard let client = self.clientForServer(serverId) ?? self.client else { return }
+            guard let client = self.clientForServer(serverId) else { return }
             // If Live Activity fell back to numeric conversationId, look up the live ACP connection first
             if let convId = Int(connectionId), convId > 0,
                let row = self.conversationSummaries.first(where: { $0.id == convId }),
@@ -549,7 +575,7 @@ final class AppModel: ObservableObject {
         }
         CodegLiveActivityActionBridge.onQuickPrompt = { [weak self] serverId, sessionId, connectionId, text in
             guard let self else { return }
-            if let session = self.activeChatSession, session.connectionId == connectionId {
+            if let session = self.islandSession(serverId, sessionId, connectionId) {
                 guard !session.isPrompting, session.promptSuggestion == text else { return }
                 await session.send(text: text, attachments: [])
                 return
@@ -566,48 +592,68 @@ final class AppModel: ObservableObject {
         }
         CodegLiveActivityActionBridge.onToggleVoice = { [weak self] serverId, sessionId, connectionId in
             guard let self else { return }
+            guard let session = self.islandSession(serverId, sessionId, connectionId) else { return }
             if self.isRecording {
+                guard self.islandVoiceTarget?.sessionId == sessionId, self.islandVoiceTarget?.serverId == serverId else { return }
                 self.stopSpeech()
                 return
             }
-            guard self.isSpeechInputAvailable else { return }
+            guard self.isSpeechInputAvailable, !self.voiceUI.isStoppingSpeech, session.pendingPlanApproval == nil else { return }
+            if let pending = session.pendingQuestion {
+                guard pending.questions.count == 1, pending.questions.first?.isSecret != true else { return }
+            }
+            self.islandQuestionId = session.pendingQuestion?.questionId
             self.islandVoiceTarget = (serverId: serverId, sessionId: sessionId, connectionId: connectionId)
             self.activity.updateVoiceOverlay(serverId: serverId, sessionId: sessionId, isRecording: true, transcript: "")
             self.startSpeech(sessionId: sessionId)
         }
     }
 
-    private func dispatchIslandVoiceText(
-        _ text: String,
-        target: (serverId: String, sessionId: String, connectionId: String)
-    ) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let session = activeChatSession, session.connectionId == target.connectionId || target.connectionId.isEmpty {
-            if session.isPrompting {
-                await session.sendFeedback(text: trimmed, attachments: [])
-            } else {
-                await session.send(text: trimmed, attachments: [])
-            }
-            return
+    private func islandSession(_ server: String, _ id: String, _ connection: String) -> ChatSession? {
+        guard let uuid = UUID(uuidString: server), uuid == activeServerId, let cid = Int(id), cid > 0,
+              let session = activeChatSession, session.conversationId == cid, let current = session.connectionId,
+              !current.isEmpty, connection == current || connection == id else { return nil }
+        return session
+    }
+
+    private func sendIslandText(_ text: String, _ server: String, _ id: String, _ connection: String, _ question: String) async -> Bool {
+        guard let session = islandSession(server, id, connection), session.phase == .connected,
+              session.pendingPlanApproval == nil, session.pendingPermission == nil else { return false }
+        if !question.isEmpty {
+            guard let pending = session.pendingQuestion, pending.questionId == question,
+                  pending.questions.count == 1, let spec = pending.questions.first, spec.isSecret != true else { return false }
+            await session.answerQuestion(answers: [(questionId: spec.id, labels: [text])], declined: false)
+            return session.pendingQuestion?.questionId != question
         }
-        guard !target.connectionId.isEmpty, let client = clientForServer(target.serverId) else { return }
-        guard let outcome = try? await client.submitSessionFeedback(connectionId: target.connectionId, text: trimmed),
-              outcome.kind == "rerouted" else { return }
-        try? await client.prompt(
-            connectionId: target.connectionId,
-            blocks: [["type": "text", "text": trimmed]],
-            folderId: nil,
-            conversationId: Int(target.sessionId),
-            clientMessageId: UUID().uuidString
-        )
+        guard session.pendingQuestion == nil else { return false }
+        if session.isPrompting {
+            return await session.sendFeedback(text: text, attachments: [])
+        }
+        guard !session.isCompacting else { return false }
+        await session.send(text: text, attachments: [])
+        return session.errorMessage == nil
+    }
+
+    private func dispatchIslandVoiceText(_ text: String, target: (serverId: String, sessionId: String, connectionId: String), question: String) async {
+        if await sendIslandText(text, target.serverId, target.sessionId, target.connectionId, question) { return }
+        await IslandReply.present(target.serverId, target.sessionId, target.connectionId, question,
+                                  title: "Codeg · 语音发送未确认", body: "请检查原会话的连接状态。", interactive: false)
+    }
+
+    private func clearIslandVoice() {
+        if let target = islandVoiceTarget {
+            activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, isRecording: false, transcript: "")
+        }
+        islandVoiceTarget = nil
+        islandQuestionId = nil
+        speechContext = nil
     }
 
     private func clientForServer(_ serverId: String) -> CodegClient? {
         guard let uuid = UUID(uuidString: serverId),
               let server = store.server(uuid),
               let token = store.token(for: uuid) else {
-            return client
+            return nil
         }
         if activeServerId == uuid, let client { return client }
         return CodegClient(baseURL: server.baseURL, token: token)
@@ -1686,6 +1732,7 @@ final class AppModel: ObservableObject {
         voiceUI.speechTranscript = ""
         voiceUI.polishedSpeechCandidate = nil
         keepAlive.setAudioSuspended(true)
+        speechContext = (server.id, sessionId.flatMap(Int.init))
         voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
     }
 
@@ -1698,6 +1745,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancelSpeech() {
+        clearIslandVoice()
         voice.cancel()
         voiceUI.isRecording = false
         voiceUI.isStoppingSpeech = false

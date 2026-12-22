@@ -1,12 +1,21 @@
 import Foundation
 
+struct ChatRetryBudget {
+    private var count = 0
+    mutating func next() -> Int? {
+        guard count < 3 else { return nil }
+        defer { count += 1 }
+        return 1 << count
+    }
+}
+
 @MainActor
 final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     enum State: Equatable {
         case idle
         case connecting
         case open
-        case closed
+        case closed, exhausted
     }
 
     var onState: ((State) -> Void)?
@@ -21,7 +30,9 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     private var wanted = false
     private var generation = 0
     private var reconnectToken = UUID()
-    private var backoff: Double = 1
+    private var budget = ChatRetryBudget()
+    private var handshakeTimeout: Task<Void, Never>?
+    var limitRetries = false
     private(set) var state: State = .idle
 
     init(baseURL: String, token: String) {
@@ -51,6 +62,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     func connect() {
         wanted = true
+        budget = ChatRetryBudget()
         reconnectToken = UUID()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -59,7 +71,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     func disconnect() {
         wanted = false
-        backoff = 1
+        budget = ChatRetryBudget()
         reconnectToken = UUID()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -123,7 +135,6 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     private func openSocket() {
         tearDown()
         guard let url = Self.eventsURL(baseURL: baseURL) else {
-            setState(.closed)
             scheduleReconnect()
             return
         }
@@ -143,6 +154,11 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         self.session = session
         self.task = task
         task.resume()
+        handshakeTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self, self.generation == ticket, self.state == .connecting else { return }
+            self.handleDrop()
+        }
         readTask = Task { [weak self] in
             await self?.readLoop(ticket)
         }
@@ -190,23 +206,26 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func markOpen() {
         guard wanted, state != .open else { return }
-        backoff = 1
+        budget = ChatRetryBudget()
+        handshakeTimeout?.cancel()
         setState(.open)
     }
 
     private func handleDrop() {
-        let shouldRetry = wanted
         tearDown()
-        setState(.closed)
-        if shouldRetry {
-            scheduleReconnect()
-        }
+        if wanted { scheduleReconnect() } else { setState(.closed) }
     }
 
     private func scheduleReconnect() {
         guard wanted, reconnectTask == nil else { return }
-        let delay = backoff
-        backoff = min(backoff * 2, 8)
+        let next = budget.next()
+        if limitRetries && next == nil {
+            wanted = false
+            setState(.exhausted)
+            return
+        }
+        setState(.connecting)
+        let delay = next ?? 8
         let token = UUID()
         reconnectToken = token
         reconnectTask = Task { [weak self] in
@@ -220,6 +239,8 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func tearDown() {
         generation += 1
+        handshakeTimeout?.cancel()
+        handshakeTimeout = nil
         readTask?.cancel()
         readTask = nil
         task?.cancel(with: .goingAway, reason: nil)

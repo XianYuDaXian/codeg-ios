@@ -26,11 +26,12 @@ struct ToolPieceData: Identifiable, Equatable {
         self.toolCallId = toolCallId
         self.childSessionId = childSessionId
         self.id = id
-        self.name = name
+        let question = QuestionPresentation.parse(name: name, input: input, output: output)
+        self.name = question == nil ? name : "用户问答"
         self.kind = kind
         self.status = status
-        self.input = input
-        self.output = output
+        self.input = question?.prompt ?? input
+        self.output = question == nil ? output : question?.answer
         self.isError = isError
     }
 
@@ -1152,7 +1153,7 @@ struct TurnStepsCollapseGroup: View {
     }
 
     private var expandedSteps: some View {
-        LazyVStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(steps) { piece in
                 stepPieceView(piece)
             }

@@ -22,7 +22,7 @@ struct ActivityRefreshPhase: Equatable {
 
     func delay(after previous: Self?, elapsed: TimeInterval, newTurn: Bool) -> TimeInterval {
         guard state == CodegActivityState.running, !newTurn, previous == self else { return 0 }
-        return max(0, 5 - max(0, elapsed))
+        return max(0, 1 - max(0, elapsed))
     }
 }
 

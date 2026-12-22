@@ -158,6 +158,11 @@ final class ChatSession: ObservableObject {
     private(set) var promptMessageId: String?
     private(set) var inFlightUserTurnId: String?
     private(set) var historyRevision = 0
+    private var historyRequest = 0
+    private var historyHash: String?
+    private(set) var historyOffset = 0
+    @Published private(set) var loadingEarlier = false
+    private func cacheKey(_ id: Int) -> NSString { "\(serverId):\(id)" as NSString }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
     /// Turns above the loaded history window (message navigator outline).
@@ -218,6 +223,8 @@ final class ChatSession: ObservableObject {
     private var lastTextActivityAt = Date.distantPast
     private var lastTextActivityThinking: Bool?
     private var connecting = false
+    private var ownerRetries = ChatRetryBudget()
+    private var ownerReconnect: Task<Void, Never>?
     private var stopped = false
     private var optimisticUserText: String?
     private var ksSyncTask: Task<Void, Never>?
@@ -369,6 +376,13 @@ final class ChatSession: ObservableObject {
         self.preferredConfigValues = merged
         self.modes = initialModes
         self.configOptions = initialConfigOptions
+        if let row = conversation, let cached = client.historyCache.object(forKey: cacheKey(row.id)),
+           row.externalId == cached.externalId, Date().timeIntervalSince(cached.validatedAt) < 300 {
+            turns = cached.turns
+            historyOffset = cached.offset
+            historyHash = cached.hash
+            isLoadingHistory = false
+        }
     }
 
     func start() async {
@@ -399,6 +413,8 @@ final class ChatSession: ObservableObject {
     }
 
     func reconnect() async {
+        ownerReconnect?.cancel()
+        ownerRetries = ChatRetryBudget()
         stopped = false
         // Other clients may still be using this connection. Only detach our subscription.
         socket?.detach(subscriptionId: subscriptionId)
@@ -419,30 +435,36 @@ final class ChatSession: ObservableObject {
 
     func loadHistory(fromIndex: Int? = nil) async {
         guard !stopped, let id = conversationId else { return }
-        let isInitialLoad = turns.isEmpty
-        if isInitialLoad {
-            isLoadingHistory = true
-        }
-        let startedAt = Date()
-        defer { isLoadingHistory = false }
+        historyRequest += 1
+        let request = historyRequest
+        isLoadingHistory = turns.isEmpty
+        defer { if historyRequest == request { isLoadingHistory = false } }
+        let key = cacheKey(id)
         do {
             var args = ["conversationId": id]
+            var base: HistoryWindow?
             if let fromIndex { args["fromIndex"] = fromIndex }
-            else { args["tailTurns"] = 80 }
-            let history: ChatHistoryWithUsage = try await client.call("get_folder_conversation", args: args)
+            else if let cached = client.historyCache.object(forKey: key),
+                    cached.externalId == resumeSessionId, let index = cached.refreshIndex {
+                base = cached
+                args["fromIndex"] = index
+            } else { args["tailTurns"] = HistoryWindow.initial }
+            var (history, bytes) = try await client.history(args)
+            guard !stopped, conversationId == id, request == historyRequest else { return }
+            if let cached = base, let index = args["fromIndex"], !cached.accepts(history.detail, at: index) {
+                base = nil
+                (history, bytes) = try await client.history(["conversationId": id, "tailTurns": HistoryWindow.initial])
+            }
             let detail = history.detail
-            guard !stopped, conversationId == id else { return }
+            guard !stopped, conversationId == id, request == historyRequest,
+                  detail.summary.id == id, !Task.isCancelled else { return }
+            let window = HistoryWindow(detail: detail, bytes: bytes, base: base)
+            if window.turns.count <= 80, window.bytes <= 12 * 1024 * 1024 {
+                client.historyCache.setObject(window, forKey: key, cost: window.bytes)
+            } else { client.historyCache.removeObject(forKey: key) }
             if let external = detail.summary.externalId, !external.isEmpty, connectionIdValue == nil {
                 resumeSessionId = external
                 agentSessionId = external
-            }
-            // Let any in-flight sidebar drawer close transition finish smoothly before committing a heavy turn batch
-            if isInitialLoad && detail.turns.count > 12 {
-                let elapsed = Date().timeIntervalSince(startedAt)
-                if elapsed < 0.22 {
-                    try? await Task.sleep(nanoseconds: UInt64((0.22 - elapsed) * 1_000_000_000))
-                }
-                guard !stopped, conversationId == id else { return }
             }
             if let stats = history.stats, stats != contextUsage.stats {
                 contextUsage.stats = stats
@@ -450,13 +472,16 @@ final class ChatSession: ObservableObject {
             inFlightUserTurnId = detail.inFlightUserTurnId
             historyRevision += 1
             let revision = historyRevision
-            navOutlineTurns = []
-            turns = detail.turns
+            let reuseOutline = historyHash != nil && historyHash == window.hash && navOutlineTurns.count == window.offset
+            historyOffset = window.offset
+            historyHash = window.hash
+            if !reuseOutline { navOutlineTurns = [] }
+            if turns != window.turns { turns = window.turns }
             if title == nil { title = detail.summary.title }
-            if let before = detail.turnsOffset, before > 0 {
+            if !reuseOutline, window.offset > 0 {
                 Task { [weak self] in
-                    await self?.loadNavOutline(conversationId: id, beforeIndex: before,
-                                               hash: detail.prefixHash, count: detail.userTurnsBeforeOffset,
+                    await self?.loadNavOutline(conversationId: id, beforeIndex: window.offset,
+                                               hash: window.hash, count: base == nil ? detail.userTurnsBeforeOffset : nil,
                                                revision: revision)
                 }
             }
@@ -467,8 +492,42 @@ final class ChatSession: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
+            guard !stopped, request == historyRequest else { return }
+            if let api = error as? CodegAPIError, [401, 403, 404].contains(api.status ?? 0) {
+                client.historyCache.removeObject(forKey: key)
+                turns = []
+                navOutlineTurns = []
+                historyOffset = 0
+            }
             errorMessage = readable(error)
         }
+    }
+
+    func loadEarlier() async {
+        guard !loadingEarlier, !stopped, let id = conversationId, historyOffset > 0 else { return }
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        let before = historyOffset, request = historyRequest
+        do {
+            let page: OlderTurnsPage = try await client.call("get_folder_conversation_turns", args: [
+                "conversationId": id, "beforeIndex": before, "limit": 12
+            ])
+            guard !stopped, conversationId == id, request == historyRequest, before == historyOffset else { return }
+            guard page.prefixHashBeforeIndex == historyHash, page.turnsOffset >= 0,
+                  !page.turns.isEmpty, page.turnsOffset + page.turns.count == before else {
+                client.historyCache.removeObject(forKey: cacheKey(id))
+                await loadHistory()
+                return
+            }
+            historyRevision += 1
+            historyHash = page.prefixHash
+            historyOffset = page.turnsOffset
+            navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
+            turns = page.turns + turns
+            rebuildHistoricalSubagents()
+        } catch let api as CodegAPIError where api.status == 404 {
+            if request == historyRequest { await loadHistory(fromIndex: max(0, before - 12)) }
+        } catch { if !Task.isCancelled { errorMessage = readable(error) } }
     }
 
     private func loadNavOutline(conversationId id: Int, beforeIndex: Int, hash: String?, count: Int?, revision: Int) async {
@@ -479,10 +538,7 @@ final class ChatSession: ObservableObject {
            count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
             historyRevision += 1
             navOutlineTurns = outline.turns
-        } else {
-            // A legacy server or a rewritten prefix needs a single consistent window.
-            await loadHistory(fromIndex: 0)
-        }
+        } // A missing or stale outline must never trigger a full transcript download.
     }
 
     func resolveNavTarget(_ target: String) async -> Bool {
@@ -1426,6 +1482,8 @@ final class ChatSession: ObservableObject {
     func stop() {
         ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
+        ownerReconnect?.cancel()
+        historyRequest += 1
         clearPendingText()
         workspaceSyncTask?.cancel()
         checkPollTask?.cancel()
@@ -1449,7 +1507,7 @@ final class ChatSession: ObservableObject {
         await connect()
     }
 
-    private func connect() async {
+    private func connect(recovering: Bool = false) async {
         if connectionIdValue != nil {
             resumeSocket()
             return
@@ -1503,6 +1561,8 @@ final class ChatSession: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
+            guard !stopped, !Task.isCancelled else { return }
+            if recovering { recoverOwner(); return }
             let message = readable(error)
             phase = .failed(message)
             errorMessage = message
@@ -1542,6 +1602,7 @@ final class ChatSession: ObservableObject {
     private func openSocket() {
         if socket != nil { return }
         let created = CodegEventSocket(baseURL: client.baseURL, token: client.token)
+        created.limitRetries = true
         created.onState = { [weak self] state in
             self?.socketStateChanged(state)
         }
@@ -1560,6 +1621,8 @@ final class ChatSession: ObservableObject {
             attach(sinceSeq: since)
             phase = .connecting
             errorMessage = nil
+        case .exhausted:
+            reportDisconnect()
         case .connecting, .idle, .closed:
             phase = .connecting
         }
@@ -1615,6 +1678,7 @@ final class ChatSession: ObservableObject {
         guard let raw = dictionary(frame["snapshot"]) else { return }
         if let id = raw["connection_id"] as? String, id != connectionIdValue { return }
         hasOpened = true
+        ownerRetries = ChatRetryBudget()
         phase = .connected
         let seq = intValue(frame["event_seq"]) ?? 0
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
@@ -1770,6 +1834,32 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private func reportDisconnect() {
+        let message = "连接失败，已重试 3 次，请重新连接"
+        phase = .failed(message)
+        errorMessage = message
+        if turnStartedAtMs != nil {
+            emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
+        }
+        isPrompting = false
+        turnStartedAtMs = nil
+        onTurnStartedChanged?(conversationId, nil)
+        finalizeRunningInlineSubagents(status: "cancelled")
+    }
+
+    private func recoverOwner() {
+        guard !stopped else { return }
+        guard let delay = ownerRetries.next() else { reportDisconnect(); return }
+        phase = .connecting
+        errorMessage = nil
+        ownerReconnect = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+            guard !Task.isCancelled, let self, !self.stopped, self.connectionIdValue == nil else { return }
+            self.reconcileTerminalSnapshot = true
+            await self.connect(recovering: true)
+        }
+    }
+
     private func handleDetached(_ reason: String?) {
         switch reason {
         case "connection_gone":
@@ -1780,15 +1870,7 @@ final class ChatSession: ObservableObject {
             lastSyncedKsSignature = ""
             hasOpened = false
             lastAppliedSeq = 0
-            phase = .closed
-            errorMessage = "连接已断开"
-            isPrompting = false
-            if turnStartedAtMs != nil {
-                emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
-            }
-            turnStartedAtMs = nil
-            onTurnStartedChanged?(conversationId, nil)
-            finalizeRunningInlineSubagents(status: "cancelled")
+            recoverOwner()
         case "lagged", "server_shutdown":
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
@@ -2474,18 +2556,23 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live blocks
 
-    /// Streamed text is coalesced to ~20fps so per-token deltas do not re-render the
+    /// Streamed text is coalesced to 8–17fps so per-token deltas do not re-render the
     /// transcript (and push a Live Activity update) for every character.
     private func enqueueText(_ text: String, thinking: Bool) {
         guard !text.isEmpty else { return }
-        if let last = pendingTextChunks.last, last.thinking == thinking {
-            pendingTextChunks[pendingTextChunks.count - 1] = (text: last.text + text, thinking: thinking)
+        if pendingTextChunks.last?.thinking == thinking {
+            pendingTextChunks[pendingTextChunks.count - 1].text.append(text)
         } else {
             pendingTextChunks.append((text: text, thinking: thinking))
         }
         guard textFlushTask == nil else { return }
+        let delay: UInt64
+        switch liveBlocks.last?.kind {
+        case .text(let value), .thinking(let value): delay = value.utf8.count > 4096 ? 120_000_000 : 60_000_000
+        default: delay = 60_000_000
+        }
         textFlushTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled else { return }
             self?.flushPendingText()
         }

@@ -4,6 +4,7 @@ import Foundation
 /// Host-app dispatcher invoked by `LiveActivityIntent` actions executed inside the main app process.
 @MainActor
 enum CodegLiveActivityActionBridge {
+    static var onCompose: ((String, String, String, String) async -> Void)?
     static var onLabAction: ((Bool) -> Void)?
     static var onRespondPermission: ((_ serverId: String, _ connectionId: String, _ requestId: String, _ optionId: String) async -> Void)?
     static var onCancel: ((_ serverId: String, _ connectionId: String) async -> Void)?
@@ -165,6 +166,29 @@ struct CodegQuickVoiceToggleIntent: LiveActivityIntent {
         guard !serverId.isEmpty else { return .result() }
         let handler = await MainActor.run { CodegLiveActivityActionBridge.onToggleVoice }
         await handler?(serverId, sessionId, connectionId)
+        return .result()
+    }
+}
+
+struct IslandComposeIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "通知快捷回复"
+    static var openAppWhenRun = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+    @Parameter(title: "服务器") var server: String
+    @Parameter(title: "会话") var session: String
+    @Parameter(title: "连接") var connection: String
+    @Parameter(title: "提问") var question: String
+
+    init() { server = ""; session = ""; connection = ""; question = "" }
+    init(_ server: String, _ session: String, _ connection: String, _ question: String) {
+        self.server = server
+        self.session = session
+        self.connection = connection
+        self.question = question
+    }
+    func perform() async throws -> some IntentResult {
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onCompose }
+        await handler?(server, session, connection, question)
         return .result()
     }
 }

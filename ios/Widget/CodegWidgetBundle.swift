@@ -34,16 +34,19 @@ struct CodegLiveActivityWidget: Widget {
                     activityStatus(context).padding(.trailing, 5)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
-                            .font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                            .foregroundStyle(.white)
-                        ActivityLines(state: state).id(state.updatedAt)
-                        expandedActionBar(context: context).layoutPriority(1)
+                            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.75))
+                        ViewThatFits(in: .vertical) {
+                            IslandPreviewText(state: state, lines: 3)
+                            IslandPreviewText(state: state, lines: 2)
+                            IslandPreviewText(state: state, lines: 1)
+                        }
+                        expandedActionBar(context: context).layoutPriority(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 5)
-                    .padding(.top, 2)
+                    .padding(.horizontal, 2)
                 }
             } compactLeading: {
                 HStack(spacing: 4) {
@@ -68,6 +71,7 @@ struct CodegLiveActivityWidget: Widget {
             } minimal: {
                 ActivityAgentMark(state: state, size: 19)
             }
+            .contentMargins(.horizontal, 10, for: .expanded)
             .keylineTint(accentColor(for: state.activityState))
             .widgetURL(link(for: context))
         }
@@ -168,68 +172,49 @@ struct CodegLiveActivityWidget: Widget {
                     }
                     .buttonStyle(.plain)
                 }
-            } else if isLive(state.activityState), !isPersonalAgent {
-                let token = state.connectionId.flatMap { $0.isEmpty ? nil : $0 } ?? attrs.sessionId
-                Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: token)) {
-                    Label("终止", systemImage: "stop.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(red: 1, green: 0.45, blue: 0.43))
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(Color.red.opacity(0.18), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            } else if state.activityState == CodegActivityState.completed, !isPersonalAgent {
-                if let suggestion = state.usableSuggestion, let connection = state.connectionId {
-                    Button(intent: CodegQuickContinueIntent(serverId: attrs.serverId, sessionId: attrs.sessionId,
-                                                           connectionId: connection, promptText: suggestion)) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.up.circle.fill")
-                            Text(suggestion).lineLimit(1)
-                        }
-                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
-                        .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 36)
-                        .background(Color.blue.opacity(0.36), in: Capsule())
+            } else if !isPersonalAgent {
+                let cid = state.connectionId ?? ""
+                let question = state.compactPhase == "提问" ? (state.pendingRequestId ?? "") : ""
+                Button(intent: IslandComposeIntent(attrs.serverId, attrs.sessionId, cid, question)) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "keyboard")
+                        Text(question.isEmpty ? "输入…" : "回答…").lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "bell").font(.caption2)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("使用建议：\(suggestion)")
-                } else {
-                    Text("暂无建议").font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(.white.opacity(0.08), in: Capsule())
+                    .padding(.horizontal, 14).foregroundStyle(.white.opacity(0.85))
+                    .frame(maxWidth: .infinity, minHeight: 42).background(.white.opacity(0.14), in: Capsule())
+                    .contentShape(Capsule())
+                }.buttonStyle(.plain).accessibilityLabel("通知快捷回复")
+                Button(intent: CodegQuickVoiceToggleIntent(serverId: attrs.serverId, sessionId: attrs.sessionId, connectionId: cid)) {
+                    Image(systemName: state.isRecordingVoice ? "waveform" : "mic.fill")
+                        .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 46, height: 42)
+                        .background(state.isRecordingVoice ? Color.red : Color.white.opacity(0.17), in: Capsule())
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain).accessibilityLabel(state.isRecordingVoice ? "结束录音并发送" : "语音输入")
+                if isLive(state.activityState) {
+                    Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid.isEmpty ? attrs.sessionId : cid)) {
+                        Image(systemName: "stop.fill").foregroundStyle(.red).frame(width: 46, height: 42)
+                            .background(Color.red.opacity(0.2), in: Capsule()).contentShape(Capsule())
+                    }.buttonStyle(.plain).accessibilityLabel("停止生成")
+                } else if let suggestion = state.usableSuggestion, !cid.isEmpty {
+                    Button(intent: CodegQuickContinueIntent(serverId: attrs.serverId, sessionId: attrs.sessionId,
+                                                           connectionId: cid, promptText: suggestion)) {
+                        Text(suggestion).font(.caption).lineLimit(1).foregroundStyle(.white)
+                            .padding(.horizontal, 8).frame(maxWidth: 112, minHeight: 42)
+                            .background(Color.blue.opacity(0.35), in: Capsule())
+                    }.buttonStyle(.plain)
                 }
-            }
-            if attrs.sessionId != "island-lab" {
-                voiceJumpLink(context: context, label: "语音")
-                    .frame(minWidth: 70)
+            } else if let url = link(for: context, action: "voice") {
+                Link("助手语音", destination: url).frame(maxWidth: .infinity, minHeight: 40)
             }
         }
-        .frame(height: 36)
+        .frame(height: 42)
+        .padding(.horizontal, 3)
     }
 
-    /// Symmetric pill Link that opens the App straight into the target conversation/assistant and auto-starts voice recording.
-    @ViewBuilder
-    private func voiceJumpLink(
-        context: ActivityViewContext<CodegActivityAttributes>,
-        label: String
-    ) -> some View {
-        if let dest = link(for: context, action: "voice") {
-            Link(destination: dest) {
-                HStack(spacing: 6) {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Text(label)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                .background(Color.white.opacity(0.16), in: Capsule())
-                .contentShape(Capsule())
-            }
-        }
-    }
-
-    private func shortAgentLabel(_ raw: String) -> String {
+    private func shortAgentLabel    private func shortAgentLabel(_ raw: String) -> String {
         let trimmed = CodegActivityAttributes.badgeName(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let lower = trimmed.lowercased()
@@ -321,5 +306,18 @@ private struct ActivityLines: View {
                                      startPoint: .leading, endPoint: .trailing))
         }
         .font(.system(size: state.labStyle?.font ?? 12)).lineLimit(1).frame(height: (state.labStyle?.font ?? 12) + 4)
+    }
+}
+
+private struct IslandPreviewText: View {
+    let state: CodegActivityAttributes.ContentState
+    let lines: Int
+    var body: some View {
+        let fallback = state.summaryText.isEmpty ? state.phaseLabel : state.summaryText
+        let text = state.isRecordingVoice ? fallback : (state.pendingActionTitle ?? state.commandDescription ?? fallback)
+        Text(verbatim: text).font(.system(size: 13)).foregroundStyle(.white)
+            .lineLimit(lines, reservesSpace: true).truncationMode(state.isRecordingVoice ? .head : .tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

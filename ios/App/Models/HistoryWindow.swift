@@ -1,0 +1,73 @@
+import Foundation
+
+struct OlderTurnsPage: Decodable {
+    let turns: [MessageTurn]
+    let turnsOffset: Int
+    let prefixHash: String
+    let prefixHashBeforeIndex: String
+}
+
+// A cache belongs to one authenticated CodegClient. Keep only confirmed HTTP
+// history; optimistic messages, live overlays and connection state are separate.
+final class HistoryWindow {
+    static let initial = 12
+    let turns: [MessageTurn]
+    let offset: Int
+    let hash: String?
+    let externalId: String?
+    let validatedAt: Date
+    let bytes: Int
+    var total: Int { offset + turns.count }
+    var refreshIndex: Int? {
+        guard hash != nil, turns.count > 4, turns.count < 80,
+              Date().timeIntervalSince(validatedAt) < 120 else { return nil }
+        return total - 4
+    }
+
+    init(detail: DbConversationDetail, bytes: Int, base: HistoryWindow? = nil) {
+        let start = detail.turnsOffset ?? 0
+        offset = base?.offset ?? start
+        hash = base?.hash ?? detail.prefixHash
+        externalId = detail.summary.externalId
+        validatedAt = base?.validatedAt ?? Date()
+        if let base {
+            turns = Array(base.turns.prefix(start - base.offset)) + detail.turns
+            self.bytes = base.bytes + bytes
+        } else {
+            turns = detail.turns
+            self.bytes = bytes
+        }
+    }
+
+    func accepts(_ detail: DbConversationDetail, at index: Int) -> Bool {
+        guard detail.turnsOffset == index, index >= offset, index <= total,
+              detail.turnsTotal == index + detail.turns.count,
+              index + detail.turns.count >= total, externalId == detail.summary.externalId,
+              let hash, let seam = detail.prefixHash else { return false }
+        return Self.extend(hash, with: turns.prefix(index - offset)) == seam
+    }
+
+    // Mirrors turn_window::prefix_fingerprint (role tag and little-endian milliseconds).
+    static func extend(_ seed: String, with turns: ArraySlice<MessageTurn>) -> String? {
+        guard var hash = UInt64(seed, radix: 16) else { return nil }
+        let precise = ISO8601DateFormatter()
+        precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let whole = ISO8601DateFormatter()
+        for turn in turns {
+            guard let stamp = turn.timestamp, let date = precise.date(from: stamp) ?? whole.date(from: stamp) else { return nil }
+            let role: UInt64
+            switch turn.role {
+            case "user": role = 0
+            case "assistant": role = 1
+            case "system": role = 2
+            default: return nil
+            }
+            hash = (hash ^ role) &* 0x100000001b3
+            let millis = Int64((date.timeIntervalSince1970 * 1000).rounded()).littleEndian
+            withUnsafeBytes(of: millis) { bytes in
+                for byte in bytes { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+            }
+        }
+        return String(format: "%016llx", hash)
+    }
+}

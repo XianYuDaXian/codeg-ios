@@ -380,6 +380,8 @@ final class ChatScrollController: NSObject, ObservableObject {
     private var capsuleViews: [String: WeakView] = [:]
     private var offsetObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
+    private var boundsObservation: NSKeyValueObservation?
+    private var insetObservation: NSKeyValueObservation?
     private var pendingNear: Bool?
     private var nearPublishScheduled = false
     private var pendingWorkItems: [DispatchWorkItem] = []
@@ -481,7 +483,7 @@ final class ChatScrollController: NSObject, ObservableObject {
         anchors.removeAll()
         capsuleViews.removeAll()
         if let sv = scrollView {
-            let near = distanceFromBottom(sv) <= 80
+            let near = distanceFromBottom(sv) <= 24
             stickToBottom = near
             publishNear(near)
             recordDebug(
@@ -506,13 +508,20 @@ final class ChatScrollController: NSObject, ObservableObject {
         offsetObservation = nil
         sizeObservation = nil
         scrollView = sv
+        boundsObservation = sv.observe(\.bounds, options: [.old, .new]) { [weak self] sv, change in
+            guard change.oldValue?.size != change.newValue?.size else { return }
+            self?.handleSizeChange(sv)
+        }
+        insetObservation = sv.observe(\.adjustedContentInset, options: [.new]) { [weak self] sv, _ in
+            self?.handleSizeChange(sv)
+        }
         offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
             self?.handleOffsetChange(sv)
         }
         sizeObservation = sv.observe(\.contentSize, options: [.new]) { [weak self] sv, _ in
             self?.handleSizeChange(sv)
         }
-        let near = distanceFromBottom(sv) <= 80
+        let near = distanceFromBottom(sv) <= 24
         if activeWriter == .none && !blocksAutoFollowForExpansion {
             stickToBottom = near
         }
@@ -559,7 +568,7 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     private func recomputeNearBottom(_ sv: UIScrollView) {
-        publishNear(distanceFromBottom(sv) <= 80)
+        publishNear(distanceFromBottom(sv) <= 24)
     }
 
     private func publishNear(_ near: Bool) {
@@ -654,7 +663,7 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     private func handleOffsetChange(_ sv: UIScrollView) {
-        let near = distanceFromBottom(sv) <= 80
+        let near = distanceFromBottom(sv) <= 24
         if isApplyingProgrammaticOffset {
             publishNear(near)
             return
@@ -722,6 +731,17 @@ final class ChatScrollController: NSObject, ObservableObject {
         if stickToBottom, !interacting {
             let target = maxOffset(sv)
             if abs(sv.contentOffset.y - target) > 0.5 {
+                if sv.window != nil, activeWriter == .none, target > sv.contentOffset.y,
+                   !UIAccessibility.isReduceMotionEnabled {
+                    if displayLink == nil {
+                        let proxy = ChatDisplayLinkProxy(owner: self)
+                        let link = CADisplayLink(target: proxy, selector: #selector(ChatDisplayLinkProxy.tick(_:)))
+                        link.add(to: .main, forMode: .common)
+                        displayLink = link
+                    }
+                    publishNear(true)
+                    return
+                }
                 applyOffset(target, in: sv, writer: .autoFollow, event: "auto_follow_size_change")
             }
         }
@@ -851,7 +871,18 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
-        stepSmoothScroll(at: link.timestamp)
+        if smoothScrollState != nil { stepSmoothScroll(at: link.timestamp); return }
+        guard let sv = scrollView, sv.window != nil, shouldAutoFollow else {
+            stopSmoothScrollLink()
+            if let sv = scrollView { recomputeNearBottom(sv) }
+            return
+        }
+        let remaining = distanceFromBottom(sv)
+        let fraction = 1 - exp(-max(0.001, link.targetTimestamp - link.timestamp) * 22)
+        let y = remaining <= 1 ? maxOffset(sv) : sv.contentOffset.y + remaining * CGFloat(fraction)
+        applyOffset(y, in: sv, writer: .autoFollow, event: "stream_tick")
+        publishNear(true)
+        if remaining <= 1 { stopSmoothScrollLink() }
     }
 
     func stepSmoothScroll(at timestamp: CFTimeInterval) {
@@ -920,7 +951,7 @@ final class ChatScrollController: NSObject, ObservableObject {
             return
         }
 
-        let wasNearBottom = distanceFromBottom(sv) <= 80
+        let wasNearBottom = distanceFromBottom(sv) <= 24
         let headerY = headerViewportY(for: groupId, in: sv)
         anchors[groupId] = ExpansionAnchor(
             sessionKey: scope,
@@ -1009,7 +1040,7 @@ final class ChatScrollController: NSObject, ObservableObject {
             if isLatestTurn(turnId),
                !blocksAutoFollowForExpansion,
                anchors[groupId]?.wasNearBottom == true,
-               distanceFromBottom(sv) <= 80 {
+               distanceFromBottom(sv) <= 24 {
                 stickToBottom = true
             }
         }
@@ -1304,90 +1335,8 @@ struct ChatContent: View {
         model.personalBots.contains(where: \.isPrimary)
     }
 
-    private func precedingUserContext(for turnId: String) -> (id: String, text: String)? {
-        guard let idx = session.turns.firstIndex(where: { $0.id == turnId }), idx > 0 else { return nil }
-        for i in stride(from: idx - 1, through: 0, by: -1) {
-            let candidate = session.turns[i]
-            if candidate.role == "user" {
-                let raw = assistantPlainText(candidate.blocks)
-                let cleaned = UserMessageSanitizer.clean(raw)
-                return (candidate.id, cleaned)
-            }
-        }
-        return nil
-    }
-
-    /// Mirrors Web `mergeConsecutiveAssistantTurns` + `extractTextFromParts` so `messageFingerprint`
-    /// matches checks created on Web/Desktop even when an assistant reply spans multiple sub-turns.
-    private func mergedAssistantRunText(for turnId: String) -> (isLastInRun: Bool, mergedText: String) {
-        let turns = session.turns
-        guard let idx = turns.firstIndex(where: { $0.id == turnId }),
-              turns[idx].role == "assistant" else {
-            return (false, "")
-        }
-        // Check if any subsequent non-empty turn before a non-assistant turn is also assistant
-        var nextIdx = idx + 1
-        while nextIdx < turns.count {
-            let candidate = turns[nextIdx]
-            if candidate.role == "assistant" {
-                let hasContent = !candidate.blocks.isEmpty
-                if hasContent {
-                    return (false, assistantPlainText(turns[idx].blocks))
-                }
-                nextIdx += 1
-            } else {
-                break
-            }
-        }
-        // Walk backwards to the start of this consecutive assistant run
-        var startIdx = idx
-        while startIdx > 0 {
-            let prev = turns[startIdx - 1]
-            if prev.role == "assistant" {
-                startIdx -= 1
-            } else {
-                break
-            }
-        }
-        var parts: [String] = []
-        for i in startIdx...idx {
-            for block in turns[i].blocks {
-                if case .text(let text) = block, !text.isEmpty {
-                    parts.append(text)
-                }
-            }
-        }
-        return (true, parts.joined(separator: "\n"))
-    }
-
-    private func resolvedChecksForTurn(_ turn: MessageTurn) -> (checks: [MessageCheckView], canonicalText: String) {
-        guard turn.role == "assistant" else { return ([], "") }
-        let singleText = assistantPlainText(turn.blocks)
-        let run = mergedAssistantRunText(for: turn.id)
-        let canonical = run.isLastInRun && !run.mergedText.isEmpty ? run.mergedText : singleText
-        var combined: [MessageCheckView] = []
-        var seen = Set<Int>()
-        if run.isLastInRun && !run.mergedText.isEmpty {
-            for c in session.checksForMessage(run.mergedText) where seen.insert(c.id).inserted {
-                combined.append(c)
-            }
-        }
-        if !singleText.isEmpty && singleText != run.mergedText {
-            for c in session.checksForMessage(singleText) where seen.insert(c.id).inserted {
-                combined.append(c)
-            }
-        }
-        return (combined, canonical)
-    }
-
-    private var visibleTurns: ArraySlice<MessageTurn> {
-        let total = session.turns.count
-        let start = max(0, total - visibleTurnLimit)
-        return session.turns[start..<total]
-    }
-
     private var hiddenEarlierCount: Int {
-        max(0, session.turns.count - visibleTurnLimit)
+        session.historyOffset + max(0, session.turns.count - visibleTurnLimit)
     }
 
     var body: some View {
@@ -1429,16 +1378,23 @@ struct ChatContent: View {
                     } else {
                         ScrollView {
                             VStack(spacing: 0) {
-                            LazyVStack(alignment: .leading, spacing: 18) {
+                            VStack(alignment: .leading, spacing: 18) {
                                 if session.isDraft {
                                     newChatEmptyState
                                 } else {
                                     if hiddenEarlierCount > 0 {
                                         Button {
-                                            visibleTurnLimit += 30
+                                            if session.turns.count > visibleTurnLimit {
+                                                visibleTurnLimit += 12
+                                            } else {
+                                                Task {
+                                                    await session.loadEarlier()
+                                                    visibleTurnLimit = max(visibleTurnLimit, session.turns.count)
+                                                }
+                                            }
                                         } label: {
                                             HStack(spacing: 6) {
-                                                Image(systemName: "clock.arrow.circlepath")
+                                                Image(systemName: session.loadingEarlier ? "hourglass" : "clock.arrow.circlepath")
                                                     .font(.system(size: 12, weight: .medium))
                                                 Text("加载更早的对话（还有 \(hiddenEarlierCount) 轮）")
                                                     .font(CodegTheme.caption.weight(.medium))
@@ -1453,18 +1409,9 @@ struct ChatContent: View {
                                         .frame(maxWidth: .infinity)
                                         .padding(.bottom, 4)
                                     }
-                                    ForEach(visibleTurns) { turn in
-                                        let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
-                                        let resolved = resolvedChecksForTurn(turn)
-                                        TurnView(
-                                            turn: turn,
-                                            previousUserTurnId: prevUser?.id,
-                                            previousUserText: prevUser?.text,
-                                            canonicalCheckText: resolved.canonicalText,
-                                            messageChecks: resolved.checks
-                                        )
-                                        .id(turn.id)
-                                    }
+                                    HistoryRows(session: session, revision: session.historyRevision,
+                                                checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
+                                        .equatable()
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
                                         VStack(alignment: .trailing, spacing: 8) {
                                             if session.pendingUserImages.count > 1 {
@@ -1503,6 +1450,7 @@ struct ChatContent: View {
                             }
                             .background(ChatScrollViewFinder(controller: scrollController))
                         }
+                        .defaultScrollAnchor(.bottom)
                         .environment(\.chatScrollActions, ChatScrollActions(
                             beginExpansion: { turnId, groupId, headerScrollId in
                                 scrollController.configureSession(scrollSessionKey)
@@ -1612,10 +1560,10 @@ struct ChatContent: View {
                             scrollController.updateLatestTurnId(nextId, hasLiveTurn: hasLiveTurn)
                         }
                         .onChange(of: session.pendingUserText) { _, _ in
-                            scroll(proxy, animated: true, force: true)
+                            if session.pendingUserText != nil { scroll(proxy, animated: true, force: true) }
                         }
-                        .onChange(of: session.pendingUserImages.count) { _, _ in
-                            scroll(proxy, animated: true, force: true)
+                        .onChange(of: session.pendingUserImages.count) { _, count in
+                            if count > 0 { scroll(proxy, animated: true, force: true) }
                         }
                         .onChange(of: session.pendingUserText) { _, _ in
                             expandedPendingUser = false
@@ -1662,9 +1610,6 @@ struct ChatContent: View {
                             }
                             if session.connectionId != nil, case .idle = session.phase {
                                 Task { await session.start() }
-                            }
-                            if session.conversationId != nil {
-                                Task { await session.loadMessageChecks() }
                             }
                         }
                         .onChange(of: session.conversationId) { _, nextId in
@@ -2457,5 +2402,115 @@ private struct ChatTopModelPill: View {
             .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
         }
         .buttonStyle(CodegButtonStyle())
+    }
+}
+
+@MainActor
+private struct HistoryRows: View, Equatable {
+    let session: ChatSession
+    let revision: Int
+    let checks: [MessageCheckView]
+    let visibleTurnLimit: Int
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.checks == rhs.checks
+            && lhs.visibleTurnLimit == rhs.visibleTurnLimit
+    }
+
+    var body: some View {
+        ForEach(visibleTurns) { turn in
+            let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
+            let resolved = resolvedChecksForTurn(turn)
+            TurnView(
+                turn: turn,
+                previousUserTurnId: prevUser?.id,
+                previousUserText: prevUser?.text,
+                canonicalCheckText: resolved.canonicalText,
+                messageChecks: resolved.checks
+            )
+            .id(turn.id)
+        }
+    }
+
+    private func precedingUserContext(for turnId: String) -> (id: String, text: String)? {
+        guard let idx = session.turns.firstIndex(where: { $0.id == turnId }), idx > 0 else { return nil }
+        for i in stride(from: idx - 1, through: 0, by: -1) {
+            let candidate = session.turns[i]
+            if candidate.role == "user" {
+                let raw = assistantPlainText(candidate.blocks)
+                let cleaned = UserMessageSanitizer.clean(raw)
+                return (candidate.id, cleaned)
+            }
+        }
+        return nil
+    }
+
+    /// Mirrors Web `mergeConsecutiveAssistantTurns` + `extractTextFromParts` so `messageFingerprint`
+    /// matches checks created on Web/Desktop even when an assistant reply spans multiple sub-turns.
+    private func mergedAssistantRunText(for turnId: String) -> (isLastInRun: Bool, mergedText: String) {
+        let turns = session.turns
+        guard let idx = turns.firstIndex(where: { $0.id == turnId }),
+              turns[idx].role == "assistant" else {
+            return (false, "")
+        }
+        // Check if any subsequent non-empty turn before a non-assistant turn is also assistant
+        var nextIdx = idx + 1
+        while nextIdx < turns.count {
+            let candidate = turns[nextIdx]
+            if candidate.role == "assistant" {
+                let hasContent = !candidate.blocks.isEmpty
+                if hasContent {
+                    return (false, assistantPlainText(turns[idx].blocks))
+                }
+                nextIdx += 1
+            } else {
+                break
+            }
+        }
+        // Walk backwards to the start of this consecutive assistant run
+        var startIdx = idx
+        while startIdx > 0 {
+            let prev = turns[startIdx - 1]
+            if prev.role == "assistant" {
+                startIdx -= 1
+            } else {
+                break
+            }
+        }
+        var parts: [String] = []
+        for i in startIdx...idx {
+            for block in turns[i].blocks {
+                if case .text(let text) = block, !text.isEmpty {
+                    parts.append(text)
+                }
+            }
+        }
+        return (true, parts.joined(separator: "\n"))
+    }
+
+    private func resolvedChecksForTurn(_ turn: MessageTurn) -> (checks: [MessageCheckView], canonicalText: String) {
+        guard turn.role == "assistant" else { return ([], "") }
+        let singleText = assistantPlainText(turn.blocks)
+        let run = mergedAssistantRunText(for: turn.id)
+        let canonical = run.isLastInRun && !run.mergedText.isEmpty ? run.mergedText : singleText
+        var combined: [MessageCheckView] = []
+        var seen = Set<Int>()
+        if run.isLastInRun && !run.mergedText.isEmpty {
+            for c in session.checksForMessage(run.mergedText) where seen.insert(c.id).inserted {
+                combined.append(c)
+            }
+        }
+        if !singleText.isEmpty && singleText != run.mergedText {
+            for c in session.checksForMessage(singleText) where seen.insert(c.id).inserted {
+                combined.append(c)
+            }
+        }
+        return (combined, canonical)
+    }
+
+    private var visibleTurns: ArraySlice<MessageTurn> {
+        let total = session.turns.count
+        let start = max(0, total - visibleTurnLimit)
+        return session.turns[start..<total]
     }
 }

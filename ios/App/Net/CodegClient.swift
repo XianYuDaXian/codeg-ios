@@ -13,6 +13,25 @@ final class CodegClient {
     let baseURL: String
     let token: String
     private let session: URLSession
+    let historyCache: NSCache<NSString, HistoryWindow> = {
+        let cache = NSCache<NSString, HistoryWindow>()
+        cache.countLimit = 6
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    func history(_ args: [String: Int]) async throws -> (ChatHistoryWithUsage, Int) {
+        let data = try await perform("get_folder_conversation", args: args)
+        return (try await Self.decodeBody(ChatHistoryWithUsage.self, data), data.count)
+    }
+
+    private nonisolated static func decodeBody<T: Decodable>(_ type: T.Type, _ data: Data) async throws -> T {
+        try Task.checkCancellation()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(type, from: data) }
+        catch { throw CodegAPIError(code: "decode", message: "响应无法解析", status: nil) }
+    }
 
     init(baseURL: String, token: String, configuration: URLSessionConfiguration = .ephemeral) {
         self.baseURL = baseURL
@@ -64,6 +83,7 @@ final class CodegClient {
             throw CodegAPIError(code: "empty", message: "响应为空", status: nil)
         }
         do {
+            if data.count > 32768 { return try await Self.decodeBody(type, data) }
             return try CodegJSON.decoder.decode(type, from: data)
         } catch let error as CodegAPIError {
             throw error
@@ -885,8 +905,10 @@ final class CodegClient {
         return (kind, LiveFeedbackBubble(raw: dict["item"] as? [String: Any] ?? dict))
     }
 
-    func polishSpeech(text: String) async throws -> SpeechPolishResponse {
-        try await call("ios/speech_polish", args: ["text": text])
+    func polishSpeech(text: String, conversationId: Int? = nil) async throws -> SpeechPolishResponse {
+        var args: [String: Any] = ["text": text]
+        if let conversationId, conversationId > 0 { args["conversation_id"] = conversationId }
+        return try await call("ios/speech_polish", args: args)
     }
 
     // MARK: - Auxiliary Panel Git Endpoints
@@ -988,6 +1010,7 @@ final class CodegClient {
     }
 
     private func isJSONNull(_ data: Data) -> Bool {
+        guard data.count < 64 else { return false }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return text == "null"
     }

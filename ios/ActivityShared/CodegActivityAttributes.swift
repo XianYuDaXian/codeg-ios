@@ -44,6 +44,11 @@ struct CodegActivityAttributes: ActivityAttributes {
 
         var compactPhase: String {
             if isRecordingVoice { return "语音" }
+            if activityState == CodegActivityState.waiting {
+                if phaseLabel.contains("询问") || phaseLabel.contains("提问") { return "提问" }
+                if phaseLabel.contains("计划") { return "计划" }
+                return "权限"
+            }
             guard activityState == CodegActivityState.running else { return CodegActivityState.compact(for: activityState) }
             if commandDescription != nil { return "命令" }
             if phaseLabel.contains("思考") { return "思考" }
