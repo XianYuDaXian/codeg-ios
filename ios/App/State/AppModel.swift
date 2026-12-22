@@ -319,7 +319,12 @@ final class AppModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
     private var speechContext: (server: UUID, conversation: Int?)?
-    private var islandVoiceTarget: IslandVoiceSession?
+    private var islandVoiceTarget: IslandVoiceSession? {
+        didSet {
+            let stage = islandVoiceTarget?.stage
+            keepAlive.setIslandVoiceActive(stage != nil && stage != .draft && stage != .error)
+        }
+    }
     private var islandTimeout: Task<Void, Never>?
 
     var apiClient: CodegClient? { client }
@@ -434,8 +439,11 @@ final class AppModel: ObservableObject {
         voice.onMeter = { [weak self] samples in
             guard let self, var target = self.islandVoiceTarget, self.isRecording,
                   target.stage == .starting || target.stage == .recording else { return }
-            target.stage = .recording
-            if target.started == nil { target.started = Date() }
+            if target.stage == .starting {
+                self.keepAlive.setAudioSuspended(true)
+                target.stage = .recording
+                target.started = Date()
+            }
             self.islandVoiceTarget = target
             self.showVoice(target, text: target.draft.isEmpty ? "正在聆听…" : String(target.draft.suffix(94)), samples: samples)
         }
@@ -1789,7 +1797,8 @@ final class AppModel: ObservableObject {
         voiceUI.isSpeechDraftUnrevised = true
         voiceUI.speechTranscript = ""
         voiceUI.polishedSpeechCandidate = nil
-        keepAlive.setAudioSuspended(true)
+        // Keep the existing playback route alive through the WebSocket handshake until the first PCM frame.
+        if !fromIsland { keepAlive.setAudioSuspended(true) }
         speechContext = (server.id, sessionId.flatMap(Int.init))
         voice.start(server: server, token: token, speechURL: speechURL, sessionId: sessionId)
     }

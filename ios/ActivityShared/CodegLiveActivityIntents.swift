@@ -29,6 +29,7 @@ struct IslandLabIntent: LiveActivityIntent {
 @available(iOS 17.0, *)
 struct CodegQuickPermissionIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "回复权限确认"
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Server ID")
     var serverId: String

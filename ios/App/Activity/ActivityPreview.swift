@@ -105,10 +105,7 @@ enum ActivityPreview {
     static func latestLine(_ raw: String, limit: Int) -> String {
         // Trim the stream before cleaning it so a long line keeps advancing with each chunk.
         let tail = String(raw.suffix(512))
-        for line in tail.split(whereSeparator: \.isNewline).reversed() {
-            let text = CodegPlainText.cleanSummary(String(line), maxChars: 512)
-            if !text.isEmpty { return String(text.suffix(limit)) }
-        }
-        return ""
+        let lines = tail.split(whereSeparator: \.isNewline).suffix(2).joined(separator: " ")
+        return String(CodegPlainText.cleanSummary(lines, maxChars: 512).suffix(limit))
     }
 }

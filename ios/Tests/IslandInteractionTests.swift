@@ -19,6 +19,11 @@ final class IslandInteractionTests: XCTestCase {
         XCTAssertTrue(ActivityPreview.finalReply([.init(id: "a", kind: .text("处理中")), tool]).isEmpty)
     }
 
+    func testProgressKeepsRecentLinesWithinBudget() {
+        XCTAssertEqual(ActivityPreview.latestLine("旧内容\n读取配置\n\n正在核对", limit: 40), "读取配置 正在核对")
+        XCTAssertEqual(ActivityPreview.latestLine("旧内容\n正在核对", limit: 2), "核对")
+    }
+
     func testActivitySwitchOwnsBackgroundDeliveryEvenWhenLocked() {
         for state in ["waiting", "completed", "failed", "cancelled"] {
             for locked in [false, true] {

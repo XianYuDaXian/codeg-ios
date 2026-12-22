@@ -2227,6 +2227,8 @@ final class ChatSession: ObservableObject {
     private func currentPhaseLabel() -> String {
         for block in liveBlocks.reversed() {
             switch block.kind {
+            case .toolCall:
+                return "正在执行工具"
             case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 return "正在回复"
             case .thinking(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:

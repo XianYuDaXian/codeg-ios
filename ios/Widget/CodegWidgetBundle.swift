@@ -292,14 +292,17 @@ private struct IslandBody: View {
                     }
                 }.frame(height: 18)
                 faded(state.displayText, lines: 1)
-            } else if state.voice == nil, let detail = state.detail, let file = detail.tool,
-                      let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
-                HStack(spacing: 8) {
-                    Text(verbatim: file).lineLimit(1).truncationMode(.middle)
-                    Text("+\(plus)").foregroundStyle(.green).layoutPriority(1)
-                    Text("−\(minus)").foregroundStyle(.red).layoutPriority(1)
-                }.monospacedDigit()
-                if !state.summaryText.isEmpty { faded(state.summaryText, lines: 1).opacity(0.68) }
+            } else if state.voice == nil, let detail = state.detail, let file = detail.tool {
+                if let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
+                    HStack(spacing: 8) {
+                        Text(verbatim: file).lineLimit(1).truncationMode(.middle)
+                        Text("+\(plus)").foregroundStyle(.green).layoutPriority(1)
+                        Text("−\(minus)").foregroundStyle(.red).layoutPriority(1)
+                    }.monospacedDigit()
+                } else {
+                    faded(file, lines: state.summaryText.isEmpty ? 2 : 1)
+                }
+                if !state.summaryText.isEmpty { faded(state.summaryText, lines: 1).opacity(0.72) }
             } else { faded(state.displayText, lines: 2) }
         }
         .font(.system(size: state.labStyle?.font ?? 13)).foregroundStyle(.white.opacity(0.94))

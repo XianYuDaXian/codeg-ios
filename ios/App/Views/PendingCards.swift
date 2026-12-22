@@ -43,6 +43,7 @@ struct QuestionCard: View {
     let pending: PendingQuestion
     var availableHeight: CGFloat = 720
     @FocusState private var focusedOther: String?
+    @State private var questionHeight: CGFloat = 460
     var onSubmit: ([(questionId: String, labels: [String])]) -> Void
     var onSkip: () -> Void
     @State private var picks: [String: Set<String>] = [:]
@@ -62,6 +63,13 @@ struct QuestionCard: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.onChange(of: geo.size.height, initial: true) { _, height in
+                                if height > 0 { questionHeight = ceil(height) }
+                            }
+                        }
+                    }
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollDismissesKeyboard(.interactively)
@@ -72,7 +80,7 @@ struct QuestionCard: View {
                     if let id = focusedOther { reader.scrollTo("other-" + id, anchor: .bottom) }
                 }
             }
-            .frame(maxHeight: max(100, min(460, availableHeight - 292)))
+            .frame(height: min(questionHeight, max(100, min(460, availableHeight - 292))))
             .layoutPriority(1)
             HStack(spacing: CodegTheme.s8) {
                 Button("跳过", action: onSkip)

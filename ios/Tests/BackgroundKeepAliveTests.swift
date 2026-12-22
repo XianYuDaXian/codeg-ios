@@ -81,6 +81,25 @@ final class BackgroundKeepAliveTests: XCTestCase {
     }
 
     @MainActor
+    func testIslandVoiceKeepsTurnAliveOnlyThroughCaptureAndProcessing() throws {
+        let (keepAlive, runtime, audio, cleanup) = try makeSubject()
+        defer { cleanup() }
+        keepAlive.beginTurn(key: "voice")
+        keepAlive.setIslandVoiceActive(true)
+        XCTAssertTrue(audio.isActive)
+        keepAlive.setAudioSuspended(true)
+        keepAlive.endTurn()
+        XCTAssertFalse(audio.isActive)
+        XCTAssertTrue(keepAlive.hasActiveBackgroundTask)
+        keepAlive.setAudioSuspended(false)
+        XCTAssertFalse(audio.isActive)
+        keepAlive.setIslandVoiceActive(false)
+        XCTAssertFalse(keepAlive.hasActiveBackgroundTask)
+        XCTAssertEqual(runtime.begins.count, 1)
+        XCTAssertEqual(runtime.endedIds.count, 1)
+    }
+
+    @MainActor
     func testTurnStartAcquiresImmediatelyWithoutActivityAndDeduplicatesFrames() throws {
         let (keepAlive, runtime, audio, cleanup) = try makeSubject()
         defer { cleanup() }
