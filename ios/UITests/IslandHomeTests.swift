@@ -16,26 +16,23 @@ final class IslandHomeTests: XCTestCase {
         // CI uses an iPhone 16. The pill is centered 37 points from the top.
         guard size.width == 393, size.height == 852 else { throw XCTSkip("Requires iPhone 16 simulator") }
         XCUIDevice.shared.press(.home)
-        // The process can switch between suspended and running during the Home animation.
-        let backgroundStates: [XCUIApplication.State] = [.runningBackground, .runningBackgroundSuspended]
-        let deadline = Date().addingTimeInterval(12)
-        var state = app.state
-        while !backgroundStates.contains(state), Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-            state = app.state
-        }
-        print("Home transition: \(state.rawValue)")
-        guard backgroundStates.contains(state) else { return XCTFail("Home transition failed: \(state.rawValue)") }
+        // XCTest can report the activity host as foreground while SpringBoard shows Home.
+        // Verify the actual Home screen here and the in-app background-only readback below.
         let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let icon = home.icons.firstMatch
+        guard icon.waitForExistence(timeout: 10) else {
+            return XCTFail("Home icons unavailable: \(home.debugDescription.prefix(2000))")
+        }
+        print("Home visible, XCTest app state: \(app.state.rawValue)")
         let pill = home.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 37 / size.height))
         // Step 2 is still inside the initial background grace period. Require a later frame.
         sleep(21)
         for _ in 0..<3 {
             sleep(1)
             pill.tap()
-            if app.wait(for: .runningForeground, timeout: 2) { break }
+            if icon.waitForNonExistence(timeout: 3) && app.wait(for: .runningForeground, timeout: 2) { break }
         }
-        guard app.state == .runningForeground else {
+        guard !icon.exists, app.state == .runningForeground else {
             add(XCTAttachment(screenshot: XCUIScreen.main.screenshot()))
             print(home.debugDescription.prefix(2500))
             app.activate()
