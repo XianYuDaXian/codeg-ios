@@ -131,17 +131,7 @@ struct IslandPreviewCard: View {
                 statusHeader
             }
 
-            Text(state.sessionTitle)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-
-            IslandDebugActivityLines(state: state)
-            IslandDebugProgressStrip(state: state)
-            if state.style.showDebugStrip {
-                IslandDebugMetadataStrip(state: state, isStale: false)
-            }
-            previewActionBar
+            IslandDebugPanel(state: state, controls: previewActionBar)
         }
         .padding(14)
         .background(Color.black, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
@@ -200,68 +190,7 @@ struct IslandPreviewCard: View {
         .lineLimit(1)
     }
 
-    @ViewBuilder
     private var previewActionBar: some View {
-        HStack(spacing: 8) {
-            if state.activityState == IslandDebugState.waiting {
-                pillButton("允许", systemImage: "checkmark", bg: Color(red: 0.88, green: 0.48, blue: 0.32), fg: .white) {
-                    onTapAction(.allow)
-                }
-                pillButton("拒绝", systemImage: "xmark", bg: .white.opacity(0.16), fg: .white) {
-                    onTapAction(.deny)
-                }
-            } else if state.isRecordingVoice {
-                pillButton("停录音", systemImage: "mic.slash.fill", bg: Color.red.opacity(0.28), fg: Color(red: 1, green: 0.55, blue: 0.55)) {
-                    onTapAction(.toggleVoice)
-                }
-                pillButton("下一步", systemImage: "forward.fill", bg: Color.blue.opacity(0.32), fg: .white) {
-                    onTapAction(.nextStep)
-                }
-            } else if state.isLive {
-                pillButton("下一步", systemImage: "forward.fill", bg: Color.blue.opacity(0.32), fg: .white) {
-                    onTapAction(.nextStep)
-                }
-                pillButton("终止", systemImage: "stop.fill", bg: Color.red.opacity(0.20), fg: Color(red: 1, green: 0.45, blue: 0.43)) {
-                    onTapAction(.cancel)
-                }
-            } else {
-                if let suggestion = state.usableSuggestion {
-                    pillButton(suggestion, systemImage: "arrow.up.circle.fill", bg: Color.blue.opacity(0.36), fg: .white) {
-                        onTapAction(.applySuggestion)
-                    }
-                } else {
-                    pillButton("重播", systemImage: "arrow.clockwise", bg: Color.blue.opacity(0.32), fg: .white) {
-                        onTapAction(.replay)
-                    }
-                }
-                pillButton("结束", systemImage: "xmark.circle", bg: .white.opacity(0.14), fg: .white.opacity(0.9)) {
-                    onTapAction(.end)
-                }
-            }
-        }
-        .frame(height: 36)
-    }
-
-    private func pillButton(
-        _ title: String,
-        systemImage: String,
-        bg: Color,
-        fg: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(fg)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-            .background(bg, in: Capsule())
-        }
-        .buttonStyle(.plain)
+        IslandDebugControls(state: state, previewAction: onTapAction)
     }
 }

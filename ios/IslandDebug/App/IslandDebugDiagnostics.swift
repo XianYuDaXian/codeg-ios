@@ -197,11 +197,7 @@ enum IslandDebugDiagnosticsCollector {
             hints.append("独立 App Group (\(IslandDebugConstants.appGroupId)) 容器不可用：这不影响 Activity.request 调用，但无法读取扩展渲染心跳（可能因安装方式未保留 ldid entitlements）。")
         }
         if s.activeActivityCount > 0 && s.heartbeat.renderCount == 0 {
-            if s.installLocationKind.contains("RootHide") {
-                hints.append("Activity.request 已成功且活动存活，但尚未收到扩展渲染心跳：在 RootHide jbroot/Applications 下，chronod/pluginkit 可能未自动索引 .deb 内的 .appex。建议先检查锁屏/灵动岛是否显示；若完全不显示，可尝试 uicache + 注销桌面，或改用同构未签名 IPA 对比验证是否为安装容器限制。")
-            } else {
-                hints.append("活动已创建但未记录到扩展渲染心跳：请锁屏或回到桌面触发系统渲染后再点「刷新诊断」。")
-            }
+            hints.append("未采集到扩展心跳。系统可能限制扩展写入；心跳为 0 不能判断是否显示。请以真机画面为准，结合 INTENT 和 READBACK 核对交互及数据更新。")
         }
         if let err = s.lastErrorSummary, !err.isEmpty {
             if err.lowercased().contains("visibility") || err.lowercased().contains("foreground") {

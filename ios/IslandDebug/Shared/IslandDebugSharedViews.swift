@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 
 struct IslandDebugAgentMark: View {
@@ -150,5 +151,123 @@ struct IslandDebugMetadataStrip: View {
         .font(.system(size: 10, weight: .medium, design: .monospaced))
         .foregroundStyle(.white.opacity(0.50))
         .lineLimit(1)
+    }
+}
+
+extension IslandDebugAttributes.ContentState {
+    var islandActions: [IslandDebugIntentAction] {
+        if activityState == IslandDebugState.waiting { return [.allow, .deny] }
+        if isLive { return [.toggleVoice, .cancel] }
+        return [usableSuggestion == nil ? .replay : .applySuggestion, .end]
+    }
+
+    var showsComposer: Bool { isLive && activityState != IslandDebugState.waiting }
+
+    mutating func toggleRecordingSimulation() {
+        isRecordingVoice.toggle()
+        commandDescription = nil
+        phaseLabel = isRecordingVoice ? "录音模拟" : "流式回复"
+        summaryText = isRecordingVoice ? "正在模拟语音转写 · 未开启麦克风" : "已停止模拟录音，可继续输入"
+        streamChunk += 1
+        updatedAt = Date().timeIntervalSince1970 * 1000
+    }
+}
+
+struct IslandDebugPanel<Controls: View>: View {
+    let state: IslandDebugAttributes.ContentState
+    let controls: Controls
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .vertical) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(state.sessionTitle.replacingOccurrences(of: "[模拟] ", with: ""))
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    descriptionText.lineLimit(2, reservesSpace: true)
+                }.fixedSize(horizontal: false, vertical: true)
+                descriptionText.lineLimit(2)
+                descriptionText.lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            IslandDebugProgressStrip(state: state)
+            controls.fixedSize(horizontal: false, vertical: true).layoutPriority(2)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 6)
+        .padding(.bottom, 5)
+    }
+
+    private var descriptionText: some View {
+        let detail = [state.pendingActionTitle ?? state.commandDescription, state.summaryText]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return Text(verbatim: detail.isEmpty ? state.phaseLabel : detail)
+            .font(.system(size: state.style.clampedFont))
+            .foregroundStyle(.white.opacity(0.84))
+            .truncationMode(.tail)
+    }
+}
+
+struct IslandDebugControls: View {
+    let state: IslandDebugAttributes.ContentState
+    var previewAction: ((IslandDebugIntentAction) -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if state.showsComposer, let url = IslandDebugLink.url(action: "compose") {
+                Link(destination: url) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "keyboard")
+                        Text("输入…").lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.forward.app").font(.caption)
+                    }
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal, 13)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(.white.opacity(0.13), in: Capsule())
+                    .contentShape(Capsule())
+                }.accessibilityLabel("打开调试输入框")
+            }
+            ForEach(state.islandActions, id: \.rawValue) { action in
+                if let previewAction {
+                    Button { previewAction(action) } label: { label(action) }
+                } else {
+                    Button(intent: IslandDebugActionIntent(action: action, payload: action == .applySuggestion ? state.usableSuggestion ?? "" : "")) {
+                        label(action)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(height: 40)
+        .padding(.horizontal, 6)
+    }
+
+    @ViewBuilder private func label(_ action: IslandDebugIntentAction) -> some View {
+        switch action {
+        case .toggleVoice:
+            icon(state.isRecordingVoice ? "mic.slash.fill" : "mic.fill", name: state.isRecordingVoice ? "停止模拟录音" : "模拟录音", color: state.isRecordingVoice ? .red : .white)
+        case .cancel: icon("stop.fill", name: "终止任务", color: .red)
+        case .allow: pill("允许", color: .orange)
+        case .deny: pill("拒绝", color: .gray)
+        case .applySuggestion: pill(state.usableSuggestion ?? "继续", color: .blue)
+        case .replay: pill("重播", color: .blue)
+        case .end: pill("结束", color: .gray)
+        case .nextStep: pill("下一步", color: .blue)
+        }
+    }
+
+    private func icon(_ symbol: String, name: String, color: Color) -> some View {
+        Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(color).frame(width: 44, height: 40)
+            .background(color.opacity(0.16), in: Capsule()).contentShape(Capsule()).accessibilityLabel(name)
+    }
+
+    private func pill(_ title: String, color: Color) -> some View {
+        Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+            .lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity, minHeight: 36)
+            .background(color.opacity(0.38), in: Capsule()).contentShape(Capsule())
     }
 }

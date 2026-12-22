@@ -47,23 +47,7 @@ struct CodegIslandDebugLiveActivity: Widget {
                         .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(state.sessionTitle.isEmpty ? "[模拟] Codeg Island Debug" : state.sessionTitle)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        IslandDebugActivityLines(state: state)
-                            .id(state.updatedAt)
-                        IslandDebugProgressStrip(state: state)
-                        if state.style.showDebugStrip {
-                            IslandDebugMetadataStrip(state: state, isStale: context.isStale)
-                        }
-                        actionBar(context)
-                            .layoutPriority(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
-                    .padding(.top, 2)
+                    IslandDebugPanel(state: state, controls: IslandDebugControls(state: state))
                 }
             } compactLeading: {
                 HStack(spacing: 4) {
@@ -102,6 +86,7 @@ struct CodegIslandDebugLiveActivity: Widget {
                     size: 19
                 )
             }
+            .contentMargins(.horizontal, 12, for: .expanded)
             .keylineTint(accent)
             .widgetURL(IslandDebugLink.url(action: "open", scenarioId: context.attributes.scenarioId))
         }
@@ -133,7 +118,7 @@ struct CodegIslandDebugLiveActivity: Widget {
             if state.style.showDebugStrip {
                 IslandDebugMetadataStrip(state: state, isStale: context.isStale)
             }
-            actionBar(context)
+            IslandDebugControls(state: state)
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 12)
@@ -162,84 +147,5 @@ struct CodegIslandDebugLiveActivity: Widget {
         .font(.system(size: 12, weight: .semibold))
         .lineLimit(1)
         .minimumScaleFactor(0.8)
-    }
-
-    @ViewBuilder
-    private func actionBar(_ context: ActivityViewContext<IslandDebugAttributes>) -> some View {
-        let state = context.state
-        HStack(spacing: 8) {
-            if state.activityState == IslandDebugState.waiting {
-                Button(intent: IslandDebugActionIntent(action: .allow)) {
-                    actionLabel("允许", systemImage: "checkmark", fg: .white, bg: Color(red: 0.88, green: 0.48, blue: 0.32))
-                }
-                .buttonStyle(.plain)
-
-                Button(intent: IslandDebugActionIntent(action: .deny)) {
-                    actionLabel("拒绝", systemImage: "xmark", fg: .white.opacity(0.92), bg: .white.opacity(0.16))
-                }
-                .buttonStyle(.plain)
-            } else if state.isRecordingVoice {
-                Button(intent: IslandDebugActionIntent(action: .toggleVoice)) {
-                    actionLabel("停录音", systemImage: "mic.slash.fill", fg: Color(red: 1, green: 0.55, blue: 0.55), bg: Color.red.opacity(0.24))
-                }
-                .buttonStyle(.plain)
-
-                Button(intent: IslandDebugActionIntent(action: .nextStep)) {
-                    actionLabel("下一步", systemImage: "forward.fill", fg: .white, bg: Color.blue.opacity(0.34))
-                }
-                .buttonStyle(.plain)
-            } else if state.isLive {
-                Button(intent: IslandDebugActionIntent(action: .nextStep)) {
-                    actionLabel("下一步", systemImage: "forward.fill", fg: .white, bg: Color.blue.opacity(0.34))
-                }
-                .buttonStyle(.plain)
-
-                Button(intent: IslandDebugActionIntent(action: .cancel)) {
-                    actionLabel("终止", systemImage: "stop.fill", fg: Color(red: 1, green: 0.45, blue: 0.43), bg: Color.red.opacity(0.20))
-                }
-                .buttonStyle(.plain)
-
-                if let voiceURL = IslandDebugLink.url(action: "voice", scenarioId: context.attributes.scenarioId) {
-                    Link(destination: voiceURL) {
-                        actionLabel("录音", systemImage: "mic.fill", fg: .white, bg: .white.opacity(0.15))
-                            .frame(minWidth: 68)
-                    }
-                }
-            } else {
-                if let suggestion = state.usableSuggestion {
-                    Button(intent: IslandDebugActionIntent(action: .applySuggestion, payload: suggestion)) {
-                        actionLabel(suggestion, systemImage: "arrow.up.circle.fill", fg: .white, bg: Color.blue.opacity(0.36))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(intent: IslandDebugActionIntent(action: .replay)) {
-                        actionLabel("重播", systemImage: "arrow.clockwise", fg: .white, bg: Color.blue.opacity(0.34))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button(intent: IslandDebugActionIntent(action: .end)) {
-                    actionLabel("结束", systemImage: "xmark.circle", fg: .white.opacity(0.9), bg: .white.opacity(0.14))
-                        .frame(maxWidth: 84)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(height: 36)
-    }
-
-    private func actionLabel(_ text: String, systemImage: String, fg: Color, bg: Color) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: systemImage)
-                .font(.system(size: 11.5, weight: .semibold))
-            Text(text)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(fg)
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-        .background(bg, in: Capsule())
-        .contentShape(Capsule())
     }
 }

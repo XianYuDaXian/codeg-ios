@@ -10,7 +10,10 @@ final class IslandDebugController: ObservableObject {
     @Published var selectedScenario: IslandDebugScenario = .fullFlow
     @Published var selectedAgent: IslandDebugAgent = .agy
     @Published var style: IslandDebugStyle = .standard
-    @Published var stepIntervalSeconds: Double = 2.0
+    @Published var stepIntervalSeconds: Double = 1.0
+    @Published var showComposer = false
+    private var playbackLease: UIBackgroundTaskIdentifier = .invalid
+    private var updateTask: Task<Void, Never>?
 
     @Published private(set) var currentState: IslandDebugAttributes.ContentState
     @Published private(set) var isActivityActive: Bool = false
@@ -74,21 +77,51 @@ final class IslandDebugController: ObservableObject {
     }
 
     func startLiveActivity() {
-        lastErrorSummary = nil
-        startedAtMs = Date().timeIntervalSince1970 * 1000.0
-        revision += 1
-        stepIndex = 0
-        chunkIndex = 0
-        let state = selectedScenario.makeState(
-            stepIndex: 0,
-            chunkIndex: 0,
-            revision: revision,
-            startedAtMs: startedAtMs,
-            agent: selectedAgent,
-            style: style
-        )
-        currentState = state
-        requestOrReplaceActivity(with: state, scenarioId: selectedScenario.id)
+        startScenarioPlayback(selectedScenario, recreate: true)
+    }
+
+    func submitPreview(_ draft: String) {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        stopPlaybackOnly()
+        var next = currentState
+        next.summaryText = String(text.prefix(120))
+        next.commandDescription = nil
+        next.pendingActionTitle = nil
+        next.isRecordingVoice = false
+        next.activityState = IslandDebugState.running
+        next.phaseLabel = "输入预览"
+        next.streamChunk += 1
+        next.updatedAt = Date().timeIntervalSince1970 * 1000
+        currentState = next
+        if isActivityActive { pushUpdate(next, alert: nil) }
+        else { requestOrReplaceActivity(with: next, scenarioId: selectedScenario.id) }
+        showComposer = false
+    }
+
+    func sceneChanged(_ phase: ScenePhase) {
+        log("SCENE", "\(phase) playing=\(isPlaying) frame=\(currentState.frameTag)")
+        if phase == .background && isPlaying { acquirePlaybackLease() }
+        if phase == .active { releasePlaybackLease() }
+    }
+
+    // Finish the current finite demo if iOS grants time after leaving the app.
+    private func acquirePlaybackLease() {
+        guard playbackLease == .invalid else { return }
+        playbackLease = UIApplication.shared.beginBackgroundTask(withName: "Finish Island demo") { [weak self] in
+            Task { @MainActor in
+                self?.stopPlaybackOnly()
+                self?.statusSummary = "后台演示时间已用完，可继续播放"
+                self?.log("PLAY", "后台时间到期，已暂停")
+            }
+        }
+        log("PLAY", playbackLease == .invalid ? "系统未授予后台时间" : "申请短时后台播放成功")
+    }
+
+    private func releasePlaybackLease() {
+        guard playbackLease != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(playbackLease)
+        playbackLease = .invalid
     }
 
     func applyQuickPreset(_ preset: IslandDebugQuickPreset) {
@@ -115,7 +148,7 @@ final class IslandDebugController: ObservableObject {
         }
     }
 
-    func startScenarioPlayback(_ scenario: IslandDebugScenario? = nil) {
+    func startScenarioPlayback(_ scenario: IslandDebugScenario? = nil, recreate: Bool = false) {
         if let scenario {
             selectedScenario = scenario
         }
@@ -136,7 +169,7 @@ final class IslandDebugController: ObservableObject {
         )
         currentState = first
 
-        if activity == nil || activity?.activityState != .active {
+        if recreate || activity == nil || activity?.activityState != .active {
             guard requestOrReplaceActivity(with: first, scenarioId: selectedScenario.id) else {
                 return
             }
@@ -328,14 +361,9 @@ final class IslandDebugController: ObservableObject {
             applyQuickPreset(.cancelled)
 
         case .toggleVoice:
+            stopPlaybackOnly()
             var next = currentState
-            next.isRecordingVoice.toggle()
-            next.phaseLabel = next.isRecordingVoice ? "录音模拟" : "流式回复"
-            next.summaryText = next.isRecordingVoice
-                ? "[纯UI模拟·未开麦克风] 正在模拟录音输入…"
-                : "已停止模拟录音，恢复普通流式预览"
-            next.streamChunk += 1
-            next.updatedAt = Date().timeIntervalSince1970 * 1000.0
+            next.toggleRecordingSimulation()
             currentState = next
             statusSummary = next.isRecordingVoice ? "已开启录音模拟" : "已停止录音模拟"
             pushUpdate(next, alert: nil)
@@ -349,6 +377,7 @@ final class IslandDebugController: ObservableObject {
         case .end:
             endCurrentActivity()
         }
+        await updateTask?.value
         await refreshDiagnostics(probeWidgetCenter: false)
     }
 
@@ -359,8 +388,9 @@ final class IslandDebugController: ObservableObject {
         }
         lastIntentNotice = "通过灵动岛链接打开：action=\(target.action)"
         log("URL", "onOpenURL action=\(target.action) scenario=\(target.scenarioId ?? "nil")")
-        if target.action == "voice" {
-            applyQuickPreset(.recording)
+        if target.action == "compose" {
+            stopPlaybackOnly()
+            showComposer = true
         }
         Task { await refreshDiagnostics(probeWidgetCenter: false) }
     }
@@ -465,19 +495,21 @@ final class IslandDebugController: ObservableObject {
     ) {
         guard let active = activity else { return }
         let content = ActivityContent(state: state, staleDate: nil, relevanceScore: 1.0)
-        Task { [weak self] in
+        let previous = updateTask
+        previous?.cancel()
+        updateTask = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self, self.activity?.id == active.id else { return }
+            self.log("SEND", "提交 frame=\(state.frameTag) alert=\(alert != nil)")
             await active.update(content, alertConfiguration: alert)
-            await MainActor.run {
-                guard let self, self.activity?.id == active.id else { return }
-                let matched = (active.content.state == state)
-                self.log("UPDATE", "update 返回 frame=\(state.frameTag) matched=\(matched) alert=\(alert != nil)")
-                Task { await self.refreshDiagnostics(probeWidgetCenter: false) }
-            }
+            guard self.activity?.id == active.id else { return }
+            self.log("UPDATE", "系统更新已返回 frame=\(state.frameTag)，以 READBACK 确认数据；显示时机由系统决定")
         }
     }
 
     private func runPlaybackLoop(skipCurrentFrame: Bool) {
         playbackTask?.cancel()
+        if UIApplication.shared.applicationState == .background { acquirePlaybackLease() }
         let scenario = selectedScenario
         let version = revision
 
@@ -523,6 +555,7 @@ final class IslandDebugController: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
+            self.releasePlaybackLease()
             self.isPlaying = false
             self.statusSummary = "本轮流式播放完成（活动保持可见）"
             self.log("PLAY", "本轮流式播放结束")
@@ -532,6 +565,7 @@ final class IslandDebugController: ObservableObject {
     private func stopPlaybackOnly() {
         playbackTask?.cancel()
         playbackTask = nil
+        releasePlaybackLease()
         isPlaying = false
     }
 
@@ -575,7 +609,7 @@ final class IslandDebugController: ObservableObject {
             guard !Task.isCancelled, let self, self.activity?.id == activityId else { return }
             await self.refreshDiagnostics(probeWidgetCenter: false)
             if self.diagnostics.heartbeat.renderCount == 0 {
-                self.log("WARN", "活动已创建 4s，但未收到扩展渲染心跳（请锁屏或退回桌面观察，并检查诊断页）")
+                self.log("INFO", "未采集到心跳，请以实际岛面显示为准")
             } else {
                 self.log("OK", "已收到扩展渲染心跳：surface=\(self.diagnostics.heartbeat.lastRenderSurface ?? "?") count=\(self.diagnostics.heartbeat.renderCount)")
             }

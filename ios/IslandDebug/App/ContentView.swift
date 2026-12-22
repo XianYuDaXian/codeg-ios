@@ -3,6 +3,9 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var controller: IslandDebugController
     @State private var selectedTab: DebugTab = .controls
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var draft = ""
+    @FocusState private var editing: Bool
     @State private var copiedBanner: Bool = false
 
     enum DebugTab: String, CaseIterable, Identifiable {
@@ -44,6 +47,30 @@ struct ContentView: View {
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Codeg Island Debug")
             .navigationBarTitleDisplayMode(.inline)
+        }
+        .onChange(of: scenePhase) { _, phase in controller.sceneChanged(phase) }
+        .sheet(isPresented: $controller.showComposer) {
+            NavigationStack {
+                Form {
+                    TextField("输入要在岛上预览的内容", text: $draft, axis: .vertical)
+                        .lineLimit(2...5).focused($editing)
+                    Text("仅本地模拟，最多显示 120 字。内容也可能显示在锁屏上。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .navigationTitle("灵动岛输入预览")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { controller.showComposer = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("更新预览") { controller.submitPreview(draft); draft = "" }
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .onAppear { editing = true }
         }
     }
 
@@ -104,7 +131,7 @@ struct ContentView: View {
                 Button {
                     controller.startLiveActivity()
                 } label: {
-                    Label(controller.isActivityActive ? "重建灵动岛" : "启动灵动岛", systemImage: "play.fill")
+                    Label(controller.isActivityActive ? "重建并播放" : "启动并播放", systemImage: "play.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
@@ -196,6 +223,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Picker("间隔", selection: $controller.stepIntervalSeconds) {
+                        Text("0.5s").tag(0.5)
                         Text("1s").tag(1.0)
                         Text("2s").tag(2.0)
                         Text("4s").tag(4.0)
@@ -356,7 +384,7 @@ struct ContentView: View {
                     get: { controller.style.showDebugStrip },
                     set: { var s = controller.style; s.showDebugStrip = $0; controller.applyStyleChange(s) }
                 )) {
-                    Text("显示调试元数据条（frame / 状态 / 时间）")
+                    Text("锁屏显示调试元数据条（frame / 状态 / 时间）")
                         .font(.caption)
                 }
             }

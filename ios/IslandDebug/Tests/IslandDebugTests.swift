@@ -44,11 +44,29 @@ final class IslandDebugTests: XCTestCase {
         XCTAssertNotNil(done.usableSuggestion)
     }
 
+    func testMediaControlsAndVoiceStayInPlace() {
+        var state = IslandDebugScenario.fullFlow.makeState(stepIndex: 1, chunkIndex: 0, revision: 3, startedAtMs: 1, agent: .agy, style: .standard)
+        XCTAssertTrue(state.showsComposer)
+        XCTAssertEqual(state.islandActions, [.toggleVoice, .cancel])
+        XCTAssertFalse(IslandDebugActionIntent.openAppWhenRun)
+        let before = state.frameTag
+        state.toggleRecordingSimulation()
+        XCTAssertEqual(state.compactPhase, "录音")
+        XCTAssertNotEqual(before, state.frameTag)
+        XCTAssertNil(state.commandDescription)
+        XCTAssertEqual(state.islandActions, [.toggleVoice, .cancel])
+        state.toggleRecordingSimulation()
+        XCTAssertFalse(state.isRecordingVoice)
+        state.activityState = IslandDebugState.waiting
+        XCTAssertFalse(state.showsComposer)
+        XCTAssertEqual(state.islandActions, [.allow, .deny])
+    }
+
     func testLinkRoundTrip() {
-        let url = IslandDebugLink.url(action: "voice", scenarioId: "full-flow")
+        let url = IslandDebugLink.url(action: "compose", scenarioId: "full-flow")
         XCTAssertNotNil(url)
         let parsed = url.flatMap { IslandDebugLink.parse($0) }
-        XCTAssertEqual(parsed, IslandDebugLinkTarget(action: "voice", scenarioId: "full-flow"))
+        XCTAssertEqual(parsed, IslandDebugLinkTarget(action: "compose", scenarioId: "full-flow"))
 
         let foreign = URL(string: "codeg://session/abc")!
         XCTAssertNil(IslandDebugLink.parse(foreign))
