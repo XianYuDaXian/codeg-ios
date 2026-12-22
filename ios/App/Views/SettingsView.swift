@@ -102,7 +102,7 @@ struct SettingsView: View {
                             Text("灵动岛 / 实时活动")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("关闭后结束正在显示的实时活动。回合结束或需要你回应时，前台显示应用内提醒，后台发送系统通知。")
+                            Text("开启后，后台进度和提醒只显示在灵动岛与锁屏实时活动中。关闭后改用系统通知。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }

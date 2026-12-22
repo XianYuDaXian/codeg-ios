@@ -27,12 +27,7 @@ enum ActivityNotificationRouter {
             // Foreground (including currently viewed chat): always use in-app banner, never system notification.
             return .inAppBanner
         }
-        // Background or locked: always deliver system notification when Live Activity is off,
-        // locked, waiting for user input/approval, terminal, or Live Activity failed to show.
-        if !liveActivityEnabled || isDeviceLocked || isTerminal || isWaiting || !deliveredViaLiveActivity {
-            return .systemNotification
-        }
-        return .none
+        return liveActivityEnabled ? .none : .systemNotification
     }
 }
 
@@ -122,7 +117,8 @@ final class ActivityCoordinator {
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
-    private var voicePreviews: [String: String] = [:]
+    private var voicePreviews: [String: IslandVoice] = [:]
+    private var submitted: [String: CodegActivityAttributes.ContentState] = [:]
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
     private var deduplicator = ActivityNotificationDeduplicator()
@@ -155,6 +151,10 @@ final class ActivityCoordinator {
             if !isLiveActivityEnabled {
                 disableLiveActivitiesImmediately()
             } else {
+                let ids = Array(notificationIds.values)
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+                notificationIds.removeAll()
                 WidgetCenter.shared.reloadAllTimelines()
             }
         }
@@ -178,6 +178,8 @@ final class ActivityCoordinator {
             lastSummaryPushAt[key] = nil
             lastPhase[key] = nil
             lastExpansion[key] = nil
+            submitted[key] = nil
+            voicePreviews[key] = nil
             if let old = activities.removeValue(forKey: key) {
                 Task { await old.end(nil, dismissalPolicy: .immediate) }
             }
@@ -224,6 +226,8 @@ final class ActivityCoordinator {
         for task in observation.values { task.cancel() }
         observation.removeAll()
         lastExpansion.removeAll()
+        voicePreviews.removeAll()
+        submitted.removeAll()
         let tracked = activities
         activities.removeAll()
         onActiveCountChanged?(0)
@@ -237,6 +241,7 @@ final class ActivityCoordinator {
 
     /// Requests system notification permission proactively while in foreground so background alerts work.
     func requestNotificationAuthorizationIfNeeded() async {
+        guard !isLiveActivityEnabled else { return }
         claimNotificationDelegateIfVacant()
         guard UIApplication.shared.applicationState == .active else { return }
         let center = UNUserNotificationCenter.current()
@@ -311,6 +316,10 @@ final class ActivityCoordinator {
         pendingSummaries.removeAll()
         for task in observation.values { task.cancel() }
         observation.removeAll()
+        submitted.removeAll()
+        voicePreviews.removeAll()
+        for task in deferredEndTasks.values { task.cancel() }
+        deferredEndTasks.removeAll()
         let live = activities
         activities.removeAll()
         onActiveCountChanged?(0)
@@ -339,21 +348,19 @@ final class ActivityCoordinator {
         emit("session.open", UUID().uuidString, payload)
     }
 
-    func updateVoiceOverlay(serverId: String, sessionId: String, isRecording: Bool, transcript: String) {
+    func updateVoiceOverlay(serverId: String, sessionId: String, voice: IslandVoice?) {
         guard isLiveActivityEnabled else { return }
+        let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
+        voicePreviews[key] = voice
         enqueue { [weak self] in
-            guard let self, self.isLiveActivityEnabled else { return }
-            let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
-            guard let activity = self.activities[key] else { return }
-            var next = activity.content.state
-            next.isRecordingVoice = isRecording
+            guard let self, self.isLiveActivityEnabled, let activity = self.activities[key],
+                  self.voicePreviews[key] == voice else { return }
+            var next = self.submitted[key] ?? activity.content.state
+            next.voice = voice
+            next.isRecordingVoice = voice?.stage == .recording
             next.updatedAt = Date().timeIntervalSince1970 * 1000
-            let preview = String(transcript.suffix(120))
-            self.voicePreviews[key] = isRecording ? preview : nil
-            next.phaseLabel = isRecording ? "语音输入" : "录音结束"
-            next.summaryText = preview.isEmpty ? (isRecording ? "正在聆听…" : "录音结束") : preview
-            let content = ActivityContent(state: next, staleDate: Self.freshStaleDate(Int64(Date().timeIntervalSince1970 * 1000)))
-            await activity.update(content)
+            self.submitted[key] = next
+            await activity.update(ActivityContent(state: next, staleDate: Self.freshStaleDate(Int64(next.updatedAt))))
         }
     }
 
@@ -456,6 +463,8 @@ final class ActivityCoordinator {
         if let active = activities[key], active.activityState == .dismissed || active.activityState == .ended {
             observation.removeValue(forKey: key)?.cancel()
             activities[key] = nil
+            submitted[key] = nil
+            voicePreviews[key] = nil
             ClientLog.shared.record("activity", "detached expired instance")
         }
         if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
@@ -468,10 +477,11 @@ final class ActivityCoordinator {
             || previous?.state != update.state
             || previous?.pendingRequestId != update.pendingRequestId
         let now = Date()
-        let current = activities[key]?.content.state
+        // ActivityKit's observed state may still be one or more updates behind the stream.
+        let current = submitted[key] ?? activities[key]?.content.state
         if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
            current?.phaseLabel == update.phaseLabel, current?.summaryText == update.summaryText,
-           current?.promptSuggestion == update.promptSuggestion,
+           current?.detail == update.detail,
            current?.commandDescription == update.commandDescription, current?.sessionTitle == update.sessionTitle {
             return
         }
@@ -506,6 +516,7 @@ final class ActivityCoordinator {
         var enriched = update
         // The server activity index carries timestamps and status only.
         if source == .reconcile, let current, !changedServerTurn, current.activityState == update.state {
+            enriched.detail = current.detail
             enriched.agentType = current.agentType
             enriched.summaryText = current.summaryText
             enriched.phaseLabel = current.phaseLabel
@@ -533,10 +544,8 @@ final class ActivityCoordinator {
             pendingRequestId: enriched.pendingRequestId
         )
 
-        if let preview = voicePreviews[key] {
-            enriched.isRecordingVoice = true
-            enriched.summaryText = preview.isEmpty ? "正在聆听…" : preview
-        }
+        enriched.voice = voicePreviews[key]
+        enriched.isRecordingVoice = enriched.voice?.stage == .recording
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
         let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
@@ -560,28 +569,18 @@ final class ActivityCoordinator {
 
         var deliveredViaLiveActivity = false
         if isLiveActivityEnabled {
-            let preliminaryRoute = wantsAlert
-                ? ActivityNotificationRouter.route(
-                    state: enriched.state,
-                    isAppForeground: isAppForeground,
-                    isDeviceLocked: locked,
-                    liveActivityEnabled: true,
-                    deliveredViaLiveActivity: true
-                )
-                : .none
             let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
             let progressAlert = focus.accepts(key) && source == .live && !locked && !isAppForeground &&
                 ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
                                              newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
                                              elapsed: elapsed)
-            // Avoid double alert chime when a system notification will be posted for the same event.
             let needsAction = wantsAlert && enriched.state == CodegActivityState.waiting && !isAppForeground && !locked
-            let alertConfig = (preliminaryRoute != .systemNotification && (progressAlert || needsAction)) ? Self.alertConfiguration(for: enriched) : nil
+            let alertConfig = progressAlert || needsAction ? Self.alertConfiguration(for: enriched) : nil
             if alertConfig != nil { lastExpansion[key] = now }
 
             if CodegActivityState.isTerminal(enriched.state) {
                 if let activity = activities[key] {
-                    // Keep the activity interactive for a late suggestion even when the turn ended in-app.
+                    submitted[key] = content.state
                     await publish(content, to: activity, alert: alertConfig)
                     deliveredViaLiveActivity = true
                     deferredEndTasks[key]?.cancel()
@@ -589,13 +588,16 @@ final class ActivityCoordinator {
                         try? await Task.sleep(nanoseconds: 300_000_000_000)
                         guard !Task.isCancelled, let self, self.generation == gen else { return }
                         guard let current = self.activities[key],
-                              CodegActivityState.isTerminal(current.content.state.activityState) else { return }
+                              CodegActivityState.isTerminal(self.submitted[key]?.activityState ?? current.content.state.activityState) else { return }
+                        self.submitted[key] = nil
+                        self.voicePreviews[key] = nil
                         self.activities.removeValue(forKey: key)
                         self.observation.removeValue(forKey: key)?.cancel()
                         await current.end(current.content, dismissalPolicy: .immediate)
                     }
                 }
             } else if let activity = activities[key] {
+                submitted[key] = content.state
                 await publish(content, to: activity, alert: alertConfig)
                 deliveredViaLiveActivity = true
                 guard generation == gen else { return }
@@ -615,6 +617,7 @@ final class ActivityCoordinator {
                         return
                     }
                     activities[key] = activity
+                    submitted[key] = content.state
                     ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
                     observation[key] = Task { @MainActor in
                         for await observed in activity.contentUpdates {
@@ -695,7 +698,7 @@ final class ActivityCoordinator {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, self.activities[key]?.id == activity.id,
-                  self.known[key]?.updatedAt == Int64(expected.updatedAt) else { return }
+                  self.submitted[key] == expected else { return }
             let observed = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
             ClientLog.shared.record("activity", "check revision=\(Int64(observed.content.state.updatedAt)) matches=\(observed.content.state == expected)")
             guard observed.content.state != expected, observed.content.state.updatedAt <= expected.updatedAt else { return }
@@ -739,8 +742,8 @@ final class ActivityCoordinator {
     private func markStale() async {
         guard isLiveActivityEnabled else { return }
         let now = Date()
-        for activity in activities.values {
-            let state = activity.content.state
+        for (key, activity) in activities {
+            let state = submitted[key] ?? activity.content.state
             await activity.update(ActivityContent(state: state, staleDate: now))
         }
     }
@@ -798,6 +801,8 @@ final class ActivityCoordinator {
 
     private func endMissing(_ key: String) async {
         known[key] = nil
+        submitted[key] = nil
+        voicePreviews[key] = nil
         lastSummaryPushAt[key] = nil
         guard let activity = activities.removeValue(forKey: key) else { return }
         await activity.end(nil, dismissalPolicy: .immediate)
@@ -814,7 +819,7 @@ final class ActivityCoordinator {
             serverId: update.serverId,
             turnId: update.turnId
         ) else { return }
-        guard await notificationAllowed() else { return }
+        guard !isLiveActivityEnabled, await notificationAllowed(), !isLiveActivityEnabled else { return }
         let center = UNUserNotificationCenter.current()
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         if let previous = notificationIds[key] {
@@ -880,8 +885,7 @@ final class ActivityCoordinator {
         for update: ActivityUpdate,
         staleDate: Date?
     ) -> ActivityContent<CodegActivityAttributes.ContentState> {
-        ActivityContent(
-            state: CodegActivityAttributes.ContentState(
+        var state = CodegActivityAttributes.ContentState(
                 turnId: update.turnId,
                 activityState: update.state,
                 startedAt: Double(update.startedAt > 0 ? update.startedAt : update.updatedAt),
@@ -892,14 +896,20 @@ final class ActivityCoordinator {
                 summaryText: update.summaryText,
                 agentType: update.agentType,
                 commandDescription: update.commandDescription,
-                promptSuggestion: update.promptSuggestion,
+                promptSuggestion: nil,
                 pendingActionTitle: update.pendingActionTitle,
                 pendingRequestId: update.pendingRequestId,
                 pendingAllowOptionId: update.pendingAllowOptionId,
                 pendingDenyOptionId: update.pendingDenyOptionId,
                 connectionId: update.connectionId,
                 isRecordingVoice: update.isRecordingVoice
-            ),
+            )
+        state.detail = update.detail
+        state.voice = update.voice
+        state.sessionTitle = String(state.sessionTitle.prefix(88))
+        state.pendingActionTitle = state.pendingActionTitle.map { String($0.prefix(120)) }
+        return ActivityContent(
+            state: state,
             staleDate: staleDate,
             relevanceScore: CodegActivityState.isTerminal(update.state) ? 0.6 : 1.0
         )
@@ -971,6 +981,8 @@ private struct ActivityUpdate {
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
+    var voice: IslandVoice?
+    var detail: IslandDetail?
     var isRecordingVoice: Bool
     var forceRefresh: Bool
     var newTurn: Bool
@@ -1006,6 +1018,7 @@ private struct ActivityUpdate {
         self.pendingAllowOptionId = payload["pendingAllowOptionId"] as? String
         self.pendingDenyOptionId = payload["pendingDenyOptionId"] as? String
         self.connectionId = payload["connectionId"] as? String
+        self.detail = payload["islandDetail"] as? IslandDetail
         self.isRecordingVoice = (payload["isRecordingVoice"] as? Bool) ?? false
         self.newTurn = payload["newTurn"] as? Bool ?? false
         self.forceRefresh = (payload["forceRefresh"] as? Bool) ?? false
@@ -1094,13 +1107,6 @@ final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegat
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        if let reply = response as? UNTextInputNotificationResponse, response.actionIdentifier == IslandReply.action {
-            let info = response.notification.request.content.userInfo
-            guard let server = info["serverId"] as? String, let session = info["sessionId"] as? String,
-                  let connection = info["connectionId"] as? String, let question = info["questionId"] as? String else { return }
-            await IslandReply.receive(server, session, connection, question, reply.userText, response.notification.date)
-            return
-        }
         guard let url = Self.destination(response.notification.request.content.userInfo) else { return }
         await MainActor.run { receive(url) }
     }
@@ -1110,7 +1116,6 @@ final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegat
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         _ = center
-        if notification.request.content.categoryIdentifier == IslandReply.category { return [.banner] }
         // Foreground alerts use the in-app banner; suppress duplicate system banners while active.
         let isActive = await MainActor.run {
             UIApplication.shared.applicationState == .active

@@ -43,11 +43,25 @@ final class SilentAVAudioDriver: BackgroundAudioDriver {
         generation &+= 1
         let captured = generation
         let wav = Self.silentWavData()
+        // Prepare the shared route while foregrounded, without installing a microphone tap.
+        let prepareVoice = UIApplication.shared.applicationState == .active &&
+            AVAudioApplication.shared.recordPermission == .granted &&
+            UserDefaults.standard.bool(forKey: ActivityCoordinator.liveActivityEnabledKey)
         audioQueue.async { [weak self] in
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try session.setActive(true)
+                if prepareVoice {
+                    do {
+                        try session.setCategory(.playAndRecord, mode: .default, options: AudioGraph.recordingOptions)
+                        try session.setActive(true)
+                    } catch {
+                        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                        try session.setActive(true)
+                    }
+                } else {
+                    try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    try session.setActive(true)
+                }
                 let audioPlayer = try AVAudioPlayer(data: wav)
                 audioPlayer.numberOfLoops = -1
                 audioPlayer.volume = 0.0

@@ -4,6 +4,7 @@ import Foundation
 /// routes its emit events to the callbacks AppModel observes.
 @MainActor
 final class VoiceController {
+    var onMeter: (([Int]) -> Void)?
     var onTranscriptDelta: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -104,6 +105,8 @@ final class VoiceController {
 
     private func route(type: String, payload: [String: Any]) {
         switch type {
+        case "speech.meter":
+            if let levels = payload["levels"] as? [Int] { onMeter?(levels) }
         case Bridge.speechDelta:
             if let delta = payload["delta"] as? String {
                 onTranscriptDelta?(delta)

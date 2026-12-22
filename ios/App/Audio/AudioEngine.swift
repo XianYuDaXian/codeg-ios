@@ -111,6 +111,9 @@ final class AudioEngine {
         ttsClient = TTSClient()
     }
 
+    private var meter = IslandMeter()
+    private var captureWatchdog: Task<Void, Never>?
+
     private func startSpeech(id: String, serverId: String, payload: [String: Any]) {
         let baseURL = AudioProtocol.payloadString(payload, "baseURL") ?? ""
         let token = AudioProtocol.payloadString(payload, "token") ?? ""
@@ -202,6 +205,8 @@ final class AudioEngine {
     }
 
     private func resetReplay() {
+        captureWatchdog?.cancel()
+        captureWatchdog = nil
         recovery?.cancel()
         recovery = nil
         audioQueue?.cancel()
@@ -227,9 +232,18 @@ final class AudioEngine {
             try await graph.startCaptureAsync()
             guard current(generation, startedEpoch) else { return }
             speechPhase = .streaming
+            meter = IslandMeter()
+            captureWatchdog = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self, self.current(generation, startedEpoch),
+                      self.speechPhase == .streaming, self.meter.samples.isEmpty else { return }
+                self.failSpeech("未收到麦克风音频，请在会话中重试", generation: generation)
+            }
             drainAudio()
         } catch {
-            failSpeech(error.localizedDescription, generation: generation, code: "speech_failed")
+            let message = (error as NSError).code == 561145187
+                ? "系统未允许后台录音，请点按“打开录音”后重试" : error.localizedDescription
+            failSpeech(message, generation: generation, code: "speech_failed")
         }
     }
 
@@ -244,6 +258,10 @@ final class AudioEngine {
     }
 
     private func enqueueAudio(_ data: Data) {
+        if speechPhase == .streaming, let samples = meter.consume(data), let speechID {
+            captureWatchdog?.cancel()
+            host?.noteMeter(samples, requestId: speechID)
+        }
         replay.append(data)
         guard recovery == nil, let socket else { return }
         let generation = speechGen
@@ -632,5 +650,32 @@ final class PendingBytes: @unchecked Sendable {
         items.removeAll(keepingCapacity: true)
         lock.unlock()
         return copy
+    }
+}
+
+// 24 kHz mono Int16 PCM, sampled on the existing packet path, never on the audio tap.
+struct IslandMeter {
+    private(set) var samples: [Int] = []
+    private var lastUpdate: TimeInterval = -.infinity
+
+    static func level(_ data: Data) -> Int {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var peak = 0
+            for offset in stride(from: 0, to: bytes.count - 1, by: 8) {
+                let sample = bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self)
+                peak = max(peak, abs(Int(sample)))
+            }
+            return min(16, Int(sqrt(Double(peak) / 16384) * 16))
+        }
+    }
+
+    mutating func consume(_ data: Data) -> [Int]? {
+        guard data.count >= 2 else { return nil }
+        samples.append(Self.level(data))
+        if samples.count > 30 { samples.removeFirst() }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastUpdate >= 0.5 else { return nil }
+        lastUpdate = now
+        return samples
     }
 }

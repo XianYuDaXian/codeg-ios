@@ -4,7 +4,7 @@ import Foundation
 /// Host-app dispatcher invoked by `LiveActivityIntent` actions executed inside the main app process.
 @MainActor
 enum CodegLiveActivityActionBridge {
-    static var onCompose: ((String, String, String, String) async -> Void)?
+    static var onIslandAction: ((String, String, String, String, String) async -> Void)?
     static var onLabAction: ((Bool) -> Void)?
     static var onRespondPermission: ((_ serverId: String, _ connectionId: String, _ requestId: String, _ optionId: String) async -> Void)?
     static var onCancel: ((_ serverId: String, _ connectionId: String) async -> Void)?
@@ -139,6 +139,7 @@ struct CodegQuickContinueIntent: LiveActivityIntent {
 @available(iOS 17.0, *)
 struct CodegQuickVoiceToggleIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "灵动岛语音输入"
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "Server ID")
@@ -170,25 +171,27 @@ struct CodegQuickVoiceToggleIntent: LiveActivityIntent {
     }
 }
 
-struct IslandComposeIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource = "通知快捷回复"
+struct IslandActionIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "处理会话操作"
     static var openAppWhenRun = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     @Parameter(title: "服务器") var server: String
     @Parameter(title: "会话") var session: String
     @Parameter(title: "连接") var connection: String
-    @Parameter(title: "提问") var question: String
+    @Parameter(title: "操作") var action: String
+    @Parameter(title: "请求") var request: String
 
-    init() { server = ""; session = ""; connection = ""; question = "" }
-    init(_ server: String, _ session: String, _ connection: String, _ question: String) {
-        self.server = server
-        self.session = session
+    init() { server = ""; session = ""; connection = ""; action = ""; request = "" }
+    init(_ attrs: CodegActivityAttributes, _ connection: String, _ action: String, _ request: String) {
+        server = attrs.serverId
+        session = attrs.sessionId
         self.connection = connection
-        self.question = question
+        self.action = action
+        self.request = request
     }
     func perform() async throws -> some IntentResult {
-        let handler = await MainActor.run { CodegLiveActivityActionBridge.onCompose }
-        await handler?(server, session, connection, question)
+        let handler = await MainActor.run { CodegLiveActivityActionBridge.onIslandAction }
+        await handler?(server, session, connection, action, request)
         return .result()
     }
 }

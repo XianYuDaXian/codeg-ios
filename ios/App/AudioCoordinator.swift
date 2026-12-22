@@ -56,6 +56,12 @@ final class AudioCoordinator {
         isCapturing = false
     }
 
+    func noteMeter(_ samples: [Int], requestId: String) {
+        guard let speech, speech.id == requestId, speech.generation == generation,
+              speech.serverId == context.serverId, !isRetired, isCapturing else { return }
+        emit("speech.meter", requestId, ["levels": samples])
+    }
+
     func noteSpeechDelta(_ text: String, requestId: String) {
         guard let speech, speech.id == requestId, speech.generation == generation,
               speech.serverId == context.serverId, !isRetired else { return }

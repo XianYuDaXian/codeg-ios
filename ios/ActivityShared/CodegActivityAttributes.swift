@@ -18,6 +18,21 @@ struct CodegActivityAttributes: ActivityAttributes {
 
     struct ContentState: Codable, Hashable {
         var labStyle: LabStyle?
+        var voice: IslandVoice?
+        var detail: IslandDetail?
+
+        var displayText: String {
+            if let voice { return voice.text }
+            if activityState == CodegActivityState.completed {
+                return summaryText.isEmpty ? "回复已完成，点按查看会话" : summaryText
+            }
+            if activityState == CodegActivityState.waiting, let title = pendingActionTitle, !title.isEmpty { return title }
+            if activityState == CodegActivityState.running {
+                if let tool = detail?.tool, !tool.isEmpty { return tool }
+                if let commandDescription, !commandDescription.isEmpty { return commandDescription }
+            }
+            return summaryText.isEmpty ? phaseLabel : summaryText
+        }
         var turnId: String
         var activityState: String
         var startedAt: Double
@@ -43,7 +58,7 @@ struct CodegActivityAttributes: ActivityAttributes {
         }
 
         var compactPhase: String {
-            if isRecordingVoice { return "语音" }
+            if let label = detail?.phase, activityState == CodegActivityState.running { return label }
             if activityState == CodegActivityState.waiting {
                 if phaseLabel.contains("询问") || phaseLabel.contains("提问") { return "提问" }
                 if phaseLabel.contains("计划") { return "计划" }
@@ -265,4 +280,23 @@ enum CodegPlainText {
         guard text.count > maxChars else { return text }
         return String(text.prefix(maxChars - 1)) + "…"
     }
+}
+
+struct IslandVoice: Codable, Hashable {
+    enum Stage: String, Codable { case starting, recording, processing, draft, sending, error }
+    var stage: Stage
+    var text: String
+    var samples: [Int] = []
+    var started: Date? = nil
+    var token: String = ""
+}
+
+struct IslandDetail: Codable, Hashable {
+    var phase: String?
+    var tool: String?
+    var additions: Int?
+    var deletions: Int?
+    var allowAlways: String?
+    var choices: [String]?
+    var openInApp: Bool?
 }

@@ -1971,12 +1971,13 @@ struct ChatContent: View {
                 }
             }
             if let question = session.pendingQuestion {
-                QuestionCard(pending: question) { answers in
+                QuestionCard(pending: question, availableHeight: viewportHeight > 0 ? viewportHeight : 720) { answers in
                     Task { await session.answerQuestion(answers: answers, declined: false) }
                 } onSkip: {
                     Task { await session.answerQuestion(answers: [], declined: true) }
                 }
                 .id(question.questionId)
+                .layoutPriority(2)
             }
             if let plan = session.pendingPlanApproval {
                 PlanApprovalCard(pending: plan) { decision, feedback in

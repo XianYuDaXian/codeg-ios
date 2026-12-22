@@ -27,6 +27,55 @@ struct ActivityRefreshPhase: Equatable {
 }
 
 enum ActivityPreview {
+    static func finalReply(_ blocks: [LiveBlock]) -> String {
+        for block in blocks.reversed() {
+            switch block.kind {
+            case .text(let text):
+                let summary = replyExcerpt(text)
+                if !summary.isEmpty { return summary }
+            case .toolCall, .steering: return ""
+            default: continue
+            }
+        }
+        return ""
+    }
+
+    static func persistedReply(_ blocks: [ContentBlock]) -> String {
+        for block in blocks.reversed() {
+            switch block {
+            case .text(let text):
+                let summary = replyExcerpt(text)
+                if !summary.isEmpty { return summary }
+            case .toolUse, .toolResult: return ""
+            default: continue
+            }
+        }
+        return ""
+    }
+
+    static func replyExcerpt(_ text: String) -> String {
+        CodegPlainText.cleanSummary(String(text.prefix(600)), maxChars: 150)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func detail(for blocks: [LiveBlock]) -> IslandDetail? {
+        guard let last = blocks.last, case .toolCall(let info) = last.kind else { return nil }
+        let tool = ToolPieceData(id: info.id, name: info.title, kind: info.kind, status: info.status,
+                                 input: info.rawInput, output: info.rawOutput ?? info.content, isError: info.isError)
+        let desc = ToolStepClassifier.describe(tool)
+        let phase: String
+        switch desc.kind {
+        case .edit, .write: phase = "编辑"
+        case .read, .list: phase = "读取"
+        case .search, .glob, .webSearch: phase = "搜索"
+        default: return nil
+        }
+        let name = desc.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("\n"), !name.contains("{") else { return nil }
+        return IslandDetail(phase: phase, tool: String(name.suffix(96)),
+                            additions: desc.diff?.additions, deletions: desc.diff?.deletions)
+    }
+
     static func shouldExpand(state: String, newTurn: Bool, newCommand: Bool, elapsed: TimeInterval) -> Bool {
         guard state == CodegActivityState.running else { return false }
         return newTurn || (newCommand && elapsed >= 12) || elapsed >= 30

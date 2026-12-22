@@ -7,7 +7,6 @@ final class CodegAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        IslandReply.register()
         UNUserNotificationCenter.current().delegate = ActivityNotificationRelay.shared
         return true
     }

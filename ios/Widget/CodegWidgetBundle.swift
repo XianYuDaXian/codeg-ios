@@ -19,7 +19,6 @@ struct CodegLiveActivityWidget: Widget {
                 .widgetURL(link(for: context))
         } dynamicIsland: { context in
             let state = context.state
-            let timerOrigin = state.startedAt > 0 ? state.startedAt : state.updatedAt
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
@@ -36,38 +35,17 @@ struct CodegLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(state.sessionTitle.isEmpty ? "Codeg" : state.sessionTitle)
-                            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.75))
-                        ViewThatFits(in: .vertical) {
-                            IslandPreviewText(state: state, lines: 3)
-                            IslandPreviewText(state: state, lines: 2)
-                            IslandPreviewText(state: state, lines: 1)
-                        }
+                            .font(.system(size: 14, weight: .semibold)).lineLimit(1).foregroundStyle(.white)
+                        IslandBody(state: state)
                         expandedActionBar(context: context).layoutPriority(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 2)
+                    .padding(.horizontal, 4)
                 }
             } compactLeading: {
-                HStack(spacing: 4) {
-                    ActivityAgentMark(state: state, size: 17)
-                    if isLive(state.activityState) {
-                        Text(state.compactPhase).font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white)
-                    }
-                }
+                ActivityAgentMark(state: state, size: 18)
             } compactTrailing: {
-                if isLive(state.activityState) {
-                    Text(timerStartDate(timerOrigin), style: .timer)
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 46)
-                } else {
-                    Text(context.isStale ? "待同步" : CodegActivityState.compact(for: state.activityState))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(accentColor(for: state.activityState))
-                }
+                PhaseBadge(state: state, compact: true)
             } minimal: {
                 ActivityAgentMark(state: state, size: 19)
             }
@@ -87,7 +65,7 @@ struct CodegLiveActivityWidget: Widget {
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 activityStatus(context).layoutPriority(1)
             }
-            ActivityLines(state: state).id(state.updatedAt)
+            IslandBody(state: state)
             expandedActionBar(context: context)
         }
         .padding(.horizontal, 15).padding(.vertical, 12)
@@ -101,11 +79,7 @@ struct CodegLiveActivityWidget: Widget {
                     .monospacedDigit().multilineTextAlignment(.trailing)
                     .frame(width: 54).foregroundStyle(.white.opacity(0.8))
             }
-            let tint = state.isRecordingVoice ? Color.red : accentColor(for: state.activityState)
-            Text(context.isStale && isLive(state.activityState) ? "待同步" : state.compactPhase)
-                .foregroundStyle(tint)
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(tint.opacity(0.15), in: Capsule())
+            PhaseBadge(state: state, compact: false)
         }
         .font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
     }
@@ -114,104 +88,77 @@ struct CodegLiveActivityWidget: Widget {
     private func expandedActionBar(context: ActivityViewContext<CodegActivityAttributes>) -> some View {
         let state = context.state
         let attrs = context.attributes
-        let isPersonalAgent = attrs.sessionId.hasPrefix("pa:")
-            || state.agentName == "个人助手"
-            || state.agentName == "助手"
-
-        HStack(spacing: 10) {
+        let cid = state.connectionId ?? attrs.sessionId
+        let live = isLive(state.activityState)
+        let question = state.compactPhase == "提问"
+        let personal = attrs.sessionId.hasPrefix("pa:") || state.agentName == "个人助手" || state.agentName == "助手"
+        HStack(spacing: 7) {
             if attrs.sessionId == "island-lab" {
-                Button(intent: IslandLabIntent(stop: false)) {
-                    Text(state.promptSuggestion ?? "重播测试").lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 36).background(.blue.opacity(0.35), in: Capsule())
-                }.buttonStyle(.plain)
-                Button(intent: IslandLabIntent(stop: true)) {
-                    Text("结束测试").frame(maxWidth: .infinity, minHeight: 36).background(.red.opacity(0.24), in: Capsule())
-                }.buttonStyle(.plain)
+                Button(intent: IslandLabIntent(stop: false)) { IslandPill("重播测试", "repeat") }
+                Button(intent: IslandLabIntent(stop: true)) { IslandPill("结束测试", "stop.fill", .red) }
+            } else if let voice = state.voice {
+                if voice.stage == .draft {
+                    if live { stop(attrs, cid) }
+                    Button(intent: IslandActionIntent(attrs, cid, "clear", voice.token)) { IslandPill("清除", "trash") }
+                    Button(intent: IslandActionIntent(attrs, cid, "send", voice.token)) { IslandPill("发送", "paperplane.fill", .blue, solid: true) }
+                } else if voice.stage == .recording {
+                    Spacer(minLength: 0)
+                    Button(intent: IslandActionIntent(attrs, cid, "stopVoice", voice.token)) {
+                        IslandPill("结束语音", "mic.fill", .red, solid: true).frame(width: 114)
+                    }
+                    if live { stop(attrs, cid).frame(width: 78) }
+                } else if voice.stage == .error {
+                    Button(intent: IslandActionIntent(attrs, cid, "clearError", voice.token)) { IslandPill("关闭", "xmark") }
+                    if let url = link(for: context, action: "voice") {
+                        Link(destination: url) { IslandPill("打开录音", "mic.fill") }
+                    }
+                } else if voice.stage != .sending {
+                    Spacer(minLength: 0)
+                    Button(intent: IslandActionIntent(attrs, cid, "clear", voice.token)) { IslandPill("取消", "xmark").frame(width: 82) }
+                } else { Text("发送中…").font(.caption).foregroundStyle(.secondary) }
             } else if state.activityState == CodegActivityState.waiting,
-               let cid = state.connectionId,
-               let reqId = state.pendingRequestId,
-               let allowId = state.pendingAllowOptionId {
-                Button(intent: CodegQuickPermissionIntent(
-                    serverId: attrs.serverId,
-                    connectionId: cid,
-                    requestId: reqId,
-                    optionId: allowId
-                )) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("允许")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                    .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
-                    .contentShape(Capsule())
+                      let request = state.pendingRequestId, state.detail?.openInApp != true,
+                      state.pendingAllowOptionId != nil || state.detail?.allowAlways != nil {
+                if let deny = state.pendingDenyOptionId { permission(attrs, cid, request, deny, "拒绝", .red) }
+                if let always = state.detail?.allowAlways { permission(attrs, cid, request, always, "一直允许", .white) }
+                if let once = state.pendingAllowOptionId { permission(attrs, cid, request, once, "允许这一次", .orange) }
+            } else if question, let options = state.detail?.choices, !options.isEmpty, let request = state.pendingRequestId {
+                ForEach(options.indices, id: \.self) { i in
+                    Button(intent: IslandActionIntent(attrs, cid, String(i), request)) { IslandPill(options[i], "") }
                 }
-                .buttonStyle(.plain)
-
-                if let denyId = state.pendingDenyOptionId {
-                    Button(intent: CodegQuickPermissionIntent(
-                        serverId: attrs.serverId,
-                        connectionId: cid,
-                        requestId: reqId,
-                        optionId: denyId
-                    )) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("拒绝")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white.opacity(0.92))
-                        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                        .background(.white.opacity(0.16), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
+                microphone(attrs, cid, title: "语音回答").frame(width: 85)
+            } else if state.detail?.openInApp == true || personal {
+                if let url = link(for: context) { Link(destination: url) { IslandPill("查看会话", "bubble.left") } }
+                if live { stop(attrs, cid) }
+            } else {
+                Spacer(minLength: 0)
+                microphone(attrs, cid, title: question ? "语音回答" : "语音").frame(width: question ? 112 : 82)
+                if live { stop(attrs, cid).frame(width: 82) }
+                else if let url = link(for: context) {
+                    Link(destination: url) { IslandPill("查看会话", "bubble.left.fill", .blue, solid: true).frame(width: 114) }
                 }
-            } else if !isPersonalAgent {
-                let cid = state.connectionId ?? ""
-                let question = state.compactPhase == "提问" ? (state.pendingRequestId ?? "") : ""
-                Button(intent: IslandComposeIntent(attrs.serverId, attrs.sessionId, cid, question)) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "keyboard")
-                        Text(question.isEmpty ? "输入…" : "回答…").lineLimit(1)
-                        Spacer(minLength: 0)
-                        Image(systemName: "bell").font(.caption2)
-                    }
-                    .padding(.horizontal, 14).foregroundStyle(.white.opacity(0.85))
-                    .frame(maxWidth: .infinity, minHeight: 42).background(.white.opacity(0.14), in: Capsule())
-                    .contentShape(Capsule())
-                }.buttonStyle(.plain).accessibilityLabel("通知快捷回复")
-                Button(intent: CodegQuickVoiceToggleIntent(serverId: attrs.serverId, sessionId: attrs.sessionId, connectionId: cid)) {
-                    Image(systemName: state.isRecordingVoice ? "waveform" : "mic.fill")
-                        .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
-                        .frame(width: 46, height: 42)
-                        .background(state.isRecordingVoice ? Color.red : Color.white.opacity(0.17), in: Capsule())
-                        .contentShape(Capsule())
-                }.buttonStyle(.plain).accessibilityLabel(state.isRecordingVoice ? "结束录音并发送" : "语音输入")
-                if isLive(state.activityState) {
-                    Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid.isEmpty ? attrs.sessionId : cid)) {
-                        Image(systemName: "stop.fill").foregroundStyle(.red).frame(width: 46, height: 42)
-                            .background(Color.red.opacity(0.2), in: Capsule()).contentShape(Capsule())
-                    }.buttonStyle(.plain).accessibilityLabel("停止生成")
-                } else if let suggestion = state.usableSuggestion, !cid.isEmpty {
-                    Button(intent: CodegQuickContinueIntent(serverId: attrs.serverId, sessionId: attrs.sessionId,
-                                                           connectionId: cid, promptText: suggestion)) {
-                        Text(suggestion).font(.caption).lineLimit(1).foregroundStyle(.white)
-                            .padding(.horizontal, 8).frame(maxWidth: 112, minHeight: 42)
-                            .background(Color.blue.opacity(0.35), in: Capsule())
-                    }.buttonStyle(.plain)
-                }
-            } else if let url = link(for: context, action: "voice") {
-                Link("助手语音", destination: url).frame(maxWidth: .infinity, minHeight: 40)
             }
         }
-        .frame(height: 42)
-        .padding(.horizontal, 3)
+        .buttonStyle(.plain).frame(height: 36)
+    }
+
+    private func stop(_ attrs: CodegActivityAttributes, _ cid: String) -> some View {
+        Button(intent: CodegQuickCancelIntent(serverId: attrs.serverId, connectionId: cid)) {
+            IslandPill("终止", "stop.fill", .red)
+        }
+    }
+
+    private func microphone(_ attrs: CodegActivityAttributes, _ cid: String, title: String) -> some View {
+        Button(intent: CodegQuickVoiceToggleIntent(serverId: attrs.serverId, sessionId: attrs.sessionId, connectionId: cid)) {
+            IslandPill(title, "mic.fill")
+        }
+    }
+
+    private func permission(_ attrs: CodegActivityAttributes, _ cid: String, _ request: String,
+                            _ id: String, _ title: String, _ tint: Color) -> some View {
+        Button(intent: CodegQuickPermissionIntent(serverId: attrs.serverId, connectionId: cid, requestId: request, optionId: id)) {
+            IslandPill(title, "", tint)
+        }
     }
 
     private func shortAgentLabel(_ raw: String) -> String {
@@ -275,49 +222,96 @@ private struct ActivityAgentMark: View {
     }
 }
 
-private struct ActivityLines: View {
-    let state: CodegActivityAttributes.ContentState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if let pending = state.pendingActionTitle, !pending.isEmpty {
-                line("确认", pending)
-            } else if let command = state.commandDescription, !command.isEmpty {
-                line("命令", command)
-            }
-            if !state.summaryText.isEmpty {
-                line(state.isRecordingVoice ? "语音" : (state.phaseLabel.contains("思考") ? "思考" : "回复"), state.summaryText)
-            } else if state.commandDescription == nil && state.pendingActionTitle == nil {
-                Text(state.phaseLabel.isEmpty ? CodegActivityState.title(for: state.activityState) : state.phaseLabel)
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+private struct IslandPill: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+    let solid: Bool
+    init(_ title: String, _ symbol: String, _ tint: Color = .white, solid: Bool = false) {
+        self.title = title
+        self.symbol = symbol
+        self.tint = tint
+        self.solid = solid
     }
-
-    private func line(_ label: String, _ text: String) -> some View {
-        HStack(spacing: 7) {
-            Text(label).foregroundStyle(.white.opacity(0.55)).layoutPriority(1)
-            Text(verbatim: text).foregroundStyle(.white.opacity(0.9))
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .clipped()
-                .mask(LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.8), .init(color: .clear, location: 1)],
-                                     startPoint: .leading, endPoint: .trailing))
+    var body: some View {
+        HStack(spacing: 5) {
+            if !symbol.isEmpty { Image(systemName: symbol).font(.system(size: 11, weight: .semibold)) }
+            Text(verbatim: title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.78)
         }
-        .font(.system(size: state.labStyle?.font ?? 12)).lineLimit(1).frame(height: (state.labStyle?.font ?? 12) + 4)
+        .foregroundStyle(solid ? .white : tint)
+        .padding(.horizontal, 5).frame(maxWidth: .infinity, minHeight: 36)
+        .background(tint.opacity(solid ? 0.82 : 0.14), in: Capsule()).contentShape(Capsule())
     }
 }
 
-private struct IslandPreviewText: View {
+private struct PhaseBadge: View {
     let state: CodegActivityAttributes.ContentState
-    let lines: Int
+    let compact: Bool
+    private var style: (String, Color) {
+        switch state.compactPhase {
+        case "读取": return ("doc.text", .blue)
+        case "编辑": return ("pencil", .purple)
+        case "搜索": return ("magnifyingglass", .cyan)
+        case "提问", "计划": return ("questionmark.circle", .purple)
+        case "权限": return ("checkmark.shield", .orange)
+        case "思考": return ("sun.max", .yellow)
+        case "回复": return ("ellipsis.message", .cyan)
+        case "已完成": return ("checkmark.circle", .green)
+        case "失败": return ("exclamationmark.circle", .red)
+        default: return ("terminal", .orange)
+        }
+    }
     var body: some View {
-        let fallback = state.summaryText.isEmpty ? state.phaseLabel : state.summaryText
-        let text = state.isRecordingVoice ? fallback : (state.pendingActionTitle ?? state.commandDescription ?? fallback)
-        Text(verbatim: text).font(.system(size: 13)).foregroundStyle(.white)
-            .lineLimit(lines, reservesSpace: true).truncationMode(state.isRecordingVoice ? .head : .tail)
+        let label = state.compactPhase == "命令" ? "工具" : state.compactPhase
+        HStack(spacing: 4) {
+            Image(systemName: style.0).foregroundStyle(style.1)
+            Text(label).foregroundStyle(compact ? .white : style.1)
+        }
+        .font(.system(size: compact ? 11 : 12, weight: .medium)).lineLimit(1)
+        .padding(.horizontal, compact ? 0 : 7).padding(.vertical, compact ? 0 : 3)
+        .background(style.1.opacity(compact ? 0 : 0.14), in: Capsule())
+    }
+}
+
+private struct IslandBody: View {
+    let state: CodegActivityAttributes.ContentState
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let voice = state.voice, voice.stage == .recording {
+                HStack(spacing: 8) {
+                    HStack(spacing: 3) {
+                        let bars = Array(repeating: 0, count: max(0, 30 - voice.samples.count)) + Array(voice.samples.suffix(30))
+                        ForEach(0..<30, id: \.self) { index in
+                            Capsule().fill(Color.red.opacity(bars[index] == 0 ? 0.32 : 0.95))
+                                .frame(width: 3, height: CGFloat(2 + bars[index]))
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.35), value: voice.samples).accessibilityHidden(true)
+                    if let start = voice.started {
+                        Text(start, style: .timer).monospacedDigit().foregroundStyle(.white.opacity(0.75))
+                    }
+                }.frame(height: 18)
+                faded(state.displayText, lines: 1)
+            } else if state.voice == nil, let detail = state.detail, let file = detail.tool,
+                      let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
+                HStack(spacing: 8) {
+                    Text(verbatim: file).lineLimit(1).truncationMode(.middle)
+                    Text("+\(plus)").foregroundStyle(.green).layoutPriority(1)
+                    Text("−\(minus)").foregroundStyle(.red).layoutPriority(1)
+                }.monospacedDigit()
+                if !state.summaryText.isEmpty { faded(state.summaryText, lines: 1).opacity(0.68) }
+            } else { faded(state.displayText, lines: 2) }
+        }
+        .font(.system(size: state.labStyle?.font ?? 13)).foregroundStyle(.white.opacity(0.94))
+        .frame(maxWidth: .infinity, minHeight: 37, alignment: .topLeading)
+    }
+
+    private func faded(_ text: String, lines: Int) -> some View {
+        Text(verbatim: text).lineLimit(lines, reservesSpace: true)
+            .truncationMode(state.voice?.stage == .recording ? .head : .tail)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .mask(LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.91),
+                                         .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
     }
 }

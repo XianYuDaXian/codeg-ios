@@ -170,6 +170,7 @@ final class AppModel: ObservableObject {
     @Published var liveActivityEnabled: Bool {
         didSet {
             activity.isLiveActivityEnabled = liveActivityEnabled
+            if !liveActivityEnabled { abandonIslandVoice() }
         }
     }
 
@@ -299,6 +300,7 @@ final class AppModel: ObservableObject {
     private let activity: ActivityCoordinator
     private var client: CodegClient? {
         didSet {
+            abandonIslandVoice()
             activeChatSession = nil
             observedAssistant = nil
             previousBusyPersonalBotIds.removeAll()
@@ -317,8 +319,8 @@ final class AppModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
     private var speechContext: (server: UUID, conversation: Int?)?
-    private var islandQuestionId: String?
-    private var islandVoiceTarget: (serverId: String, sessionId: String, connectionId: String)?
+    private var islandVoiceTarget: IslandVoiceSession?
+    private var islandTimeout: Task<Void, Never>?
 
     var apiClient: CodegClient? { client }
 
@@ -429,68 +431,65 @@ final class AppModel: ObservableObject {
             self?.handleOpenURL(url)
         }
 
+        voice.onMeter = { [weak self] samples in
+            guard let self, var target = self.islandVoiceTarget, self.isRecording,
+                  target.stage == .starting || target.stage == .recording else { return }
+            target.stage = .recording
+            if target.started == nil { target.started = Date() }
+            self.islandVoiceTarget = target
+            self.showVoice(target, text: target.draft.isEmpty ? "正在聆听…" : String(target.draft.suffix(94)), samples: samples)
+        }
         voice.onTranscriptDelta = { [weak self] delta in
             guard let self else { return }
-            self.voiceUI.speechTranscript += delta
-            if let target = self.islandVoiceTarget {
-                self.activity.updateVoiceOverlay(
-                    serverId: target.serverId,
-                    sessionId: target.sessionId,
-                    isRecording: true,
-                    transcript: self.voiceUI.speechTranscript
-                )
-            }
+            if self.islandVoiceTarget != nil {
+                self.islandVoiceTarget?.draft.append(delta)
+            } else { self.voiceUI.speechTranscript += delta }
         }
         voice.onFinal = { [weak self] text in
             guard let self else { return }
-            let islandTarget = self.islandVoiceTarget
-            let question = self.islandQuestionId ?? ""
             let context = self.speechContext
-            self.islandQuestionId = nil
             self.speechContext = nil
-            self.islandVoiceTarget = nil
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
             self.voiceUI.isSpeechDraftUnrevised = false
+            self.keepAlive.setAudioSuspended(false)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if var target = self.islandVoiceTarget {
+                guard target.stage != .draft && target.stage != .sending else { return }
+                target.draft = trimmed.isEmpty ? target.draft.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+                guard !target.draft.isEmpty else { self.failIslandVoice("未识别到语音，请重试"); return }
+                target.stage = .processing
+                self.islandVoiceTarget = target
+                self.showVoice(target, text: "正在整理语音…")
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var draft = target
+                    if self.isSpeechPolishEnabled, context?.server == self.activeServerId, let client = self.client,
+                       let result = try? await client.polishSpeech(text: target.draft, conversationId: context?.conversation),
+                       result.polished, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        draft.draft = result.text
+                    }
+                    guard self.islandVoiceTarget?.token == target.token else { return }
+                    draft.stage = .draft
+                    self.islandVoiceTarget = draft
+                    self.showVoice(draft, text: String(draft.draft.prefix(132)))
+                }
+                return
+            }
             self.voiceUI.speechTranscript = text
             self.voiceUI.speechFinalRevisionToken = UUID()
-            self.keepAlive.setAudioSuspended(false)
-            if let target = islandTarget {
-                self.activity.updateVoiceOverlay(
-                    serverId: target.serverId,
-                    sessionId: target.sessionId,
-                    isRecording: false,
-                    transcript: text
-                )
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            if self.isSpeechPolishEnabled, context?.server == self.activeServerId, let client = self.client {
-                let revision = self.voiceUI.speechFinalRevisionToken
-                self.voiceUI.isPolishingSpeech = true
-                self.voiceUI.polishedSpeechCandidate = nil
-                Task { @MainActor [weak self] in
-                    defer {
-                        if self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
-                    }
-                    var finalText = trimmed
-                    if let resp = try? await client.polishSpeech(text: trimmed, conversationId: context?.conversation),
-                       resp.polished,
-                       !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        finalText = resp.text
-                        if islandTarget == nil, self?.voiceUI.speechFinalRevisionToken == revision,
-                           self?.voiceUI.isRecording == false {
-                            // Do NOT auto-replace user's streaming transcript; surface an icon button beside mic to apply on tap.
-                            self?.voiceUI.polishedSpeechCandidate = finalText
-                        }
-                    }
-                    if let target = islandTarget {
-                        await self?.dispatchIslandVoiceText(finalText, target: target, question: question)
-                    }
+            guard !trimmed.isEmpty, self.isSpeechPolishEnabled, context?.server == self.activeServerId, let client = self.client else { return }
+            let revision = self.voiceUI.speechFinalRevisionToken
+            self.voiceUI.isPolishingSpeech = true
+            self.voiceUI.polishedSpeechCandidate = nil
+            Task { @MainActor [weak self] in
+                defer {
+                    if self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
                 }
-            } else if let target = islandTarget {
-                Task { @MainActor [weak self] in
-                    await self?.dispatchIslandVoiceText(trimmed, target: target, question: question)
+                if let resp = try? await client.polishSpeech(text: trimmed, conversationId: context?.conversation),
+                   resp.polished, !resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   self?.voiceUI.speechFinalRevisionToken == revision, self?.voiceUI.isRecording == false {
+                    self?.voiceUI.polishedSpeechCandidate = resp.text
                 }
             }
         }
@@ -505,8 +504,8 @@ final class AppModel: ObservableObject {
         }
         voice.onError = { [weak self] message in
             guard let self else { return }
-            self.clearIslandVoice()
-            self.voiceUI.speechError = message
+            if self.islandVoiceTarget != nil { self.failIslandVoice(message) }
+            else { self.voiceUI.speechError = message }
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
             self.voiceUI.isSpeaking = false
@@ -518,23 +517,35 @@ final class AppModel: ObservableObject {
     }
 
     private func registerLiveActivityIntents() {
-        CodegLiveActivityActionBridge.onCompose = { [weak self] server, id, connection, question in
-            guard let self, let session = self.islandSession(server, id, connection) else {
-                await IslandReply.present(server, id, connection, question, title: "Codeg · 会话未连接",
-                                          body: "请打开原会话重新连接。", interactive: false)
+        CodegLiveActivityActionBridge.onIslandAction = { [weak self] server, id, connection, action, request in
+            guard let self, self.liveActivityEnabled else { return }
+            if action == "clearError", self.islandVoiceTarget == nil {
+                self.activity.updateVoiceOverlay(serverId: server, sessionId: id, voice: nil)
                 return
             }
-            let pending = session.pendingQuestion
-            let canReply = question.isEmpty ? pending == nil && session.pendingPlanApproval == nil :
-                pending?.questionId == question && pending?.questions.count == 1 && pending?.questions.first?.isSecret != true
-            let title = session.title ?? "Codeg"
-            await IslandReply.present(server, id, connection, question, title: title,
-                                      body: canReply ? "长按通知，选择“回复”输入并发送。" : "请在原会话中处理此请求。",
-                                      interactive: canReply)
-        }
-        IslandReply.send = { [weak self] server, id, connection, question, text in
-            guard let self else { return false }
-            return await self.sendIslandText(text, server, id, connection, question)
+            if let index = Int(action), let session = self.islandSession(server, id, connection),
+               let pending = session.pendingQuestion, pending.questionId == request, pending.questions.count == 1,
+               let spec = pending.questions.first, spec.isSecret != true, !spec.multiSelect, spec.options.indices.contains(index) {
+                await session.answerQuestion(answers: [(questionId: spec.id, labels: [spec.options[index].label])], declined: false)
+                return
+            }
+            guard var target = self.islandVoiceTarget, target.token == request, target.matches(server, id, connection) else { return }
+            if action == "clear", target.stage != .sending { self.abandonIslandVoice(); return }
+            if action == "stopVoice", target.stage == .recording {
+                target.stage = .processing
+                self.islandVoiceTarget = target
+                self.showVoice(target, text: "正在识别…")
+                self.stopSpeech()
+                return
+            }
+            guard action == "send", target.stage == .draft else { return }
+            target.stage = .sending
+            self.islandVoiceTarget = target
+            self.showVoice(target, text: "发送中…")
+            let ok = await self.sendIslandText(target.draft, server, id, connection, target.questionId)
+            guard self.islandVoiceTarget?.token == request else { return }
+            if ok { self.clearIslandVoice() }
+            else { self.failIslandVoice("发送未确认，请查看原会话") }
         }
         CodegLiveActivityActionBridge.onRespondPermission = { [weak self] serverId, connectionId, requestId, optionId in
             guard let self else { return }
@@ -559,6 +570,7 @@ final class AppModel: ObservableObject {
             }
             if self.activeServerId == UUID(uuidString: serverId), let session = self.activeChatSession,
                (session.connectionId == connectionId || session.conversationId.map(String.init) == connectionId) {
+                self.abandonIslandVoice()
                 await session.cancel()
                 return
             }
@@ -591,21 +603,27 @@ final class AppModel: ObservableObject {
             )
         }
         CodegLiveActivityActionBridge.onToggleVoice = { [weak self] serverId, sessionId, connectionId in
-            guard let self else { return }
-            guard let session = self.islandSession(serverId, sessionId, connectionId) else { return }
-            if self.isRecording {
-                guard self.islandVoiceTarget?.sessionId == sessionId, self.islandVoiceTarget?.serverId == serverId else { return }
-                self.stopSpeech()
+            guard let self, self.liveActivityEnabled, self.islandVoiceTarget == nil else { return }
+            guard let session = self.islandSession(serverId, sessionId, connectionId), self.isSpeechInputAvailable,
+                  !self.isRecording, !self.voiceUI.isStoppingSpeech, session.pendingPermission == nil,
+                  session.pendingPlanApproval == nil, session.pendingQuestion?.questions.first?.isSecret != true,
+                  (session.pendingQuestion?.questions.count ?? 0) <= 1 else {
+                self.activity.updateVoiceOverlay(serverId: serverId, sessionId: sessionId,
+                    voice: IslandVoice(stage: .error, text: "请在会话中检查语音配置或连接"))
                 return
             }
-            guard self.isSpeechInputAvailable, !self.voiceUI.isStoppingSpeech, session.pendingPlanApproval == nil else { return }
-            if let pending = session.pendingQuestion {
-                guard pending.questions.count == 1, pending.questions.first?.isSecret != true else { return }
+            let target = IslandVoiceSession(serverId: serverId, sessionId: sessionId, connectionId: connectionId,
+                                            questionId: session.pendingQuestion?.questionId ?? "")
+            self.islandVoiceTarget = target
+            self.showVoice(target, text: "正在连接麦克风…")
+            self.islandTimeout = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000_000)
+                guard !Task.isCancelled, let self, self.islandVoiceTarget?.token == target.token else { return }
+                if self.isRecording { self.stopSpeech() }
+                else if self.islandVoiceTarget?.stage != .sending { self.abandonIslandVoice() }
             }
-            self.islandQuestionId = session.pendingQuestion?.questionId
-            self.islandVoiceTarget = (serverId: serverId, sessionId: sessionId, connectionId: connectionId)
-            self.activity.updateVoiceOverlay(serverId: serverId, sessionId: sessionId, isRecording: true, transcript: "")
-            self.startSpeech(sessionId: sessionId)
+            self.startSpeech(sessionId: sessionId, fromIsland: true)
+            if !self.isRecording, let message = self.voiceUI.speechError { self.failIslandVoice(message) }
         }
     }
 
@@ -634,18 +652,32 @@ final class AppModel: ObservableObject {
         return session.errorMessage == nil
     }
 
-    private func dispatchIslandVoiceText(_ text: String, target: (serverId: String, sessionId: String, connectionId: String), question: String) async {
-        if await sendIslandText(text, target.serverId, target.sessionId, target.connectionId, question) { return }
-        await IslandReply.present(target.serverId, target.sessionId, target.connectionId, question,
-                                  title: "Codeg · 语音发送未确认", body: "请检查原会话的连接状态。", interactive: false)
+    private func showVoice(_ target: IslandVoiceSession, text: String, samples: [Int] = []) {
+        let voice = IslandVoice(stage: target.stage, text: text, samples: samples, started: target.started, token: target.token)
+        activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, voice: voice)
+    }
+
+    private func failIslandVoice(_ message: String) {
+        guard var target = islandVoiceTarget else { return }
+        islandTimeout?.cancel()
+        islandVoiceTarget = nil
+        speechContext = nil
+        target.stage = .error
+        showVoice(target, text: String(message.prefix(80)))
+    }
+
+    private func abandonIslandVoice() {
+        guard islandVoiceTarget != nil else { return }
+        if isRecording || voiceUI.isStoppingSpeech { cancelSpeech() }
+        else { clearIslandVoice() }
     }
 
     private func clearIslandVoice() {
+        islandTimeout?.cancel()
         if let target = islandVoiceTarget {
-            activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, isRecording: false, transcript: "")
+            activity.updateVoiceOverlay(serverId: target.serverId, sessionId: target.sessionId, voice: nil)
         }
         islandVoiceTarget = nil
-        islandQuestionId = nil
         speechContext = nil
     }
 
@@ -1400,6 +1432,7 @@ final class AppModel: ObservableObject {
             observedAssistant = nil
             keepAlive.endTurn(reason: "session_switched")
         }
+        if activeChatSession !== session { abandonIslandVoice() }
         activeChatSession = session
         return session
     }
@@ -1737,7 +1770,8 @@ final class AppModel: ObservableObject {
 
     // MARK: - Voice & TTS
 
-    func startSpeech(sessionId: String?) {
+    func startSpeech(sessionId: String?, fromIsland: Bool = false) {
+        if !fromIsland { abandonIslandVoice() }
         ClientLog.shared.record("voice", "start")
         guard let server = activeServer, let token = store.token(for: server.id) else {
             voiceUI.speechError = "还没有可用的服务器令牌"
@@ -1880,6 +1914,7 @@ final class AppModel: ObservableObject {
             "forceRefresh": signal.forceRefresh,
             "newTurn": signal.newTurn,
         ]
+        if let detail = signal.detail { payload["islandDetail"] = detail }
         if let type = signal.agentType { payload["agentType"] = type }
         if let command = signal.commandDescription { payload["commandDescription"] = command }
         if let started = signal.startedAtMs, started > 0 {

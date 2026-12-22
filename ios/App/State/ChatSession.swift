@@ -112,6 +112,7 @@ struct ActivitySignal {
     var summaryText: String
     var pendingActionTitle: String?
     var pendingRequestId: String?
+    var detail: IslandDetail? = nil
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
@@ -172,6 +173,7 @@ final class ChatSession: ObservableObject {
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
     private var completedSummary: String?
     private var activityCommand: String?
+    private var activityDetail: IslandDetail?
     var isCompacting: Bool {
         isPrompting && liveBlocks.contains { block in
             guard case .toolCall(let tool) = block.kind else { return false }
@@ -1684,6 +1686,7 @@ final class ChatSession: ObservableObject {
         lastTextActivityThinking = nil
         liveBlocks = []
         activityCommand = nil
+        activityDetail = nil
         pendingPermission = nil
         pendingQuestion = nil
         pendingPlanApproval = nil
@@ -1718,6 +1721,7 @@ final class ChatSession: ObservableObject {
         lastTextActivityThinking = nil
         liveBlocks = snapshot.liveBlocks
         activityCommand = ActivityPreview.command(in: liveBlocks)
+        activityDetail = ActivityPreview.detail(for: liveBlocks)
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
@@ -2030,7 +2034,9 @@ final class ChatSession: ObservableObject {
                              summaryText: summary, forceRefresh: true)
             }
         case .turnComplete(_, let stopReason):
-            let finalSummary = currentSummaryExcerpt()
+            let finalSummary = ActivityPreview.finalReply(liveBlocks)
+            let endingEpoch = turnEpoch
+            let historyBeforeEnd = turns.last
             completedSummary = stopReason == "end_turn" ? finalSummary : nil
             if completedSummary == nil { promptSuggestion = nil }
             clearTurnState()
@@ -2062,6 +2068,16 @@ final class ChatSession: ObservableObject {
             onTurnStartedChanged?(conversationId, nil)
             Task { [weak self] in
                 await self?.loadHistory()
+                if let self, !self.stopped, self.turnEpoch == endingEpoch, !self.isPrompting,
+                   self.completedSummary?.isEmpty == true, let persisted = self.turns.last,
+                   persisted.role == "assistant", persisted != historyBeforeEnd {
+                    let reply = ActivityPreview.persistedReply(persisted.blocks)
+                    if !reply.isEmpty {
+                        self.completedSummary = reply
+                        self.emitActivity(state: CodegActivityState.completed, turnId: nil, phaseLabel: "回复已完成",
+                                          summaryText: reply, forceRefresh: true)
+                    }
+                }
                 self?.onConversationChanged?()
                 await self?.flushNextQueuedMessageIfNeeded()
             }
@@ -2199,7 +2215,9 @@ final class ChatSession: ObservableObject {
 
     private func refreshActivityCommand() {
         let next = ActivityPreview.command(in: liveBlocks)
-        guard next != activityCommand else { return }
+        let detail = ActivityPreview.detail(for: liveBlocks)
+        guard next != activityCommand || detail != activityDetail else { return }
+        activityDetail = detail
         activityCommand = next
         guard isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
         emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(),
@@ -2762,6 +2780,24 @@ final class ChatSession: ObservableObject {
             turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
         }
+        var detail: IslandDetail?
+        var allowOnce = pendingAllowOptionId
+        if state == CodegActivityState.running, let last = liveBlocks.last, case .toolCall = last.kind {
+            detail = activityDetail
+        } else if state == CodegActivityState.waiting {
+            if let permission = pendingPermission, permission.requestId == pendingRequestId {
+                let options = permission.options
+                allowOnce = options.first(where: { $0.kind == "allow_once" })?.optionId
+                let always = options.first(where: { $0.kind == "allow_always" })?.optionId
+                detail = IslandDetail(allowAlways: always, openInApp: allowOnce == nil && always == nil)
+            } else if let question = pendingQuestion, question.questionId == pendingRequestId,
+                      question.questions.count == 1, let spec = question.questions.first,
+                      spec.isSecret != true, !spec.multiSelect {
+                let choices = spec.options.map(\.label)
+                let fits = choices.count <= 2 && choices.allSatisfy { !$0.isEmpty && $0.count <= 12 }
+                detail = IslandDetail(choices: fits ? choices : nil, openInApp: !fits)
+            } else { detail = IslandDetail(openInApp: true) }
+        }
         onActivity?(ActivitySignal(
             sessionId: session,
             turnId: turn,
@@ -2772,7 +2808,8 @@ final class ChatSession: ObservableObject {
             summaryText: summaryText,
             pendingActionTitle: pendingActionTitle,
             pendingRequestId: pendingRequestId,
-            pendingAllowOptionId: pendingAllowOptionId,
+            detail: detail,
+            pendingAllowOptionId: allowOnce,
             pendingDenyOptionId: pendingDenyOptionId,
             connectionId: connectionIdValue,
             startedAtMs: turnStartedAtMs,
@@ -2780,7 +2817,7 @@ final class ChatSession: ObservableObject {
             promptSuggestion: state == CodegActivityState.completed ? promptSuggestion : nil,
             newTurn: newTurn,
             agentType: agentType,
-            commandDescription: state == CodegActivityState.running ? activityCommand : nil
+            commandDescription: state == CodegActivityState.running && phaseLabel != "正在回复" && phaseLabel != "正在思考" ? activityCommand : nil
         ))
     }
 
