@@ -91,7 +91,7 @@ enum ActivityPreview {
     }
 
     /// Only expose the human-readable description on the lock screen, never the shell payload.
-    private static func description(in input: String) -> String? {
+    static func description(in input: String) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
         for source in [object, object["arguments"] as? [String: Any], object["input"] as? [String: Any]] {
             if let raw = source?["description"] as? String {

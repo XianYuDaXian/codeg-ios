@@ -18,11 +18,9 @@ struct CodegActivityAttributes: ActivityAttributes {
 
     struct ContentState: Codable, Hashable {
         var labStyle: LabStyle?
-        var voice: IslandVoice?
         var detail: IslandDetail?
 
         var displayText: String {
-            if let voice { return voice.text }
             if activityState == CodegActivityState.completed {
                 return summaryText.isEmpty ? "回复已完成，点按查看会话" : summaryText
             }
@@ -49,7 +47,6 @@ struct CodegActivityAttributes: ActivityAttributes {
         var pendingAllowOptionId: String?
         var pendingDenyOptionId: String?
         var connectionId: String?
-        var isRecordingVoice: Bool
 
         var usableSuggestion: String? {
             guard activityState == CodegActivityState.completed, connectionId?.isEmpty == false,
@@ -87,8 +84,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             pendingRequestId: String? = nil,
             pendingAllowOptionId: String? = nil,
             pendingDenyOptionId: String? = nil,
-            connectionId: String? = nil,
-            isRecordingVoice: Bool = false
+            connectionId: String? = nil
         ) {
             self.turnId = turnId
             self.activityState = activityState
@@ -106,12 +102,16 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.pendingAllowOptionId = pendingAllowOptionId
             self.pendingDenyOptionId = pendingDenyOptionId
             self.connectionId = connectionId
-            self.isRecordingVoice = isRecordingVoice
         }
     }
 
     var sessionId: String
     var serverId: String
+
+    func destination(for state: ContentState) -> URL? {
+        guard sessionId != "island-lab" else { return nil }
+        return CodegActivityLink.url(sessionId: sessionId, serverId: serverId, turnId: state.turnId)
+    }
 }
 
 enum CodegActivityState {
@@ -282,15 +282,6 @@ enum CodegPlainText {
     }
 }
 
-struct IslandVoice: Codable, Hashable {
-    enum Stage: String, Codable { case starting, recording, processing, draft, sending, error }
-    var stage: Stage
-    var text: String
-    var samples: [Int] = []
-    var started: Date? = nil
-    var token: String = ""
-}
-
 struct IslandDetail: Codable, Hashable {
     var phase: String?
     var tool: String?
@@ -299,4 +290,56 @@ struct IslandDetail: Codable, Hashable {
     var allowAlways: String?
     var choices: [String]?
     var openInApp: Bool?
+    var steps: [IslandStep]?
+}
+
+
+enum IslandAction: Equatable {
+    case permission(String, String)
+    case choice(String, Int)
+}
+
+extension CodegActivityAttributes.ContentState {
+    var actions: [IslandAction] {
+        guard activityState == CodegActivityState.waiting, pendingRequestId?.isEmpty == false,
+              detail?.openInApp != true else { return [] }
+        if compactPhase == "提问", let choices = detail?.choices, (1...4).contains(choices.count) {
+            return choices.enumerated().map { .choice($0.element, $0.offset) }
+        }
+        guard compactPhase == "权限", connectionId?.isEmpty == false else { return [] }
+        var result: [IslandAction] = []
+        if let id = pendingDenyOptionId, !id.isEmpty { result.append(.permission("拒绝", id)) }
+        if let id = detail?.allowAlways, !id.isEmpty { result.append(.permission("一直允许", id)) }
+        if let id = pendingAllowOptionId, !id.isEmpty { result.append(.permission("允许这一次", id)) }
+        return result
+    }
+}
+
+struct IslandStep: Identifiable, Codable, Hashable {
+    let id: Int
+    let label: String
+    let text: String
+    static let limit = 6
+
+    init(id: Int, label: String, text: String) {
+        self.id = id
+        self.label = label
+        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // Bound the encoded payload even for emoji and long tool names.
+        let tail = label == "回复" || label == "思考"
+        var count = 0
+        var part = ""
+        for character in (tail ? Array(clean.reversed()) : Array(clean)) {
+            count += character.utf8.count
+            guard count <= 180 else { break }
+            part.append(character)
+        }
+        self.text = tail ? String(part.reversed()) : part
+    }
+
+    static func capacity(height: CGFloat, fontSize: CGFloat) -> Int {
+        max(1, min(limit, Int(height / max(19, fontSize + 6))))
+    }
+
+    static func opacity(age: Int) -> Double { max(0.48, 1 - 0.105 * Double(age)) }
 }

@@ -117,7 +117,6 @@ final class ActivityCoordinator {
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
-    private var voicePreviews: [String: IslandVoice] = [:]
     private var submitted: [String: CodegActivityAttributes.ContentState] = [:]
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
     private var known: [String: KnownActivity] = [:]
@@ -179,7 +178,6 @@ final class ActivityCoordinator {
             lastPhase[key] = nil
             lastExpansion[key] = nil
             submitted[key] = nil
-            voicePreviews[key] = nil
             if let old = activities.removeValue(forKey: key) {
                 Task { await old.end(nil, dismissalPolicy: .immediate) }
             }
@@ -226,7 +224,6 @@ final class ActivityCoordinator {
         for task in observation.values { task.cancel() }
         observation.removeAll()
         lastExpansion.removeAll()
-        voicePreviews.removeAll()
         submitted.removeAll()
         let tracked = activities
         activities.removeAll()
@@ -317,7 +314,6 @@ final class ActivityCoordinator {
         for task in observation.values { task.cancel() }
         observation.removeAll()
         submitted.removeAll()
-        voicePreviews.removeAll()
         for task in deferredEndTasks.values { task.cancel() }
         deferredEndTasks.removeAll()
         let live = activities
@@ -346,22 +342,6 @@ final class ActivityCoordinator {
             payload["action"] = action
         }
         emit("session.open", UUID().uuidString, payload)
-    }
-
-    func updateVoiceOverlay(serverId: String, sessionId: String, voice: IslandVoice?) {
-        guard isLiveActivityEnabled else { return }
-        let key = Self.activityKey(serverId: serverId, sessionId: sessionId)
-        voicePreviews[key] = voice
-        enqueue { [weak self] in
-            guard let self, self.isLiveActivityEnabled, let activity = self.activities[key],
-                  self.voicePreviews[key] == voice else { return }
-            var next = self.submitted[key] ?? activity.content.state
-            next.voice = voice
-            next.isRecordingVoice = voice?.stage == .recording
-            next.updatedAt = Date().timeIntervalSince1970 * 1000
-            self.submitted[key] = next
-            await activity.update(ActivityContent(state: next, staleDate: Self.freshStaleDate(Int64(next.updatedAt))))
-        }
     }
 
     /// Coalesce text before the serial ActivityKit queue. A quiet stream still delivers its final chunk.
@@ -464,7 +444,6 @@ final class ActivityCoordinator {
             observation.removeValue(forKey: key)?.cancel()
             activities[key] = nil
             submitted[key] = nil
-            voicePreviews[key] = nil
             ClientLog.shared.record("activity", "detached expired instance")
         }
         if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
@@ -544,8 +523,6 @@ final class ActivityCoordinator {
             pendingRequestId: enriched.pendingRequestId
         )
 
-        enriched.voice = voicePreviews[key]
-        enriched.isRecordingVoice = enriched.voice?.stage == .recording
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
         let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
@@ -590,7 +567,6 @@ final class ActivityCoordinator {
                         guard let current = self.activities[key],
                               CodegActivityState.isTerminal(self.submitted[key]?.activityState ?? current.content.state.activityState) else { return }
                         self.submitted[key] = nil
-                        self.voicePreviews[key] = nil
                         self.activities.removeValue(forKey: key)
                         self.observation.removeValue(forKey: key)?.cancel()
                         await current.end(current.content, dismissalPolicy: .immediate)
@@ -807,7 +783,6 @@ final class ActivityCoordinator {
     private func endMissing(_ key: String) async {
         known[key] = nil
         submitted[key] = nil
-        voicePreviews[key] = nil
         lastSummaryPushAt[key] = nil
         guard let activity = activities.removeValue(forKey: key) else { return }
         await activity.end(nil, dismissalPolicy: .immediate)
@@ -906,13 +881,15 @@ final class ActivityCoordinator {
                 pendingRequestId: update.pendingRequestId,
                 pendingAllowOptionId: update.pendingAllowOptionId,
                 pendingDenyOptionId: update.pendingDenyOptionId,
-                connectionId: update.connectionId,
-                isRecordingVoice: update.isRecordingVoice
+                connectionId: update.connectionId
             )
         state.detail = update.detail
-        state.voice = update.voice
         state.sessionTitle = String(state.sessionTitle.prefix(88))
         state.pendingActionTitle = state.pendingActionTitle.map { String($0.prefix(120)) }
+        // Leave room for the static activity attributes within ActivityKit's 4 KB limit.
+        while state.detail?.steps?.isEmpty == false, (try? JSONEncoder().encode(state).count) ?? 0 > 3600 {
+            state.detail?.steps?.removeFirst()
+        }
         return ActivityContent(
             state: state,
             staleDate: staleDate,
@@ -986,9 +963,7 @@ private struct ActivityUpdate {
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
-    var voice: IslandVoice?
     var detail: IslandDetail?
-    var isRecordingVoice: Bool
     var forceRefresh: Bool
     var newTurn: Bool
 
@@ -1024,7 +999,6 @@ private struct ActivityUpdate {
         self.pendingDenyOptionId = payload["pendingDenyOptionId"] as? String
         self.connectionId = payload["connectionId"] as? String
         self.detail = payload["islandDetail"] as? IslandDetail
-        self.isRecordingVoice = (payload["isRecordingVoice"] as? Bool) ?? false
         self.newTurn = payload["newTurn"] as? Bool ?? false
         self.forceRefresh = (payload["forceRefresh"] as? Bool) ?? false
     }

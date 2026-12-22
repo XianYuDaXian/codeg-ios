@@ -81,21 +81,15 @@ final class BackgroundKeepAliveTests: XCTestCase {
     }
 
     @MainActor
-    func testIslandVoiceKeepsTurnAliveOnlyThroughCaptureAndProcessing() throws {
+    func testEndingTurnDuringAppRecordingDoesNotRestartSilentAudio() throws {
         let (keepAlive, runtime, audio, cleanup) = try makeSubject()
         defer { cleanup() }
-        keepAlive.beginTurn(key: "voice")
-        keepAlive.setIslandVoiceActive(true)
-        XCTAssertTrue(audio.isActive)
+        keepAlive.beginTurn(key: "chat")
         keepAlive.setAudioSuspended(true)
         keepAlive.endTurn()
-        XCTAssertFalse(audio.isActive)
-        XCTAssertTrue(keepAlive.hasActiveBackgroundTask)
         keepAlive.setAudioSuspended(false)
         XCTAssertFalse(audio.isActive)
-        keepAlive.setIslandVoiceActive(false)
         XCTAssertFalse(keepAlive.hasActiveBackgroundTask)
-        XCTAssertEqual(runtime.begins.count, 1)
         XCTAssertEqual(runtime.endedIds.count, 1)
     }
 

@@ -28,6 +28,11 @@ struct IslandScript: Decodable {
     static let demo = IslandScript(agent: "grok", title: "灵动岛刷新测试", steps: [
         .init(action: .think, text: "正在分析工作区", seconds: 6, alert: false, suggestion: nil),
         .init(action: .command, text: "核对文件与目录", seconds: 6, alert: true, suggestion: nil),
+        .init(action: .think, text: "检查构建配置", seconds: 3, alert: false, suggestion: nil),
+        .init(action: .command, text: "读取项目版本号", seconds: 3, alert: false, suggestion: nil),
+        .init(action: .command, text: "验证主程序和两个扩展", seconds: 3, alert: false, suggestion: nil),
+        .init(action: .think, text: "比对安装包内容", seconds: 3, alert: false, suggestion: nil),
+        .init(action: .command, text: "核对文件校验值", seconds: 3, alert: false, suggestion: nil),
         .init(action: .reply, text: "正在汇总测试结果", seconds: 6, alert: false, suggestion: nil),
         .init(action: .complete, text: "已完成刷新测试", seconds: 20, alert: true, suggestion: "查看测试记录")
     ])
@@ -42,6 +47,13 @@ struct IslandScript: Decodable {
                      phaseLabel: labels[step.action] ?? "", summaryText: step.action == .command ? "" : step.text,
                      agentType: agent, commandDescription: step.action == .command ? step.text : nil,
                      promptSuggestion: complete ? step.suggestion : nil)
+        if !complete {
+            let rows = steps.indices.prefix(index + 1).suffix(IslandStep.limit).map { i in
+                let label = steps[i].action == .think ? "思考" : (steps[i].action == .command ? "命令" : "回复")
+                return IslandStep(id: i, label: label, text: steps[i].text)
+            }
+            state.detail = IslandDetail(steps: rows)
+        }
         state.labStyle = style
         return state
     }
@@ -73,10 +85,6 @@ final class IslandLab: ObservableObject {
             return
         }
         self.model = model
-        CodegLiveActivityActionBridge.onLabAction = { [weak self] stop in
-            ClientLog.shared.record("lab", stop ? "stop tapped" : "replay tapped")
-            if stop { self?.stop() } else { self?.replay() }
-        }
         ClientLog.shared.setTesting(true)
         issue = nil
         readback = ""
@@ -167,7 +175,6 @@ final class IslandLab: ObservableObject {
         playback = nil; watcher = nil; observer = nil; expiry = nil
         if let activity { Task { await activity.end(nil, dismissalPolicy: .immediate) } }
         activity = nil
-        CodegLiveActivityActionBridge.onLabAction = nil
         running = false
         status = message
         model?.setLabActive(false)

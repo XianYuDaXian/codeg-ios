@@ -1,6 +1,7 @@
 import XCTest
 import UIKit
 import CoreMedia
+import SwiftUI
 @testable import Codeg
 
 final class IslandStreamTests: XCTestCase {
@@ -31,33 +32,28 @@ final class IslandStreamTests: XCTestCase {
         XCTAssertEqual(ActivityPreview.latestLine(raw, limit: 4), "验证结果")
     }
     @MainActor
-    func testIslandWrapsBelowFullWidthWithoutCoveringButtons() throws {
+    func testFullWidthAnswerFadesOnlyOnOverflow() {
         for width in [CGFloat(266), 304, 350, 390] {
-            for buttons in [CGFloat(148), 176, 186] {
-                let lines = IslandTextFlow.lines(String(repeating: "连", count: 140),
-                    width: width, fontSize: 13, fullRows: 2, buttons: buttons)
-                XCTAssertEqual(lines.count, 4)
-                for (i, line) in lines.enumerated() {
-                    XCTAssertEqual(line.fade, i == 3)
-                    let actual = (line.text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 13)]).width
-                    XCTAssertLessThanOrEqual(actual, i < 2 ? width : width - buttons - 8)
-                }
-                let exact = lines.map(\.text).joined()
-                let fitting = IslandTextFlow.lines(exact, width: width, fontSize: 13, fullRows: 2, buttons: buttons)
-                XCTAssertEqual(fitting.map(\.text).joined(), exact)
-                XCTAssertFalse(fitting.contains(where: \.fade))
+            let lines = IslandTextFlow.lines(String(repeating: "连", count: 240), width: width, fontSize: 13, fullRows: 6)
+            XCTAssertEqual(lines.count, 6)
+            for (i, line) in lines.enumerated() {
+                XCTAssertEqual(line.fade, i == 5)
+                XCTAssertEqual(line.width, width)
+                let actual = (line.text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 13)]).width
+                XCTAssertLessThanOrEqual(actual, width)
             }
+            let exact = lines.map(\.text).joined()
+            let fitting = IslandTextFlow.lines(exact, width: width, fontSize: 13, fullRows: 6)
+            XCTAssertEqual(fitting.map(\.text).joined(), exact)
+            XCTAssertFalse(fitting.contains(where: \.fade))
         }
     }
 
     @MainActor
-    func testIslandFullButtonRowAndEmoji() {
-        let lines = IslandTextFlow.lines("工作中👨‍👩‍👧‍👦", width: 290, fontSize: 13, fullRows: 2, buttons: nil)
+    func testShortReplyKeepsCombinedEmoji() {
+        let lines = IslandTextFlow.lines("工作中👨‍👩‍👧‍👦", width: 290, fontSize: 13, fullRows: 6)
         XCTAssertEqual(lines.first?.text, "工作中👨‍👩‍👧‍👦")
         XCTAssertEqual(lines.first?.fade, false)
-        let long = IslandTextFlow.lines(String(repeating: "权限确认", count: 40), width: 290, fontSize: 13, fullRows: 2, buttons: nil)
-        XCTAssertEqual(long.count, 2)
-        XCTAssertEqual(long.last?.fade, true)
     }
 
     @MainActor
@@ -79,19 +75,19 @@ final class IslandStreamTests: XCTestCase {
     }
 
     @MainActor
-    func testContinuousProgressAndRecordingAlwaysShowLatestWords() {
-        for (count, controls) in [(1, nil as CGFloat?), (2, CGFloat(154))] {
+    func testContinuousProgressAlwaysShowsLatestWords() {
+        for count in [1, 2] {
             for n in 1...8 {
                 let latest = "进度" + String(n)
                 let text = String(repeating: "连续更新的内容", count: 16) + latest
                 let lines = IslandTextFlow.lines(text, width: 266, fontSize: 13, fullRows: count,
-                                                 buttons: controls, followTail: true)
+                                                 followTail: true)
                 XCTAssertTrue(lines.map(\.text).joined().hasSuffix(latest))
                 XCTAssertEqual(lines.first?.fade, true)
                 XCTAssertFalse(lines.dropFirst().contains(where: \.fade))
             }
         }
-        let short = IslandTextFlow.lines("短句", width: 266, fontSize: 13, fullRows: 1, buttons: nil, followTail: true)
+        let short = IslandTextFlow.lines("短句", width: 266, fontSize: 13, fullRows: 1, followTail: true)
         XCTAssertEqual(short.first?.fade, false)
     }
 
@@ -109,5 +105,39 @@ final class IslandStreamTests: XCTestCase {
         XCTAssertEqual(frames.last?.pendingRequestId, "ask1")
         XCTAssertEqual(frames.last?.state, CodegActivityState.waiting)
         chat.stop()
+    }
+
+    @MainActor
+    func testBurstPreservesIntermediateCommandsWithRepeatedDescriptions() throws {
+        let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                               serverId: UUID(), agentType: "codex", agentDisplayName: "Codex",
+                               conversation: nil, folder: nil)
+        var frames: [ActivitySignal] = []
+        chat.onActivity = { frames.append($0) }
+        chat.apply(["type": "thinking", "text": "准备"])
+        for i in 1...8 {
+            chat.apply(["type": "tool_call", "tool_call_id": "tool-\(i)", "title": "Bash",
+                        "raw_input": ["description": "核对版本", "command": "private"]])
+        }
+        let rows = try XCTUnwrap(frames.last?.detail?.steps)
+        XCTAssertEqual(rows.map(\.id), [3, 4, 5, 6, 7, 8])
+        XCTAssertEqual(rows.map(\.text), Array(repeating: "核对版本", count: 6))
+        chat.stop()
+    }
+
+    @MainActor
+    func testRenderTimelineAtExpandedAndReducedSizes() throws {
+        let script = IslandScript.demo
+        for width: CGFloat in [270, 326, 360, 376] {
+            for height: CGFloat in [76, 95, 114] {
+                for index in [0, script.steps.count - 2, script.steps.count - 1] {
+                    let frame = script.frame(index, start: Date(), revision: 1)
+                    let content = IslandProgress(state: frame).frame(width: width, height: height)
+                        .environment(\.accessibilityReduceMotion, height == 76)
+                    let image = try XCTUnwrap(ImageRenderer(content: content).uiImage)
+                    XCTAssertEqual(image.size, CGSize(width: width, height: height))
+                }
+            }
+        }
     }
 }

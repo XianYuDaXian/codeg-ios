@@ -1,7 +1,6 @@
 import CoreText
 import UIKit
 
-/// Two full rows, then up to two shorter rows beside the trailing controls.
 enum IslandTextFlow {
     struct Line {
         let text: String
@@ -10,25 +9,21 @@ enum IslandTextFlow {
     }
 
     static func lines(_ raw: String, width: CGFloat, fontSize: CGFloat, fullRows: Int,
-                      buttons: CGFloat?, followTail: Bool = false) -> [Line] {
+                      followTail: Bool = false) -> [Line] {
         let text = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard width > 0, !text.isEmpty else { return [] }
-        var widths = Array(repeating: width, count: fullRows)
-        if let buttons, width - buttons >= 58 {
-            widths += Array(repeating: width - buttons - 10, count: 2)
-        }
         let attributed = NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: fontSize)])
         let typesetter = CTTypesetterCreateWithAttributedString(attributed)
         func layout(start: Int) -> (rows: [Line], end: Int) {
             var offset = start
             var rows: [Line] = []
-            for available in widths {
+            for _ in 0..<fullRows {
                 guard offset < attributed.length else { break }
-                let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(available - 1))
+                let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(width - 1))
                 guard length > 0 else { break }
                 let range = NSRange(location: offset, length: length)
                 let line = (text as NSString).substring(with: range).trimmingCharacters(in: .whitespaces)
-                rows.append(Line(text: line, width: available, fade: false))
+                rows.append(Line(text: line, width: width, fade: false))
                 offset += length
             }
             return (rows, offset)

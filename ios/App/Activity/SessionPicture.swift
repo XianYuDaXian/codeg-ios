@@ -62,7 +62,7 @@ struct SessionPictureFrame: Equatable {
             draw("Codeg  ·  " + phase, y: 22, height: 38, font: .systemFont(ofSize: 26, weight: .semibold), color: .systemOrange)
             draw(title, y: 66, height: 45, font: .systemFont(ofSize: 34, weight: .semibold), color: .white)
             let rows = IslandTextFlow.lines(body, width: 576, fontSize: 32, fullRows: 4,
-                                             buttons: nil, followTail: followTail)
+                                             followTail: followTail)
             for (index, row) in rows.enumerated() {
                 draw(row.text, y: 124 + CGFloat(index * 42), height: 42, font: .systemFont(ofSize: 32),
                      color: UIColor(white: 0.91, alpha: 1))
@@ -90,7 +90,6 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
     @Published private(set) var active = false
     @Published var issue: String?
     private var frame = SessionPictureFrame()
-    private var voice: IslandVoice?
     private var controller: AVPictureInPictureController?
     private weak var layer: AVSampleBufferDisplayLayer?
     private var startup: Task<Void, Never>?
@@ -101,11 +100,6 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
         let next = SessionPictureFrame(signal)
         guard frame != next else { return }
         frame = next
-        if voice == nil { render() }
-    }
-
-    func overlay(_ value: IslandVoice?) {
-        voice = value
         render()
     }
 
@@ -148,15 +142,12 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
     }
 
     private static func prepareAudioSession() async throws {
-        let canRecord = AVAudioApplication.shared.recordPermission == .granted
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             CodegAudioHardwareQueue.shared.async {
                 do {
                     let audio = AVAudioSession.sharedInstance()
                     if audio.category != .playAndRecord {
-                        if canRecord {
-                            try audio.setCategory(.playAndRecord, mode: .default, options: AudioGraph.recordingOptions)
-                        } else { try audio.setCategory(.playback, options: [.mixWithOthers]) }
+                        try audio.setCategory(.playback, options: [.mixWithOthers])
                     }
                     try audio.setActive(true)
                     continuation.resume()
@@ -168,19 +159,12 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
     private func render() {
         guard showing, !paused.withLock({ $0 }), let layer else { return }
         if layer.status == .failed || layer.requiresFlushToResumeDecoding { layer.flush() }
-        var current = frame
-        if let voice {
-            current.phase = voice.stage == .recording ? "正在录音" : "语音"
-            current.body = voice.text
-            current.followTail = voice.stage == .recording
-        }
-        if let sample = current.sample() { layer.enqueue(sample) }
+        if let sample = frame.sample() { layer.enqueue(sample) }
     }
 
     func reset() {
         stop()
         frame = SessionPictureFrame()
-        voice = nil
         issue = nil
     }
 

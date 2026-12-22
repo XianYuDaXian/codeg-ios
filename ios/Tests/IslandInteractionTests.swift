@@ -35,21 +35,60 @@ final class IslandInteractionTests: XCTestCase {
         }
     }
 
-    func testDraftAndRecordingDoNotOverwriteReply() {
-        var state = CodegActivityAttributes.ContentState(turnId: "1", activityState: "completed", updatedAt: 1,
-                                                         summaryText: "最终回答", commandDescription: "旧工具")
+    func testOnlyPendingPermissionAndChoicesAreInteractive() throws {
+        var state = CodegActivityAttributes.ContentState(turnId: "t", activityState: "waiting", updatedAt: 1,
+            phaseLabel: "等待权限审批", pendingRequestId: "req", pendingAllowOptionId: "allow", pendingDenyOptionId: "deny",
+            connectionId: "c")
+        state.detail = IslandDetail(allowAlways: "always")
+        XCTAssertEqual(state.actions, [.permission("拒绝", "deny"), .permission("一直允许", "always"), .permission("允许这一次", "allow")])
+        state.phaseLabel = "智能体询问"
+        state.detail = IslandDetail(choices: ["甲", "乙", "丙", "丁"])
+        XCTAssertEqual(state.actions, [.choice("甲", 0), .choice("乙", 1), .choice("丙", 2), .choice("丁", 3)])
+        state.detail?.openInApp = true
+        XCTAssertTrue(state.actions.isEmpty)
+        state.detail?.openInApp = false
+        for phase in ["running", "completed", "failed", "cancelled"] {
+            state.activityState = phase
+            XCTAssertTrue(state.actions.isEmpty)
+        }
+        state.activityState = "completed"
+        state.summaryText = "最终回答"
         XCTAssertEqual(state.displayText, "最终回答")
-        state.voice = IslandVoice(stage: .recording, text: "实时识别")
-        XCTAssertEqual(state.displayText, "实时识别")
-        XCTAssertEqual(state.compactPhase, "已完成")
-        state.voice = IslandVoice(stage: .draft, text: "待确认")
-        XCTAssertEqual(state.displayText, "待确认")
-        state.voice = nil
-        XCTAssertEqual(state.displayText, "最终回答")
+        let attrs = CodegActivityAttributes(sessionId: "123", serverId: UUID().uuidString)
+        let target = try XCTUnwrap(CodegActivityLink.parse(try XCTUnwrap(attrs.destination(for: state))))
+        XCTAssertEqual(target.sessionId, attrs.sessionId)
+        XCTAssertEqual(target.serverId, attrs.serverId)
+        XCTAssertNil(target.action)
     }
 
-    func testWaveSamplesReflectActualPCM() {
-        XCTAssertEqual(IslandMeter.level(Data(repeating: 0, count: 256)), 0)
-        XCTAssertGreaterThan(IslandMeter.level(Data(repeating: 64, count: 256)), 0)
+    func testTimelineRollsByStepAndNeverLeaksShellInput() throws {
+        var blocks = (0..<8).map { LiveBlock(id: String($0), kind: .thinking("第\($0)步")) }
+        let before = ActivityPreview.steps(in: blocks)
+        XCTAssertEqual(before.count, 6)
+        blocks.append(.init(id: "t", kind: .toolCall(ToolCallInfo(id: "t", title: "Bash",
+            rawInput: #"{"command":"PRIVATE_SHELL_DATA","description":"核对安装包"}"#))))
+        let after = ActivityPreview.steps(in: blocks)
+        XCTAssertEqual(Array(before.dropFirst()), Array(after.dropLast()))
+        XCTAssertEqual(after.last?.text, "核对安装包")
+        XCTAssertEqual(after.last?.label, "命令")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(after), as: UTF8.self).contains("PRIVATE_SHELL_DATA"))
+        blocks.append(.init(id: "r", kind: .text("开始")))
+        let original = ActivityPreview.steps(in: blocks)
+        blocks[blocks.count - 1].kind = .text(String(repeating: "输出", count: 5000) + "最新")
+        let changed = ActivityPreview.steps(in: blocks)
+        XCTAssertEqual(original.map(\.id), changed.map(\.id))
+        XCTAssertTrue(changed.last?.text.hasSuffix("最新") == true)
+        XCTAssertLessThan(try JSONEncoder().encode(changed).count, 1800)
+    }
+
+    func testLabTimelineAndCompactHeight() {
+        let script = IslandScript.demo
+        let index = script.steps.count - 2
+        let frame = script.frame(index, start: Date(), revision: 1)
+        XCTAssertEqual(frame.detail?.steps?.last?.text, script.steps[index].text)
+        XCTAssertNil(script.frame(index + 1, start: Date(), revision: 1).detail?.steps)
+        XCTAssertEqual(IslandStep.capacity(height: 114, fontSize: 13), 6)
+        XCTAssertEqual(IslandStep.capacity(height: 80, fontSize: 13), 4)
+        XCTAssertGreaterThan(IslandStep.opacity(age: 0), IslandStep.opacity(age: 4))
     }
 }

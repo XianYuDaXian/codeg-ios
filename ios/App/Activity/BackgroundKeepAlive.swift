@@ -43,25 +43,11 @@ final class SilentAVAudioDriver: BackgroundAudioDriver {
         generation &+= 1
         let captured = generation
         let wav = Self.silentWavData()
-        // Prepare the shared route while foregrounded, without installing a microphone tap.
-        let foreground = UIApplication.shared.applicationState == .active
-        let voiceAllowed = AVAudioApplication.shared.recordPermission == .granted &&
-            UserDefaults.standard.bool(forKey: ActivityCoordinator.liveActivityEnabledKey)
         audioQueue.async { [weak self] in
             do {
                 let session = AVAudioSession.sharedInstance()
-                if voiceAllowed && (foreground || session.category == .playAndRecord) {
-                    do {
-                        try session.setCategory(.playAndRecord, mode: .default, options: AudioGraph.recordingOptions)
-                        try session.setActive(true)
-                    } catch {
-                        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                        try session.setActive(true)
-                    }
-                } else {
-                    try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                    try session.setActive(true)
-                }
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
                 let audioPlayer = try AVAudioPlayer(data: wav)
                 audioPlayer.numberOfLoops = -1
                 audioPlayer.volume = 0.0
@@ -154,7 +140,6 @@ final class BackgroundKeepAlive {
     private var activeTurnKey: String?
     private var activeActivityCount = 0
     private var isLabActive = false
-    private var isIslandVoiceActive = false
     private var suspendedForAudio = false
 
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -169,15 +154,7 @@ final class BackgroundKeepAlive {
     private var isProtectingTerminalPublish = false
 
     var hasActiveBackgroundTask: Bool { bgTaskId != .invalid }
-    private var needsAudioPlayer: Bool { activeTurnKey != nil || activeActivityCount > 0 || isLabActive }
-    var hasActiveWork: Bool { needsAudioPlayer || isIslandVoiceActive }
-
-    // Bridge connection and final recognition without starting a new silent player after a turn.
-    func setIslandVoiceActive(_ active: Bool) {
-        guard active != isIslandVoiceActive else { return }
-        isIslandVoiceActive = active
-        reconcile(reason: active ? "island_voice_start" : "island_voice_end")
-    }
+    var hasActiveWork: Bool { activeTurnKey != nil || activeActivityCount > 0 || isLabActive }
 
     init(
         defaults: UserDefaults = .standard,
@@ -265,7 +242,6 @@ final class BackgroundKeepAlive {
         activeTurnKey = nil
         activeActivityCount = 0
         isLabActive = false
-        isIslandVoiceActive = false
         cancelPendingRelease()
         stopAudioIfRunning()
         inActivePeriod = false
@@ -422,7 +398,7 @@ final class BackgroundKeepAlive {
     }
 
     private func reconcileAudio() {
-        let shouldRunAudio = isEnabled && needsAudioPlayer && !suspendedForAudio
+        let shouldRunAudio = isEnabled && hasActiveWork && !suspendedForAudio
         if shouldRunAudio {
             startAudioIfNeeded()
         } else {

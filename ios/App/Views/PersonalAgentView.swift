@@ -572,6 +572,7 @@ final class PersonalAgentSession: ObservableObject {
     }
 
     private func emitRunningActivity(force: Bool = false) {
+        guard !wasWaitingPermission, !wasWaitingQuestion else { return }
         let excerpt: String = {
             let trimmed = liveReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -580,10 +581,23 @@ final class PersonalAgentSession: ObservableObject {
                     .map { CodegPlainText.cleanSummary($0, maxChars: 120) }
                     .filter { !$0.isEmpty }
                 let latest = lines.last ?? trimmed
-                return latest.count <= 48 ? latest : String(latest.prefix(48))
+                return String(latest.suffix(96))
             }
             return liveActivityText.isEmpty ? "正在处理你的消息…" : liveActivityText
         }()
+        let steps = turnSteps.suffix(IslandStep.limit).map { line in
+            let label: String
+            switch line.kind.lowercased() {
+            case "think": label = "思考"
+            case "reply": label = "回复"
+            case "read": label = "读取"
+            case "write", "edit": label = "编辑"
+            case "search", "glob": label = "搜索"
+            default: label = "工具"
+            }
+            let text = line.kind == "reply" && !liveReplyText.isEmpty ? excerpt : PAStepFormatter.formatStepLine(line)
+            return IslandStep(id: line.n, label: label, text: text)
+        }
         onActivity?(ActivitySignal(
             sessionId: activitySessionId,
             turnId: "pa-turn-\(activeTurnStartedAtMs ?? 0)",
@@ -594,6 +608,7 @@ final class PersonalAgentSession: ObservableObject {
             summaryText: excerpt,
             pendingActionTitle: nil,
             pendingRequestId: nil,
+            detail: steps.isEmpty ? nil : IslandDetail(steps: steps),
             pendingAllowOptionId: nil,
             pendingDenyOptionId: nil,
             connectionId: activitySessionId,
@@ -604,7 +619,9 @@ final class PersonalAgentSession: ObservableObject {
 
     func refreshTurnSteps() async {
         guard !stopped else { return }
-        if let list = try? await client.getPersonalAgentTurnSteps(botId: botId), !stopped {
+        let turn = activeTurnStartedAtMs
+        if let list = try? await client.getPersonalAgentTurnSteps(botId: botId), !stopped, activeTurnStartedAtMs == turn {
+            let changed = turnSteps != list
             turnSteps = list
             if let active = list.last(where: { $0.status != "completed" && $0.status != "failed" }) ?? list.last,
                isTurnActive {
@@ -613,6 +630,7 @@ final class PersonalAgentSession: ObservableObject {
                     liveActivityText = formatted
                     liveActivityKind = active.kind
                 }
+                if changed { emitRunningActivity() }
             }
         }
     }

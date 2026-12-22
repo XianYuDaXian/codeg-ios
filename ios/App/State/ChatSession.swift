@@ -174,6 +174,7 @@ final class ChatSession: ObservableObject {
     private var completedSummary: String?
     private var activityCommand: String?
     private var activityDetail: IslandDetail?
+    private var activityBlockID: String?
     var isCompacting: Bool {
         isPrompting && liveBlocks.contains { block in
             guard case .toolCall(let tool) = block.kind else { return false }
@@ -1688,6 +1689,7 @@ final class ChatSession: ObservableObject {
         liveBlocks = []
         activityCommand = nil
         activityDetail = nil
+        activityBlockID = nil
         pendingPermission = nil
         pendingQuestion = nil
         pendingPlanApproval = nil
@@ -1723,6 +1725,7 @@ final class ChatSession: ObservableObject {
         liveBlocks = snapshot.liveBlocks
         activityCommand = ActivityPreview.command(in: liveBlocks)
         activityDetail = ActivityPreview.detail(for: liveBlocks)
+        activityBlockID = liveBlocks.last?.id
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
@@ -2167,6 +2170,10 @@ final class ChatSession: ObservableObject {
             }
         case .planUpdate(let entries):
             replacePlan(entries)
+            if isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil {
+                emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "更新计划",
+                             summaryText: currentSummaryExcerpt())
+            }
         case .sessionConfigOptions(let options):
             configOptions = options
         case .availableCommands(let commands):
@@ -2217,7 +2224,8 @@ final class ChatSession: ObservableObject {
     private func refreshActivityCommand() {
         let next = ActivityPreview.command(in: liveBlocks)
         let detail = ActivityPreview.detail(for: liveBlocks)
-        guard next != activityCommand || detail != activityDetail else { return }
+        guard next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
+        activityBlockID = liveBlocks.last?.id
         activityDetail = detail
         activityCommand = next
         guard isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
@@ -2814,9 +2822,18 @@ final class ChatSession: ObservableObject {
                       question.questions.count == 1, let spec = question.questions.first,
                       spec.isSecret != true, !spec.multiSelect {
                 let choices = spec.options.map(\.label)
-                let fits = choices.count <= 2 && choices.allSatisfy { !$0.isEmpty && $0.count <= 12 }
+                let fits = (1...4).contains(choices.count) && choices.allSatisfy {
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 12 && $0.utf8.count <= 96
+                }
                 detail = IslandDetail(choices: fits ? choices : nil, openInApp: !fits)
             } else { detail = IslandDetail(openInApp: true) }
+        }
+        if state == CodegActivityState.running, !newTurn {
+            let steps = ActivityPreview.steps(in: liveBlocks)
+            if !steps.isEmpty {
+                if detail == nil { detail = IslandDetail() }
+                detail?.steps = steps
+            }
         }
         onActivity?(ActivitySignal(
             sessionId: session,

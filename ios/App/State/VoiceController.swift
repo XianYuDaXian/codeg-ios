@@ -4,7 +4,6 @@ import Foundation
 /// routes its emit events to the callbacks AppModel observes.
 @MainActor
 final class VoiceController {
-    var onMeter: (([Int]) -> Void)?
     var onTranscriptDelta: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -17,7 +16,7 @@ final class VoiceController {
 
     init() {}
 
-    func start(server: CodegServer, token: String, speechURL: String, sessionId: String?, fromIsland: Bool = false) {
+    func start(server: CodegServer, token: String, speechURL: String, sessionId: String?) {
         let trimmed = speechURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             isRecording = false
@@ -29,7 +28,7 @@ final class VoiceController {
         coordinator.handle(
             "speech.start",
             id: UUID().uuidString,
-            payload: speechPayload(server, token: token, speechURL: trimmed, sessionId: sessionId, fromIsland: fromIsland)
+            payload: speechPayload(server, token: token, speechURL: trimmed, sessionId: sessionId)
         )
     }
 
@@ -93,12 +92,11 @@ final class VoiceController {
         return created
     }
 
-    private func speechPayload(_ server: CodegServer, token: String, speechURL: String, sessionId: String?, fromIsland: Bool) -> [String: Any] {
+    private func speechPayload(_ server: CodegServer, token: String, speechURL: String, sessionId: String?) -> [String: Any] {
         [
             "serverId": server.id.uuidString,
             "baseURL": server.baseURL,
             "speechURL": speechURL,
-            "fromIsland": fromIsland,
             "token": token,
             "sessionId": sessionId ?? "",
         ]
@@ -106,8 +104,6 @@ final class VoiceController {
 
     private func route(type: String, payload: [String: Any]) {
         switch type {
-        case "speech.meter":
-            if let levels = payload["levels"] as? [Int] { onMeter?(levels) }
         case Bridge.speechDelta:
             if let delta = payload["delta"] as? String {
                 onTranscriptDelta?(delta)
