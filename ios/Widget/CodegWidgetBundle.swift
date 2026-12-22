@@ -144,7 +144,7 @@ struct CodegLiveActivityWidget: Widget {
                 if let url = link(for: context) { Link(destination: url) { IslandPill("查看会话", "bubble.left") } }
                 if live { stop(attrs, cid) }
             } else {
-                Spacer(minLength: 0)
+                if question { Spacer(minLength: 0) }
                 microphone(attrs, cid, title: question ? "语音回答" : "语音").frame(width: question ? 112 : 70)
                 if live { stop(attrs, cid).frame(width: 70) }
                 else if let url = link(for: context) {
@@ -298,11 +298,11 @@ private struct IslandBody: View {
         let recording = voice?.stage == .recording
         let header = file != nil || recording
         let raw = file == nil ? state.displayText : state.summaryText
+        let followTail = recording || (voice == nil && state.activityState == CodegActivityState.running &&
+                                       state.commandDescription == nil && file == nil)
         GeometryReader { geo in
-            let lines = recording
-                ? [IslandTextFlow.recordingLine(raw, width: geo.size.width, fontSize: fontSize)]
-                : IslandTextFlow.lines(raw, width: geo.size.width, fontSize: fontSize,
-                                       fullRows: header ? 1 : 2, buttons: buttons)
+            let lines = IslandTextFlow.lines(raw, width: geo.size.width, fontSize: fontSize,
+                                             fullRows: header ? 1 : 2, buttons: buttons, followTail: followTail)
             VStack(alignment: .leading, spacing: 0) {
                 if recording, let voice {
                     waveform(voice).frame(height: 18)
@@ -324,7 +324,9 @@ private struct IslandBody: View {
                         .mask {
                             if line.fade {
                                 LinearGradient(stops: [.init(color: .white, location: state.labStyle?.fade ?? 0.78),
-                                                       .init(color: .clear, location: 1)], startPoint: recording ? .trailing : .leading, endPoint: recording ? .leading : .trailing)
+                                                       .init(color: .clear, location: 1)],
+                                                       startPoint: followTail ? .trailing : .leading,
+                                                       endPoint: followTail ? .leading : .trailing)
                             } else { Color.white }
                         }
                         .padding(.top, index == (header ? 1 : 2) ? 3 : 0)

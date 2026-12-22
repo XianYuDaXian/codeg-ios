@@ -9,20 +9,8 @@ enum IslandTextFlow {
         var fade: Bool
     }
 
-    static func recordingLine(_ text: String, width: CGFloat, fontSize: CGFloat) -> Line {
-        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let font = UIFont.systemFont(ofSize: fontSize)
-        var low = 0, high = clean.count
-        while low < high {
-            let n = (low + high + 1) / 2
-            let tail = String(clean.suffix(n)) as NSString
-            if tail.size(withAttributes: [.font: font]).width <= width { low = n }
-            else { high = n - 1 }
-        }
-        return Line(text: String(clean.suffix(low)), width: width, fade: low < clean.count)
-    }
-
-    static func lines(_ raw: String, width: CGFloat, fontSize: CGFloat, fullRows: Int, buttons: CGFloat?) -> [Line] {
+    static func lines(_ raw: String, width: CGFloat, fontSize: CGFloat, fullRows: Int,
+                      buttons: CGFloat?, followTail: Bool = false) -> [Line] {
         let text = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard width > 0, !text.isEmpty else { return [] }
         var widths = Array(repeating: width, count: fullRows)
@@ -31,18 +19,35 @@ enum IslandTextFlow {
         }
         let attributed = NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: fontSize)])
         let typesetter = CTTypesetterCreateWithAttributedString(attributed)
-        var offset = 0
-        var result: [Line] = []
-        for available in widths {
-            guard offset < attributed.length else { break }
-            let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(available - 1))
-            guard length > 0 else { break }
-            let range = NSRange(location: offset, length: length)
-            let line = (text as NSString).substring(with: range).trimmingCharacters(in: .whitespaces)
-            result.append(Line(text: line, width: available, fade: false))
-            offset += length
+        func layout(start: Int) -> (rows: [Line], end: Int) {
+            var offset = start
+            var rows: [Line] = []
+            for available in widths {
+                guard offset < attributed.length else { break }
+                let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(available - 1))
+                guard length > 0 else { break }
+                let range = NSRange(location: offset, length: length)
+                let line = (text as NSString).substring(with: range).trimmingCharacters(in: .whitespaces)
+                rows.append(Line(text: line, width: available, fade: false))
+                offset += length
+            }
+            return (rows, offset)
         }
-        if offset < attributed.length, !result.isEmpty { result[result.count - 1].fade = true }
+        let initial = layout(start: 0)
+        guard initial.end < attributed.length, !initial.rows.isEmpty else { return initial.rows }
+        var result = initial.rows
+        if followTail {
+            // A fixed prefix looks frozen as tokens arrive. Seek the longest fitting suffix at a grapheme boundary.
+            let starts = text.indices.map { $0.utf16Offset(in: text) }
+            var low = 0, high = starts.count - 1
+            while low < high {
+                let mid = (low + high) / 2
+                if layout(start: starts[mid]).end == attributed.length { high = mid }
+                else { low = mid + 1 }
+            }
+            result = layout(start: starts[low]).rows
+            if !result.isEmpty { result[0].fade = true }
+        } else { result[result.count - 1].fade = true }
         return result
     }
 }

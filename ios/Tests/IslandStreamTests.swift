@@ -79,11 +79,35 @@ final class IslandStreamTests: XCTestCase {
     }
 
     @MainActor
-    func testRecordingShowsLatestWords() {
-        let text = String(repeating: "很长的语音", count: 20) + "最新内容"
-        let line = IslandTextFlow.recordingLine(text, width: 266, fontSize: 13)
-        XCTAssertTrue(line.text.hasSuffix("最新内容"))
-        XCTAssertTrue(line.fade)
-        XCTAssertFalse(IslandTextFlow.recordingLine("短句", width: 266, fontSize: 13).fade)
+    func testContinuousProgressAndRecordingAlwaysShowLatestWords() {
+        for (count, controls) in [(1, nil as CGFloat?), (2, CGFloat(154))] {
+            for n in 1...8 {
+                let latest = "进度" + String(n)
+                let text = String(repeating: "连续更新的内容", count: 16) + latest
+                let lines = IslandTextFlow.lines(text, width: 266, fontSize: 13, fullRows: count,
+                                                 buttons: controls, followTail: true)
+                XCTAssertTrue(lines.map(\.text).joined().hasSuffix(latest))
+                XCTAssertEqual(lines.first?.fade, true)
+                XCTAssertFalse(lines.dropFirst().contains(where: \.fade))
+            }
+        }
+        let short = IslandTextFlow.lines("短句", width: 266, fontSize: 13, fullRows: 1, buttons: nil, followTail: true)
+        XCTAssertEqual(short.first?.fade, false)
+    }
+
+    @MainActor
+    func testTrailingThoughtCannotReplacePermissionRequest() async throws {
+        let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                               serverId: UUID(), agentType: "codex", agentDisplayName: "Codex",
+                               conversation: nil, folder: nil)
+        var frames: [ActivitySignal] = []
+        chat.onActivity = { frames.append($0) }
+        chat.apply(["type": "thinking", "text": "准备"])
+        chat.apply(["type": "thinking", "text": "检查"])
+        chat.apply(["type": "permission_request", "request_id": "ask1"])
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(frames.last?.pendingRequestId, "ask1")
+        XCTAssertEqual(frames.last?.state, CodegActivityState.waiting)
+        chat.stop()
     }
 }

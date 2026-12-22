@@ -6,6 +6,7 @@ struct SessionPictureFrame: Equatable {
     var title: String
     var phase: String
     var body: String
+    var followTail = false
 
     init(title: String = "Codeg", phase: String = "会话画中画", body: String = "等待下一条进度…") {
         self.title = String(title.prefix(80))
@@ -29,6 +30,7 @@ struct SessionPictureFrame: Equatable {
             } else if let command = signal.commandDescription { text = command }
         }
         self.init(title: signal.sessionTitle, phase: phase, body: text.isEmpty ? phase : text)
+        followTail = signal.state == CodegActivityState.running && signal.detail?.tool == nil && signal.commandDescription == nil
     }
 
     @MainActor
@@ -58,7 +60,12 @@ struct SessionPictureFrame: Equatable {
             }
             draw("Codeg  ·  " + phase, y: 22, height: 38, font: .systemFont(ofSize: 26, weight: .semibold), color: .systemOrange)
             draw(title, y: 66, height: 45, font: .systemFont(ofSize: 34, weight: .semibold), color: .white)
-            draw(body, y: 124, height: 170, font: .systemFont(ofSize: 32), color: UIColor(white: 0.91, alpha: 1))
+            let rows = IslandTextFlow.lines(body, width: 576, fontSize: 32, fullRows: 4,
+                                             buttons: nil, followTail: followTail)
+            for (index, row) in rows.enumerated() {
+                draw(row.text, y: 124 + CGFloat(index * 42), height: 42, font: .systemFont(ofSize: 32),
+                     color: UIColor(white: 0.91, alpha: 1))
+            }
         }
         var format: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: output,
@@ -163,6 +170,7 @@ final class SessionPicture: NSObject, ObservableObject, AVPictureInPictureContro
         if let voice {
             current.phase = voice.stage == .recording ? "正在录音" : "语音"
             current.body = voice.text
+            current.followTail = voice.stage == .recording
         }
         if let sample = current.sample() { layer.enqueue(sample) }
     }
