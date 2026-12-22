@@ -1,0 +1,8 @@
+build/
+*.xcodeproj/
+*.xcworkspace/
+*.deb
+*.ipa
+*.sha256
+xcuserdata/
+.DS_Store

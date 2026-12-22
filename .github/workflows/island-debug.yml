@@ -1,0 +1,60 @@
+name: Island Debug (RootHide)
+
+on:
+  push:
+    branches: [debug/island-roothide-227]
+    paths:
+      - ios/IslandDebug/**
+      - .github/workflows/island-debug.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare tools
+        run: |
+          xcodebuild -version
+          for tool in dpkg ldid xcodegen; do
+            command -v "$tool" || brew install "$tool"
+          done
+          echo "$(brew --prefix dpkg)/bin" >> "$GITHUB_PATH"
+      - name: Build standalone app and Live Activity
+        run: RUN_TESTS=true bash ios/IslandDebug/build.sh
+      - name: Check staged package
+        run: |
+          set -eu
+          mkdir artifacts
+          find ios/IslandDebug/build -type f \( -name '*.deb' -o -name '*.ipa' \) -exec cp {} artifacts/ \;
+          cd artifacts
+          test "$(dpkg-deb -f ./*.deb Architecture)" = iphoneos-arm64e
+          dpkg-deb -I ./*.deb
+          dpkg-deb -c ./*.deb
+          dpkg-deb -x ./*.deb "$RUNNER_TEMP/island-package"
+          app="$RUNNER_TEMP"/island-package/Applications
+          for bundle in "$app"/*.app "$app"/*.app/PlugIns/*.appex; do
+            plutil -lint "$bundle/Info.plist"
+            binary="$bundle/$(plutil -extract CFBundleExecutable raw "$bundle/Info.plist")"
+            test -x "$binary"
+            lipo -verify_arch arm64 "$binary"
+            xcrun vtool -show-build "$binary"
+          done
+          shasum -a 256 ./*.deb > SHA256SUMS
+          if compgen -G '*.ipa' >/dev/null; then shasum -a 256 ./*.ipa >> SHA256SUMS; fi
+          echo "$GITHUB_SHA" > commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codeg-Island-Debug
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
