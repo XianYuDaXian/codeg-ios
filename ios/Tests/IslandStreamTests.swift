@@ -132,10 +132,14 @@ final class IslandStreamTests: XCTestCase {
             for height: CGFloat in [76, 95, 114] {
                 for index in [0, script.steps.count - 2, script.steps.count - 1] {
                     let frame = script.frame(index, start: Date(), revision: 1)
-                    let content = IslandProgress(state: frame).frame(width: width, height: height)
-                        .environment(\.accessibilityReduceMotion, height == 76)
+                    let content = IslandProgressLayout(state: frame, reduceMotion: height == 76)
+                        .frame(width: width, height: height)
                     let image = try XCTUnwrap(ImageRenderer(content: content).uiImage)
                     XCTAssertEqual(image.size, CGSize(width: width, height: height))
+                    let pixels = try XCTUnwrap(image.cgImage?.dataProvider?.data)
+                    let bytes = try XCTUnwrap(CFDataGetBytePtr(pixels))
+                    let visible = UnsafeBufferPointer(start: bytes, count: CFDataGetLength(pixels)).filter { $0 > 0 }
+                    XCTAssertGreaterThan(visible.count, 100, "Empty timeline at frame \(index)")
                 }
             }
         }

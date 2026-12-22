@@ -5,6 +5,15 @@ struct IslandProgress: View {
     let state: CodegActivityAttributes.ContentState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    var body: some View {
+        IslandProgressLayout(state: state, reduceMotion: reduceMotion)
+    }
+}
+
+struct IslandProgressLayout: View {
+    let state: CodegActivityAttributes.ContentState
+    let reduceMotion: Bool
+
     private var steps: [IslandStep] {
         guard state.activityState == CodegActivityState.running else { return [] }
         if let steps = state.detail?.steps, !steps.isEmpty { return steps }
