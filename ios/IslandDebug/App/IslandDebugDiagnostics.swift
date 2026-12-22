@@ -151,7 +151,7 @@ enum IslandDebugDiagnosticsCollector {
         if path.contains(".jbroot-") && path.contains("/Applications/") {
             return "RootHide jbroot/Applications (.deb)"
         }
-        if path.contains("/Containers/Bundle/Application/") {
+        if path.range(of: "/containers/Bundle/Application/", options: .caseInsensitive) != nil {
             return "标准用户容器 (TrollStore / IPA / Xcode)"
         }
         if path.hasPrefix("/Applications/") {
