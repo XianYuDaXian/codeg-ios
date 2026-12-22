@@ -388,6 +388,11 @@ final class IslandDebugController: ObservableObject {
         }
         lastIntentNotice = "通过灵动岛链接打开：action=\(target.action)"
         log("URL", "onOpenURL action=\(target.action) scenario=\(target.scenarioId ?? "nil")")
+        if target.action == "voice" {
+            lastIntentNotice = "检测到旧版录音链接。请结束旧活动，重建后确认岛面显示 D223。"
+            log("LEGACY", "收到 action=voice；D223 麦克风应回传 toggle_voice。")
+            return
+        }
         if target.action == "compose" {
             stopPlaybackOnly()
             showComposer = true

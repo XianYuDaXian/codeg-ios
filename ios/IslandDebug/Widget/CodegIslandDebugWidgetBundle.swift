@@ -4,13 +4,13 @@ import SwiftUI
 import WidgetKit
 
 @main
-struct CodegIslandDebugWidgetBundle: WidgetBundle {
+struct CodegIslandPanel223Bundle: WidgetBundle {
     var body: some Widget {
-        CodegIslandDebugLiveActivity()
+        CodegPanel223LiveActivity()
     }
 }
 
-struct CodegIslandDebugLiveActivity: Widget {
+struct CodegPanel223LiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: IslandDebugAttributes.self) { context in
             lockScreenView(context)
@@ -104,6 +104,7 @@ struct CodegIslandDebugLiveActivity: Widget {
                     isWaiting: state.activityState == IslandDebugState.waiting,
                     size: max(20, state.style.clampedIcon)
                 )
+                IslandDebugSimulationTag()
                 Text(state.sessionTitle.isEmpty ? "[模拟] Codeg Island Debug" : state.sessionTitle)
                     .foregroundStyle(.white)
                     .font(.system(size: 15, weight: .semibold))

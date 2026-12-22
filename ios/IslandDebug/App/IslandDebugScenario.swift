@@ -223,7 +223,7 @@ struct IslandDebugScenario: Identifiable, Hashable, Sendable {
             Step(
                 kind: .command,
                 phaseLabel: "执行命令",
-                commandDescription: "Applications/CodegIslandDebug.app/PlugIns/CodegIslandDebugWidget.appex/CodegIslandDebugWidget",
+                commandDescription: "Applications/CodegIslandDebug.app/PlugIns/CodegIslandPanel223.appex/CodegIslandPanel223",
                 pendingActionTitle: nil,
                 summaryChunks: [
                     "这是一段故意构造的超长单行流式文本，用于检查 fadeStart 渐变淡出参数在 11pt 到 15pt 字号下的视觉截断边界是否柔和自然。"

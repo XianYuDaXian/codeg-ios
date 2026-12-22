@@ -78,7 +78,7 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.shield.fill")
                 .foregroundStyle(.blue)
-            Text("独立本地模拟调试版 · 公开 API · 无网络/无凭据/无后台常驻")
+            Text("D223 · 本地模拟 · 展开系统岛核对左上角 D223")
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
             Spacer()

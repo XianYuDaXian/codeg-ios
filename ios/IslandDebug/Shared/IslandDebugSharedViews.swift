@@ -39,7 +39,8 @@ struct IslandDebugAgentMark: View {
 
 struct IslandDebugSimulationTag: View {
     var body: some View {
-        Text("模拟")
+        Text(IslandDebugConstants.panelTag)
+            .accessibilityLabel("模拟 D223")
             .font(.system(size: 9, weight: .bold))
             .foregroundStyle(Color(red: 0.72, green: 0.86, blue: 1.0))
             .padding(.horizontal, 5)

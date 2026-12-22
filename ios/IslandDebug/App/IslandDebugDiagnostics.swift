@@ -72,7 +72,7 @@ enum IslandDebugDiagnosticsCollector {
         let activeCount = Activity<IslandDebugAttributes>.activities.count
 
         // Inspect embedded WidgetKit extension inside PlugIns/
-        let appexURL = main.builtInPlugInsURL?.appendingPathComponent("CodegIslandDebugWidget.appex")
+        let appexURL = main.builtInPlugInsURL?.appendingPathComponent("CodegIslandPanel223.appex")
         let fm = FileManager.default
         var widgetFound = false
         var widgetBundleId: String?
@@ -99,7 +99,7 @@ enum IslandDebugDiagnosticsCollector {
         let appGroupAvailable = fm.containerURL(forSecurityApplicationGroupIdentifier: IslandDebugConstants.appGroupId) != nil
         let heartbeat = IslandDebugHeartbeat.read()
         let installKind = classifyInstallPath(bundlePath)
-        let versionMatches = (widgetBuild != nil && widgetBuild == buildNumber)
+        let versionMatches = widgetBuild == buildNumber && widgetBundleId == IslandDebugConstants.widgetBundleId
 
         var snapshot = IslandDebugDiagnosticSnapshot(
             collectedAt: Date(),
@@ -181,7 +181,7 @@ enum IslandDebugDiagnosticsCollector {
             hints.append("系统返回 areActivitiesEnabled=false：请检查「设置 → Island Debug → 实时活动」是否开启；若设置里无此开关，说明系统未识别该路径的实时活动声明。")
         }
         if !s.widgetExtensionFound {
-            hints.append("未找到内嵌扩展 PlugIns/CodegIslandDebugWidget.appex，请核实打包脚本输出。")
+            hints.append("未找到内嵌扩展 PlugIns/CodegIslandPanel223.appex，请核实打包脚本输出。")
         } else {
             if s.widgetExtensionPoint != "com.apple.widgetkit-extension" {
                 hints.append("扩展 NSExtensionPointIdentifier 不是 com.apple.widgetkit-extension。")
@@ -228,7 +228,7 @@ enum IslandDebugDiagnosticsCollector {
         lines.append("Plist LiveActivities: \(s.supportsLiveActivitiesPlist) | FrequentUpdates: \(s.supportsFrequentUpdatesPlist)")
         lines.append("ActivityAuth: enabled=\(s.areActivitiesEnabled) frequentPushes=\(s.frequentPushesEnabled)")
         lines.append("Active Activities: count=\(s.activeActivityCount) id=\(s.activeActivityId ?? "none") state=\(s.activeActivityState)")
-        lines.append("Widget Extension: found=\(s.widgetExtensionFound) id=\(s.widgetBundleId ?? "nil") build=\(s.widgetBuildVersion ?? "nil") point=\(s.widgetExtensionPoint ?? "nil") exec=\(s.widgetExecutableExists)")
+        lines.append("Expected Panel: D223 (check badge on device)\nWidget Extension: found=\(s.widgetExtensionFound) id=\(s.widgetBundleId ?? "nil") build=\(s.widgetBuildVersion ?? "nil") point=\(s.widgetExtensionPoint ?? "nil") exec=\(s.widgetExecutableExists)")
         lines.append("App Group (\(IslandDebugConstants.appGroupId)): available=\(s.appGroupAvailable)")
         lines.append("Widget Heartbeat: count=\(s.heartbeat.renderCount) surface=\(s.heartbeat.lastRenderSurface ?? "none") frame=\(s.heartbeat.lastRenderFrameTag ?? "none")")
         lines.append("Last Intent Heartbeat: \(s.heartbeat.lastIntentAction ?? "none")")

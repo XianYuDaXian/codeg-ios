@@ -17,7 +17,7 @@ ENTITLEMENTS="$ROOT/Supporting/IslandDebug.entitlements"
 
 PACKAGE_ID="app.codeg.islanddebug"
 APP_BUNDLE_ID="app.codeg.islanddebug"
-WIDGET_BUNDLE_ID="app.codeg.islanddebug.widget"
+WIDGET_BUNDLE_ID="app.codeg.islanddebug.panel223"
 APP_GROUP_ID="group.app.codeg.islanddebug"
 APP_NAME="CodegIslandDebug.app"
 
@@ -181,7 +181,7 @@ xcodebuild \
   build
 
 APP="$DERIVED/Build/Products/${CONFIGURATION}-iphoneos/$APP_NAME"
-WIDGET="$APP/PlugIns/CodegIslandDebugWidget.appex"
+WIDGET="$APP/PlugIns/CodegIslandPanel223.appex"
 
 if [[ ! -d "$APP" ]]; then
   echo "error: built app not found at $APP" >&2
@@ -193,7 +193,7 @@ if [[ ! -d "$WIDGET" ]]; then
 fi
 
 require_arm64_only "$APP/CodegIslandDebug"
-require_arm64_only "$WIDGET/CodegIslandDebugWidget"
+require_arm64_only "$WIDGET/CodegIslandPanel223"
 
 require_raw "$APP/Info.plist" CFBundleIdentifier "$APP_BUNDLE_ID"
 require_raw "$APP/Info.plist" MinimumOSVersion 17.3
@@ -219,10 +219,10 @@ xattr -cr "$APP" 2>/dev/null || true
 find "$APP" -name ".DS_Store" -delete 2>/dev/null || true
 
 embed_and_verify_entitlements "$APP/CodegIslandDebug"
-embed_and_verify_entitlements "$WIDGET/CodegIslandDebugWidget"
+embed_and_verify_entitlements "$WIDGET/CodegIslandPanel223"
 
 # Ensure executable permissions on app and widget binaries.
-chmod 0755 "$APP/CodegIslandDebug" "$WIDGET/CodegIslandDebugWidget"
+chmod 0755 "$APP/CodegIslandDebug" "$WIDGET/CodegIslandPanel223"
 
 # Stage RootHide iphoneos-arm64e .deb (standard Applications/ layout, NO /var/jb prefix).
 DEB_VERSION="${PKG_VERSION:-${APP_SHORT_VER}-${APP_BUILD_VER}}"
@@ -257,7 +257,7 @@ if [ "$1" = "configure" ] || [ "$1" = "triggered" ]; then
     APP_PATH="$(jbroot /Applications/CodegIslandDebug.app)"
   fi
   if command -v uicache >/dev/null 2>&1; then
-    uicache -p "$APP_PATH" || true
+    uicache -p "$APP_PATH" || echo "Island Debug: app registration failed; refresh the icon cache" >&2
   fi
 fi
 exit 0
@@ -297,7 +297,7 @@ dpkg-deb -I "$DEB_PATH" | grep -q "Package: ${PACKAGE_ID}"
 
 DEB_CONTENTS="$(dpkg-deb -c "$DEB_PATH")"
 grep -q "Applications/${APP_NAME}/Info.plist" <<<"$DEB_CONTENTS"
-grep -q "Applications/${APP_NAME}/PlugIns/CodegIslandDebugWidget.appex/Info.plist" <<<"$DEB_CONTENTS"
+grep -q "Applications/${APP_NAME}/PlugIns/CodegIslandPanel223.appex/Info.plist" <<<"$DEB_CONTENTS"
 if grep -q "var/jb" <<<"$DEB_CONTENTS"; then
   echo "error: .deb archive must not contain hardcoded var/jb paths" >&2
   exit 1
@@ -319,7 +319,7 @@ if [[ "$BUILD_IPA" == "1" ]]; then
   IPA_PATH="$BUILD_DIR/CodegIslandDebug-unsigned.ipa"
   rm -f "$IPA_PATH" "$IPA_PATH.sha256"
   (cd "$IPA_STAGE" && zip -X -r -y "$IPA_PATH" Payload)
-  unzip -l "$IPA_PATH" | grep -q "Payload/${APP_NAME}/PlugIns/CodegIslandDebugWidget.appex/Info.plist"
+  unzip -l "$IPA_PATH" | grep -q "Payload/${APP_NAME}/PlugIns/CodegIslandPanel223.appex/Info.plist"
   shasum -a 256 "$IPA_PATH" | tee "$IPA_PATH.sha256"
   IPA_SHA="$(cut -d' ' -f1 "$IPA_PATH.sha256")"
 fi

@@ -15,8 +15,8 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "17.3"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "202612222"
+    MARKETING_VERSION: "0.1.2"
+    CURRENT_PROJECT_VERSION: "202612223"
     CODE_SIGN_STYLE: Manual
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
     SWIFT_STRICT_CONCURRENCY: minimal
@@ -35,17 +35,18 @@ targets:
       - path: Shared
       - path: Resources/PrivacyInfo.xcprivacy
     dependencies:
-      - target: CodegIslandDebugWidget
+      - target: CodegIslandPanel223
         embed: true
         codeSign: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.codeg.islanddebug
         PRODUCT_NAME: CodegIslandDebug
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ISLAND_DEBUG_HOST"
         PRODUCT_MODULE_NAME: CodegIslandDebug
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: Supporting/IslandDebug.entitlements
-  CodegIslandDebugWidget:
+  CodegIslandPanel223:
     type: app-extension
     platform: iOS
     deploymentTarget: "17.3"
@@ -57,9 +58,9 @@ targets:
       - path: Resources/PrivacyInfo.xcprivacy
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.islanddebug.widget
-        PRODUCT_NAME: CodegIslandDebugWidget
-        PRODUCT_MODULE_NAME: CodegIslandDebugWidget
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.islanddebug.panel223
+        PRODUCT_NAME: CodegIslandPanel223
+        PRODUCT_MODULE_NAME: CodegIslandPanel223
         INFOPLIST_FILE: Widget/Info.plist
         CODE_SIGN_ENTITLEMENTS: Supporting/IslandDebug.entitlements
         SKIP_INSTALL: "YES"
@@ -82,7 +83,7 @@ schemes:
     build:
       targets:
         CodegIslandDebug: all
-        CodegIslandDebugWidget: all
+        CodegIslandPanel223: all
         CodegIslandDebugTests: [test]
     run:
       config: Debug

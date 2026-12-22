@@ -4,7 +4,7 @@
 
 ## 安全与边界
 
-- 独立 Bundle ID：`app.codeg.islanddebug` / `app.codeg.islanddebug.widget`
+- 独立 Bundle ID：`app.codeg.islanddebug` / `app.codeg.islanddebug.panel223`
 - 独立 Package ID：`app.codeg.islanddebug`（`Architecture: iphoneos-arm64e`）
 - 独立 App Group：`group.app.codeg.islanddebug`（仅用于诊断扩展渲染心跳，绝不访问 `group.app.codeg.mobile`）
 - 仅使用公开 API（`ActivityKit`、`WidgetKit`、`AppIntents`、`SwiftUI`）与本地模拟数据，界面明确标注「模拟」
@@ -57,8 +57,8 @@ Applications/
     CodegIslandDebug
     Info.plist
     PlugIns/
-      CodegIslandDebugWidget.appex/
-        CodegIslandDebugWidget
+      CodegIslandPanel223.appex/
+        CodegIslandPanel223
         Info.plist
 ```
 

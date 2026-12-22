@@ -62,6 +62,18 @@ final class IslandDebugTests: XCTestCase {
         XCTAssertEqual(state.islandActions, [.allow, .deny])
     }
 
+    func testPanelIdentityAndVoiceRoute() throws {
+        XCTAssertEqual(IslandDebugConstants.widgetBundleId, "app.codeg.islanddebug.panel223")
+        XCTAssertEqual(String(describing: IslandDebugAttributes.self), "IslandPanel223Attributes")
+        XCTAssertEqual(IslandDebugConstants.panelTag, "D223")
+        let intent = IslandDebugActionIntent(action: .toggleVoice)
+        XCTAssertEqual(intent.actionRaw, "toggle_voice")
+        XCTAssertEqual(intent.panelVersion, "D223")
+        XCTAssertFalse(IslandDebugActionIntent.openAppWhenRun)
+        let legacy = try XCTUnwrap(IslandDebugLink.url(action: "voice"))
+        XCTAssertEqual(IslandDebugLink.parse(legacy)?.action, "voice")
+    }
+
     func testLinkRoundTrip() {
         let url = IslandDebugLink.url(action: "compose", scenarioId: "full-flow")
         XCTAssertNotNil(url)

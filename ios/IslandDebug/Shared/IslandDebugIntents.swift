@@ -38,15 +38,20 @@ struct IslandDebugActionIntent: LiveActivityIntent {
     @Parameter(title: "动作")
     var actionRaw: String
 
+    @Parameter(title: "面板版本")
+    var panelVersion: String
+
     @Parameter(title: "附加文本")
     var payload: String
 
     init() {
+        self.panelVersion = IslandDebugConstants.panelTag
         self.actionRaw = IslandDebugIntentAction.nextStep.rawValue
         self.payload = ""
     }
 
     init(action: IslandDebugIntentAction, payload: String = "") {
+        self.panelVersion = IslandDebugConstants.panelTag
         self.actionRaw = action.rawValue
         self.payload = payload
     }
@@ -57,8 +62,15 @@ struct IslandDebugActionIntent: LiveActivityIntent {
             return .result()
         }
         let extra = payload
+        #if ISLAND_DEBUG_HOST
+        let source = panelVersion
+        let controller = await IslandDebugController.shared
+        await controller.log("PANEL", "来源=\(source) 动作=\(action.rawValue)")
+        await controller.handleIntent(action, payload: extra)
+        #else
         let handler = await MainActor.run { IslandDebugIntentBridge.onAction }
         await handler?(action, extra)
+        #endif
         return .result()
     }
 }

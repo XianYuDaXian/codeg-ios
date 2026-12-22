@@ -4,7 +4,8 @@ import SwiftUI
 
 enum IslandDebugConstants {
     static let appBundleId = "app.codeg.islanddebug"
-    static let widgetBundleId = "app.codeg.islanddebug.widget"
+    static let panelTag = "D223"
+    static let widgetBundleId = "app.codeg.islanddebug.panel223"
     static let appGroupId = "group.app.codeg.islanddebug"
     static let urlScheme = "codeg-island-debug"
     static let packageId = "app.codeg.islanddebug"
@@ -147,7 +148,9 @@ struct IslandDebugStyle: Codable, Hashable, Sendable {
     var clampedFade: CGFloat { CGFloat(min(1.0, max(0.25, fadeStart))) }
 }
 
-struct IslandDebugAttributes: ActivityAttributes, Sendable {
+// A distinct ActivityKit type keeps previous widgets from matching new requests.
+typealias IslandDebugAttributes = IslandPanel223Attributes
+struct IslandPanel223Attributes: ActivityAttributes, Sendable {
     struct ContentState: Codable, Hashable, Sendable {
         var revision: Int
         var stepIndex: Int
