@@ -46,7 +46,7 @@ jobs:
             plutil -lint "$bundle/Info.plist"
             binary="$bundle/$(plutil -extract CFBundleExecutable raw "$bundle/Info.plist")"
             test -x "$binary"
-            lipo -verify_arch arm64 "$binary"
+            lipo "$binary" -verify_arch arm64
             xcrun vtool -show-build "$binary"
           done
           shasum -a 256 ./*.deb > SHA256SUMS
