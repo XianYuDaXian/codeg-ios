@@ -568,7 +568,8 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     private func recomputeNearBottom(_ sv: UIScrollView) {
-        publishNear(distanceFromBottom(sv) <= 24)
+        let threshold: CGFloat = (pendingNear ?? isNearBottom) ? 32 : 12
+        publishNear(distanceFromBottom(sv) <= threshold)
     }
 
     private func publishNear(_ near: Bool) {
@@ -685,7 +686,7 @@ final class ChatScrollController: NSObject, ObservableObject {
             // Preserve the last drag's bottom intent until the size observer catches up.
             stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
         }
-        publishNear(near)
+        recomputeNearBottom(sv)
     }
 
     private func handleSizeChange(_ sv: UIScrollView) {
@@ -1409,7 +1410,7 @@ struct ChatContent: View {
                                         .frame(maxWidth: .infinity)
                                         .padding(.bottom, 4)
                                     }
-                                    HistoryRows(session: session, revision: session.historyRevision,
+                                    HistoryRows(session: session, revision: session.transcriptRevision,
                                                 checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
                                         .equatable()
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {

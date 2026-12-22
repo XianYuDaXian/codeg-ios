@@ -278,3 +278,20 @@ struct ChipWrap: Layout {
         }
     }
 }
+
+struct AnsweredQuestionCard: View {
+    let card: QuestionPresentation
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(card.prompt, systemImage: "questionmark.bubble")
+                .font(CodegTheme.secondary.weight(.semibold))
+            if let answer = card.answer {
+                Label(answer, systemImage: answer == "已跳过" ? "forward.end" : "checkmark.circle")
+                    .font(CodegTheme.body).foregroundStyle(CodegTheme.textSecondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(CodegTheme.muted, in: RoundedRectangle(cornerRadius: 12))
+    }
+}

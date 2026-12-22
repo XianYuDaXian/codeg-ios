@@ -101,6 +101,7 @@ struct TurnPiece: Identifiable {
         case error(String)
         case plan([PlanEntry])
         case note(String)
+        case question(QuestionPresentation)
     }
 
     let id: String
@@ -147,6 +148,11 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
             }
             let matched = id.flatMap { results[$0] }
             if let id, !id.isEmpty { used.insert(id) }
+            if let card = QuestionPresentation.parse(name: name, input: input, output: matched?.0) {
+                flushTools(index)
+                rawPieces.append(TurnPiece(id: "question-\(index)", body: .question(card)))
+                continue
+            }
             let isErr = matched?.1 ?? (status == "failed")
             let inferredStatus: String
             if let matched {
@@ -415,9 +421,10 @@ struct TurnView: View {
     private var assistantBody: some View {
         let sections = CompactionSection.split(turn.blocks)
         let hasContent = sections.contains { !$0.blocks.isEmpty }
+        let groups = sections.map { Self.splitTurnPieces(turnPieces($0.blocks)) }
         return VStack(alignment: .leading, spacing: 10) {
-            ForEach(sections) { section in
-                let split = Self.splitTurnPieces(turnPieces(section.blocks))
+            ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                let split = groups[index]
                 if !split.steps.isEmpty {
                     TurnStepsCollapseGroup(
                         steps: split.steps,
@@ -441,7 +448,7 @@ struct TurnView: View {
                 }
             }
             if hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
-                assistantFooterRow(stepsEmpty: Self.splitTurnPieces(turnPieces(turn.blocks)).steps.isEmpty)
+                assistantFooterRow(stepsEmpty: groups.allSatisfy { $0.steps.isEmpty })
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -855,6 +862,8 @@ struct TurnView: View {
                 .fixedSize(horizontal: false, vertical: true)
         case .plan(let entries):
             PlanBlock(entries: entries)
+        case .question(let card):
+            AnsweredQuestionCard(card: card)
         case .note(let type):
             Text(type)
                 .font(CodegTheme.caption)
@@ -888,8 +897,13 @@ struct TurnView: View {
         guard lastStepIdx >= 0 else {
             return ([], pieces)
         }
-        let steps = Array(pieces[0...lastStepIdx])
-        let finals = lastStepIdx + 1 < pieces.count ? Array(pieces[(lastStepIdx + 1)...]) : []
+        var steps: [TurnPiece] = []
+        var finals: [TurnPiece] = []
+        for (index, piece) in pieces.enumerated() {
+            if case .question = piece.body { finals.append(piece) }
+            else if index <= lastStepIdx { steps.append(piece) }
+            else { finals.append(piece) }
+        }
         return (steps, finals)
     }
 
@@ -1226,6 +1240,8 @@ struct TurnStepsCollapseGroup: View {
                 .foregroundStyle(palette.destructive)
         case .plan(let entries):
             PlanBlock(entries: entries)
+        case .question(let card):
+            AnsweredQuestionCard(card: card)
         case .note(let type):
             Text(type)
                 .font(CodegTheme.caption)
@@ -1338,6 +1354,8 @@ private struct LiveAssistantSegment: View {
             }
             ForEach(split.finalOutputs) { item in
                 switch item.body {
+                case .question(let card):
+                    AnsweredQuestionCard(card: card)
                 case .text(let text):
                     MarkdownText(text, isStreaming: isPrompting)
                 case .thinking(let text):
@@ -1378,7 +1396,10 @@ private struct LiveAssistantSegment: View {
             case .steering:
                 break
             case .toolCall(let info):
-                if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
+                if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput ?? info.content) {
+                    flush(index)
+                    result.append(TurnPiece(id: "question-\(info.id)", body: .question(card)))
+                } else if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
                     flush(index)
                     result.append(TurnPiece(id: "live-plan-\(info.id)", body: .plan(planEntries)))
                 } else {

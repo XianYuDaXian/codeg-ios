@@ -141,7 +141,10 @@ final class ChatSession: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isLoadingHistory: Bool = false
-    @Published private(set) var turns: [MessageTurn] = []
+    private(set) var transcriptRevision = 0
+    @Published private(set) var turns: [MessageTurn] = [] {
+        didSet { transcriptRevision += 1 }
+    }
     /// Streamed blocks live in their own observable store so token updates only
     /// invalidate the live turn view, never the whole transcript.
     let liveStore = LiveBlocksStore()
@@ -381,6 +384,7 @@ final class ChatSession: ObservableObject {
             turns = cached.turns
             historyOffset = cached.offset
             historyHash = cached.hash
+            navOutlineTurns = cached.outline
             isLoadingHistory = false
         }
     }
@@ -444,6 +448,11 @@ final class ChatSession: ObservableObject {
             var args = ["conversationId": id]
             var base: HistoryWindow?
             if let fromIndex { args["fromIndex"] = fromIndex }
+            else if turns.count > HistoryWindow.initial, let cached = client.historyCache.object(forKey: key),
+                    historyOffset < cached.offset {
+                // Preserve older pages opened in this session when a turn completes.
+                args["fromIndex"] = historyOffset
+            }
             else if let cached = client.historyCache.object(forKey: key),
                     cached.externalId == resumeSessionId, let index = cached.refreshIndex {
                 base = cached
@@ -475,7 +484,7 @@ final class ChatSession: ObservableObject {
             let reuseOutline = historyHash != nil && historyHash == window.hash && navOutlineTurns.count == window.offset
             historyOffset = window.offset
             historyHash = window.hash
-            if !reuseOutline { navOutlineTurns = [] }
+            if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
             if turns != window.turns { turns = window.turns }
             if title == nil { title = detail.summary.title }
             if !reuseOutline, window.offset > 0 {
@@ -524,6 +533,13 @@ final class ChatSession: ObservableObject {
             historyOffset = page.turnsOffset
             navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
             turns = page.turns + turns
+            if historyOffset > 0, navOutlineTurns.isEmpty {
+                let revision = historyRevision
+                Task { [weak self] in
+                    await self?.loadNavOutline(conversationId: id, beforeIndex: page.turnsOffset,
+                                               hash: page.prefixHash, count: nil, revision: revision)
+                }
+            }
             rebuildHistoricalSubagents()
         } catch let api as CodegAPIError where api.status == 404 {
             if request == historyRequest { await loadHistory(fromIndex: max(0, before - 12)) }
@@ -538,6 +554,10 @@ final class ChatSession: ObservableObject {
            count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
             historyRevision += 1
             navOutlineTurns = outline.turns
+            if let cached = client.historyCache.object(forKey: cacheKey(id)), cached.hash == hash,
+               cached.offset == beforeIndex, beforeIndex < 3000 {
+                cached.outline = outline.turns
+            }
         } // A missing or stale outline must never trigger a full transcript download.
     }
 
@@ -1677,6 +1697,7 @@ final class ChatSession: ObservableObject {
     private func applySnapshot(_ frame: [String: Any]) {
         guard let raw = dictionary(frame["snapshot"]) else { return }
         if let id = raw["connection_id"] as? String, id != connectionIdValue { return }
+        socket?.confirmSubscription()
         hasOpened = true
         ownerRetries = ChatRetryBudget()
         phase = .connected
@@ -1823,6 +1844,8 @@ final class ChatSession: ObservableObject {
     }
 
     private func applyReplay(_ frame: [String: Any]) {
+        socket?.confirmSubscription()
+        ownerRetries = ChatRetryBudget()
         phase = .connected
         let events = arrayOfDictionaries(frame["events"])
         for envelope in events {

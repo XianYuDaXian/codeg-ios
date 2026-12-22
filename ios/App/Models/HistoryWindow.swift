@@ -14,6 +14,7 @@ final class HistoryWindow {
     let turns: [MessageTurn]
     let offset: Int
     let hash: String?
+    var outline: [MessageTurn] = []
     let externalId: String?
     let validatedAt: Date
     let bytes: Int

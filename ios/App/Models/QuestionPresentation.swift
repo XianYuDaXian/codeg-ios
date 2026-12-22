@@ -19,6 +19,9 @@ struct QuestionPresentation {
             return Self(prompt: prompt, answer: output == nil ? nil : "已隐藏私密回答")
         }
         guard let output, !output.isEmpty else { return Self(prompt: prompt, answer: nil) }
+        if let result = object(output) as? [String: Any], result["declined"] as? Bool == true {
+            return Self(prompt: prompt, answer: "已跳过")
+        }
         func labels(_ value: Any, depth: Int) -> [String] {
             guard depth < 6 else { return [] }
             if let text = value as? String {
@@ -30,8 +33,9 @@ struct QuestionPresentation {
                 for key in ["answers", "labels", "answer", "selected", "label", "text", "content"] {
                     if let nested = dict[key] { return labels(nested, depth: depth + 1) }
                 }
-                return items.flatMap { item -> [String] in
-                    guard let id = item["id"] as? String ?? item["question"] as? String, let nested = dict[id] else { return [] }
+                return items.enumerated().flatMap { index, item -> [String] in
+                    let id = item["id"] as? String ?? "question_\(index)"
+                    guard let nested = dict[id] ?? dict[item["question"] as? String ?? ""] else { return [] }
                     return labels(nested, depth: depth + 1)
                 }
             }

@@ -435,7 +435,46 @@ private struct CodeBlockCard<LabelView: View>: View {
     }
 }
 
+// Keep settled paragraphs stable while the last text fragment grows. The
+// final Markdown renderer always receives the original, unsplit source.
+final class StreamingChunks {
+    private var settled: [String] = []
+    private var prefix = ""
+
+    func parts(_ text: String) -> [String] {
+        if !text.utf8.starts(with: prefix.utf8) {
+            settled.removeAll()
+            prefix = ""
+        }
+        let boundary = text.utf8.index(text.utf8.startIndex, offsetBy: prefix.utf8.count)
+        guard let start = String.Index(boundary, within: text) else {
+            prefix = ""
+            settled.removeAll()
+            return parts(text)
+        }
+        var tail = text[start...]
+        while let cap = tail.index(tail.startIndex, offsetBy: 1024, limitedBy: tail.endIndex), cap < tail.endIndex {
+            let end = tail[..<cap].lastIndex(where: { $0.isNewline }).map { tail.index(after: $0) } ?? cap
+            let chunk = String(tail[..<end])
+            settled.append(chunk)
+            prefix.append(chunk)
+            tail = tail[end...]
+        }
+        return settled + [String(tail)]
+    }
+}
+
+private struct StreamFragment: View, Equatable {
+    let text: String
+    var body: some View {
+        Text(verbatim: text).font(.system(size: 15.5)).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct MarkdownText: View {
+    @State private var chunks = StreamingChunks()
     @Environment(\.codegPalette) private var palette
     let text: String
     let isStreaming: Bool
@@ -447,14 +486,15 @@ struct MarkdownText: View {
 
     var body: some View {
         if isStreaming {
-            // Full Markdown parsing on every token is the main streaming cost; render plain
-            // text while the turn is live, then switch to Markdown once it finalizes.
-            Text(text)
-                .font(.system(size: 15.5))
-                .foregroundStyle(palette.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            let fragments = chunks.parts(text)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(fragments.indices, id: \.self) { index in
+                    let part = fragments[index]
+                    let endsLine = index + 1 < fragments.count && part.last?.isNewline == true
+                    StreamFragment(text: endsLine ? String(part.dropLast()) : part).equatable()
+                }
+            }
+            .foregroundStyle(palette.text)
         } else {
             markdownBody
         }

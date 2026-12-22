@@ -799,7 +799,32 @@ final class AppModel: ObservableObject {
         if rows != conversationSummaries { conversationSummaries = rows }
     }
 
+    private var refreshGeneration = 0
+
     func refresh() async {
+        refreshGeneration += 1
+        let ticket = refreshGeneration
+        var retries = ChatRetryBudget()
+        repeat {
+            do {
+                try await refreshWorkspace(ticket)
+                return
+            } catch {
+                guard !Task.isCancelled, ticket == refreshGeneration else { return }
+                let api = error as? CodegAPIError
+                let transient = api?.code == "network" || (api?.status ?? 0) >= 500
+                guard transient, let seconds = retries.next() else {
+                    phase = .failed
+                    listError = transient ? "连接失败，已重试 3 次，请重新连接" : readable(error)
+                    return
+                }
+                phase = .recovering
+                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            }
+        } while !Task.isCancelled && ticket == refreshGeneration
+    }
+
+    private func refreshWorkspace(_ ticket: Int) async throws {
         refreshInbox()
         guard let client else {
             phase = .idle
@@ -807,9 +832,9 @@ final class AppModel: ObservableObject {
             return
         }
         let revision = workspaceRevision
-        phase = .connecting
+        if phase != .recovering { phase = .connecting }
         isLoadingList = true
-        defer { if self.client === client { isLoadingList = false } }
+        defer { if self.client === client, ticket == refreshGeneration { isLoadingList = false } }
         let started = Date()
         do {
             async let folderList = client.listAllFolderDetails()
@@ -823,7 +848,7 @@ final class AppModel: ObservableObject {
             let (nextFolders, nextConversations, nextAgents, nextAssistants, nextPersonalBots, nextTags, healthInfo, loadedIosCfg) = try await (
                 folderList, conversationList, agentList, assistantList, personalBotList, tagList, health, iosCfg
             )
-            guard !Task.isCancelled, self.client === client else { return }
+            guard !Task.isCancelled, self.client === client, ticket == refreshGeneration else { return }
             installWorkspace(nextConversations, folders: nextFolders, revision: revision)
             agents = nextAgents
             if let nextAssistants {
@@ -867,8 +892,7 @@ final class AppModel: ObservableObject {
             return
         } catch {
             guard !Task.isCancelled, self.client === client else { return }
-            phase = .failed
-            listError = readable(error)
+            throw error
         }
     }
 
@@ -1788,6 +1812,7 @@ final class AppModel: ObservableObject {
     // MARK: - Internal Helpers
 
     private func configureForActiveServer() {
+        refreshGeneration += 1
         guard let server = activeServer, let token = store.token(for: server.id), !token.isEmpty else {
             client = nil
             if voiceKey != nil {

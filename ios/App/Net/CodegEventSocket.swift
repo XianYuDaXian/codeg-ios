@@ -156,7 +156,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         task.resume()
         handshakeTimeout = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard !Task.isCancelled, let self, self.generation == ticket, self.state == .connecting else { return }
+            guard !Task.isCancelled, let self, self.generation == ticket else { return }
             self.handleDrop()
         }
         readTask = Task { [weak self] in
@@ -206,9 +206,13 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func markOpen() {
         guard wanted, state != .open else { return }
+        if !limitRetries { confirmSubscription() }
+        setState(.open)
+    }
+
+    func confirmSubscription() {
         budget = ChatRetryBudget()
         handshakeTimeout?.cancel()
-        setState(.open)
     }
 
     private func handleDrop() {
