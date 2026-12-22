@@ -122,6 +122,7 @@ final class IslandDebugTests: XCTestCase {
             hints: []
         )
         let hints = IslandDebugDiagnosticsCollector.buildHints(for: snap)
-        XCTAssertTrue(hints.contains(where: { $0.contains("RootHide") && $0.contains("心跳") }))
+        XCTAssertTrue(hints.contains { $0.contains("心跳为 0 不能判断是否显示") })
+        XCTAssertFalse(hints.contains { $0.contains("未自动索引") || $0.contains("uicache") })
     }
 }
