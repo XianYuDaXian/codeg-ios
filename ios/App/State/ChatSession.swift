@@ -164,6 +164,20 @@ final class ChatSession: ObservableObject {
     private(set) var historyRevision = 0
     private var historyRequest = 0
     private var historyHash: String?
+    private var outlineUserCount: Int?
+    private var openingTicket: String?
+
+    func beginOpeningHistory() {
+        guard let id = conversationId else { return }
+        openingTicket = ChatOpenMarker(server: serverId).begin(id)
+    }
+
+    func finishOpeningHistory() {
+        guard let ticket = openingTicket else { return }
+        ChatOpenMarker(server: serverId).finish(ticket)
+        openingTicket = nil
+    }
+
     private(set) var historyOffset = 0
     @Published private(set) var loadingEarlier = false
     private func cacheKey(_ id: Int) -> NSString { "\(serverId):\(id)" as NSString }
@@ -484,20 +498,13 @@ final class ChatSession: ObservableObject {
             }
             inFlightUserTurnId = detail.inFlightUserTurnId
             historyRevision += 1
-            let revision = historyRevision
+            if base == nil { outlineUserCount = detail.userTurnsBeforeOffset }
             let reuseOutline = historyHash != nil && historyHash == window.hash && navOutlineTurns.count == window.offset
             historyOffset = window.offset
             historyHash = window.hash
             if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
             if turns != window.turns { turns = window.turns }
             if title == nil { title = detail.summary.title }
-            if !reuseOutline, window.offset > 0 {
-                Task { [weak self] in
-                    await self?.loadNavOutline(conversationId: id, beforeIndex: window.offset,
-                                               hash: window.hash, count: base == nil ? detail.userTurnsBeforeOffset : nil,
-                                               revision: revision)
-                }
-            }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
@@ -537,22 +544,18 @@ final class ChatSession: ObservableObject {
             historyOffset = page.turnsOffset
             navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
             turns = page.turns + turns
-            if historyOffset > 0, navOutlineTurns.isEmpty {
-                let revision = historyRevision
-                Task { [weak self] in
-                    await self?.loadNavOutline(conversationId: id, beforeIndex: page.turnsOffset,
-                                               hash: page.prefixHash, count: nil, revision: revision)
-                }
-            }
+            outlineUserCount = nil
             rebuildHistoricalSubagents()
         } catch let api as CodegAPIError where api.status == 404 {
             if request == historyRequest { await loadHistory(fromIndex: max(0, before - 12)) }
         } catch { if !Task.isCancelled { errorMessage = readable(error) } }
     }
 
-    private func loadNavOutline(conversationId id: Int, beforeIndex: Int, hash: String?, count: Int?, revision: Int) async {
+    func loadNavOutlineIfNeeded() async {
+        guard !stopped, let id = conversationId, historyOffset > 0, navOutlineTurns.isEmpty else { return }
+        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision, count = outlineUserCount
         let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex)
-        guard !stopped, conversationId == id, historyRevision == revision else { return }
+        guard !Task.isCancelled, !stopped, conversationId == id, historyRevision == revision, historyOffset == beforeIndex else { return }
         if let outline, outline.turns.count == beforeIndex,
            hash == nil || hash == outline.prefixHash,
            count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
@@ -2328,6 +2331,7 @@ final class ChatSession: ObservableObject {
                 }
             }
         }
+        var updated = subagents
         for turn in turns {
             var results: [String: (String?, Bool, String?)] = [:]
             for block in turn.blocks {
@@ -2357,17 +2361,17 @@ final class ChatSession: ObservableObject {
                     resolvedStatus = "cancelled"
                 }
                 let output = matched?.0 ?? ""
-                if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
-                    if let childId { subagents[idx].childSessionId = childId }
-                    subagents[idx].title = parsed.title
-                    subagents[idx].agentName = parsed.agentName
-                    if subagents[idx].prompt == nil { subagents[idx].prompt = parsed.prompt }
-                    subagents[idx].status = resolvedStatus
-                    if !output.isEmpty && subagents[idx].outputText.isEmpty {
-                        subagents[idx].outputText = output
+                if let idx = updated.firstIndex(where: { $0.id == itemId }) {
+                    if let childId { updated[idx].childSessionId = childId }
+                    updated[idx].title = parsed.title
+                    updated[idx].agentName = parsed.agentName
+                    if updated[idx].prompt == nil { updated[idx].prompt = parsed.prompt }
+                    updated[idx].status = resolvedStatus
+                    if !output.isEmpty && updated[idx].outputText.isEmpty {
+                        updated[idx].outputText = output
                     }
                 } else {
-                    subagents.append(SubagentItem(
+                    updated.append(SubagentItem(
                         id: itemId,
                         source: .inlineTool(toolCallId: toolId),
                         title: parsed.title,
@@ -2383,6 +2387,7 @@ final class ChatSession: ObservableObject {
                 }
             }
         }
+        if updated != subagents { subagents = updated }
     }
 
     private func upsertInlineSubagent(from info: ToolCallInfo) {

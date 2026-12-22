@@ -48,6 +48,7 @@ struct RootView: View {
     @State private var sheet: RootSheet?
     @State private var configureAfterFolder = false
     @State private var didLoad = false
+    @State private var skippedRestore = false
     @State private var leftBackground = false
 
     // Slide-over interactive drawer state (drag offset lives inside InteractiveDrawerHost for locked 120fps)
@@ -188,6 +189,7 @@ struct RootView: View {
                         activePersonalBotId = botId
                         isViewingPersonalAgent = true
                     case .chat(let cid):
+                        guard allowRestore(cid) else { break }
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: cid,
@@ -203,6 +205,7 @@ struct RootView: View {
                     )
                 }
             }
+            let skippedAtLaunch = skippedRestore
             await model.refresh()
             model.setNotificationRoutingReady(true)
             if !openPending() {
@@ -218,7 +221,7 @@ struct RootView: View {
                     }
                 } else if model.pendingOpenConversationId == nil,
                           model.pendingOpenExternalSessionId == nil,
-                          let recent = model.conversations.first {
+                          let recent = model.conversations.first, allowRestore(recent.id) {
                     // Saved conversation no longer exists on server -> fall back to latest
                     activeRoute = ChatRoute(
                         conversationId: recent.id,
@@ -232,13 +235,19 @@ struct RootView: View {
                activeRoute.conversationId == nil,
                !isViewingPersonalAgent,
                model.pendingOpenExternalSessionId == nil,
-               let recent = model.conversations.first {
+               !skippedAtLaunch, !skippedRestore, let recent = model.conversations.first, allowRestore(recent.id) {
                 activeRoute = ChatRoute(
                     conversationId: recent.id,
                     agentType: recent.agentType,
                     folderId: recent.folderId
                 )
             }
+        }
+        .alert("上次会话打开时中断", isPresented: $skippedRestore) {
+            Button("选择会话") { setDrawer(true) }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text("已跳过自动恢复。你可以从侧栏重新打开这条会话。")
         }
         .onOpenURL { model.handleOpenURL($0) }
         .onChange(of: model.pendingOpenConversationId) { _, id in
@@ -254,7 +263,7 @@ struct RootView: View {
             Task { @MainActor in _ = openPendingPersonalAgent() }
         }
         .onChange(of: model.activeServerId) { previous, next in
-            guard previous != next else { return }
+            guard previous != next, previous != nil else { return }
             if model.pendingOpenConversationId != nil {
                 _ = openPending()
             } else if model.pendingOpenExternalSessionId == nil {
@@ -264,6 +273,7 @@ struct RootView: View {
                         activePersonalBotId = botId
                         isViewingPersonalAgent = true
                     case .chat(let cid):
+                        guard allowRestore(cid) else { break }
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: cid,
@@ -460,6 +470,15 @@ struct RootView: View {
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
             drawerOpen = open
         }
+    }
+
+    private func allowRestore(_ id: Int) -> Bool {
+        guard let server = model.activeServerId, ChatOpenMarker(server: server).interrupted(id) else { return true }
+        isViewingPersonalAgent = false
+        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: model.draftFolderId)
+        skippedRestore = true
+        ClientLog.shared.record("chat", "skip interrupted restore id=\(id)")
+        return false
     }
 
     private func startNewDraftChat() {

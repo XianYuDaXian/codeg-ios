@@ -10,7 +10,7 @@ struct OlderTurnsPage: Decodable {
 // A cache belongs to one authenticated CodegClient. Keep only confirmed HTTP
 // history; optimistic messages, live overlays and connection state are separate.
 final class HistoryWindow {
-    static let initial = 12
+    static let initial = 6
     let turns: [MessageTurn]
     let offset: Int
     let hash: String?
@@ -70,5 +70,30 @@ final class HistoryWindow {
             }
         }
         return String(format: "%016llx", hash)
+    }
+}
+
+// Only automatic opens consult this marker. A manual retry gets its own ticket.
+struct ChatOpenMarker {
+    private let key: String
+    private let defaults: UserDefaults
+
+    init(server: UUID, defaults: UserDefaults = .standard) {
+        key = "codeg.ios.opening.\(server.uuidString)"
+        self.defaults = defaults
+    }
+
+    func interrupted(_ id: Int) -> Bool {
+        defaults.string(forKey: key)?.hasPrefix("\(id):") == true
+    }
+
+    func begin(_ id: Int) -> String {
+        let ticket = "\(id):\(UUID().uuidString)"
+        defaults.set(ticket, forKey: key)
+        return ticket
+    }
+
+    func finish(_ ticket: String) {
+        if defaults.string(forKey: key) == ticket { defaults.removeObject(forKey: key) }
     }
 }

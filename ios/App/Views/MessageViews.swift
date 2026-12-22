@@ -332,6 +332,25 @@ func assistantPlainText(_ blocks: [ContentBlock]) -> String {
     }.joined(separator: "\n")
 }
 
+struct PreparedAssistant {
+    let blocks: [ContentBlock]
+    let sections: [CompactionSection]
+    let groups: [(steps: [TurnPiece], finalOutputs: [TurnPiece])]
+    let changedFiles: [ToolFileDiff]
+    let plain: String
+
+    init(_ blocks: [ContentBlock]) {
+        self.blocks = blocks
+        sections = CompactionSection.split(blocks)
+        groups = sections.map { TurnView.splitTurnPieces(turnPieces($0.blocks)) }
+        changedFiles = ToolDiffParser.aggregateTurnDiffs(from: blocks)
+        plain = assistantPlainText(blocks)
+    }
+
+    // Nonisolated async work runs on the generic executor, outside SwiftUI layout.
+    static func load(_ blocks: [ContentBlock]) async -> Self { Self(blocks) }
+}
+
 struct TurnView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
@@ -345,6 +364,7 @@ struct TurnView: View {
     @State private var shareItem: ShareTextItem?
     @State private var showModelPopover = false
     @State private var showUsagePopover = false
+    @State private var prepared: PreparedAssistant?
 
     var body: some View {
         VStack(alignment: role == "user" ? .trailing : .leading, spacing: CodegTheme.s8) {
@@ -352,8 +372,18 @@ struct TurnView: View {
                 userBody
             } else if role == "system" {
                 systemBody
+            } else if turn.blocks.count > 16 || turn.blocks.contains(where: { if case .toolUse = $0 { return true }; return false }) {
+                if let prepared, prepared.blocks == turn.blocks {
+                    assistantBody(prepared)
+                } else {
+                    ProgressView().controlSize(.small)
+                        .task(id: turn.blocks) {
+                            let result = await PreparedAssistant.load(turn.blocks)
+                            if !Task.isCancelled { prepared = result }
+                        }
+                }
             } else {
-                assistantBody
+                assistantBody(PreparedAssistant(turn.blocks))
             }
         }
         .frame(maxWidth: .infinity, alignment: role == "user" ? .trailing : .leading)
@@ -418,10 +448,10 @@ struct TurnView: View {
         return map
     }
 
-    private var assistantBody: some View {
-        let sections = CompactionSection.split(turn.blocks)
+    private func assistantBody(_ content: PreparedAssistant) -> some View {
+        let sections = content.sections
         let hasContent = sections.contains { !$0.blocks.isEmpty }
-        let groups = sections.map { Self.splitTurnPieces(turnPieces($0.blocks)) }
+        let groups = content.groups
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                 let split = groups[index]
@@ -438,7 +468,7 @@ struct TurnView: View {
                 ForEach(split.finalOutputs) { piece in pieceView(piece) }
                 if let status = section.status { CompactionDivider(status: status) }
             }
-            let changedFiles = ToolDiffParser.aggregateTurnDiffs(from: turn.blocks)
+            let changedFiles = content.changedFiles
             if !changedFiles.isEmpty {
                 TurnChangedFilesCard(files: changedFiles)
             }
@@ -871,7 +901,10 @@ struct TurnView: View {
         }
     }
 
-    private var plain: String { assistantPlainText(turn.blocks) }
+    private var plain: String {
+        if let prepared, prepared.blocks == turn.blocks { return prepared.plain }
+        return assistantPlainText(turn.blocks)
+    }
 
     private var checkTargetText: String {
         if let c = canonicalCheckText, !c.isEmpty { return c }
@@ -883,7 +916,7 @@ struct TurnView: View {
         return text.isEmpty ? nil : text
     }
 
-    static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
+    nonisolated static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
         // Find the last non-step anchor (trailing text/image/error after the last thinking/tool/plan)
         var lastStepIdx = -1
         for (idx, piece) in pieces.enumerated() {
@@ -1432,6 +1465,11 @@ private struct LiveAssistantSegment: View {
 }
 
 struct UserBubbleCollapseLayout: Equatable {
+    static func preview(_ text: String) -> String? {
+        let prefix = text.prefix(1024)
+        return prefix.endIndex < text.endIndex ? String(prefix) : nil
+    }
+
     static let defaultCollapsedMaxHeight: CGFloat = 176
     static let overflowTolerance: CGFloat = 12
     static let fadeHeight: CGFloat = 46
@@ -1497,7 +1535,7 @@ struct UserBubble: View {
     }
 
     private var isOverflowing: Bool {
-        isCollapsible && collapseLayout.shouldCollapse
+        isCollapsible && (collapseLayout.shouldCollapse || UserBubbleCollapseLayout.preview(text) != nil)
     }
 
     private var isCollapsed: Bool {
@@ -1524,7 +1562,7 @@ struct UserBubble: View {
             Spacer(minLength: 48)
             VStack(alignment: .leading, spacing: 0) {
                 MentionInlineText(
-                    text: text,
+                    text: isCollapsed ? (UserBubbleCollapseLayout.preview(text) ?? text) : text,
                     fontSize: 15.5,
                     textColor: palette.userBubbleText,
                     isDark: palette.appearance != .paper,
@@ -2176,94 +2214,67 @@ struct PlanBlock: View {
     }
 }
 
+private struct GalleryButton<Label: View>: View {
+    @Environment(\.messageActions) private var actions
+    let items: [ImagePieceData]
+    @ViewBuilder let label: () -> Label
+    @State private var loading = false
+    @State private var gallery: ImageGalleryPayload?
+
+    var body: some View {
+        Button { loading = true } label: { label() }
+            .buttonStyle(.plain)
+            .disabled(loading)
+            .overlay { if loading { ProgressView() } }
+            .task(id: loading) {
+                guard loading else { return }
+                let payload = await ChatImages.shared.originals(items)
+                guard !Task.isCancelled else { return }
+                loading = false
+                guard let payload else { return }
+                if let open = actions.onOpenImages { open(payload) }
+                else { gallery = payload }
+            }
+            .onDisappear { loading = false }
+            .fullScreenCover(item: $gallery) { payload in
+                ImageGalleryLightbox(images: payload.images, titles: payload.titles, onClose: { gallery = nil })
+            }
+    }
+}
+
 struct BlockImage: View {
     @Environment(\.codegPalette) private var palette
-    @Environment(\.messageActions) private var messageActions
-    let data: String?
-    let rawData: Data?
-    let mimeType: String?
-    let uri: String?
-    @State private var showFullscreen = false
-
-    private static let decodedCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 48
-        cache.totalCostLimit = 40 * 1024 * 1024
-        return cache
-    }()
+    private let item: ImagePieceData
+    @State private var preview: UIImage?
 
     init(data: String? = nil, rawData: Data? = nil, mimeType: String?, uri: String? = nil) {
-        self.data = data
-        self.rawData = rawData
-        self.mimeType = mimeType
-        self.uri = uri
-    }
-
-    static func decodeCachedImage(data: String?, rawData: Data?) -> UIImage? {
-        if let rawData {
-            let key = "raw-\(rawData.count)-\(rawData.prefix(32).base64EncodedString())" as NSString
-            if let cached = decodedCache.object(forKey: key) { return cached }
-            if let image = UIImage(data: rawData) {
-                decodedCache.setObject(image, forKey: key)
-                return image
-            }
-        }
-        if let raw = data, !raw.isEmpty {
-            let key = "b64-\(raw.count)-\(raw.prefix(48))" as NSString
-            if let cached = decodedCache.object(forKey: key) { return cached }
-            if let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
-                decodedCache.setObject(image, forKey: key)
-                return image
-            }
-        }
-        return nil
-    }
-
-    private var resolvedImage: UIImage? {
-        Self.decodeCachedImage(data: data, rawData: rawData)
+        item = ImagePieceData(id: "single", data: data, rawData: rawData, mimeType: mimeType, uri: uri)
     }
 
     var body: some View {
-        if let image = resolvedImage {
-            Button {
-                if let openImages = messageActions.onOpenImages {
-                    openImages(ImageGalleryPayload(images: [image], titles: [caption], initialIndex: 0))
-                } else {
-                    showFullscreen = true
+        Group {
+            if let preview {
+                GalleryButton(items: [item]) {
+                    Image(uiImage: preview)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 260, maxHeight: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.borderStrong, lineWidth: 0.5))
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 260, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(palette.borderStrong, lineWidth: 0.5)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                Label(item.caption, systemImage: "photo")
+                    .font(CodegTheme.secondary)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
             }
-            .buttonStyle(.plain)
-            .fullScreenCover(isPresented: $showFullscreen) {
-                ImageAttachmentLightbox(
-                    image: image,
-                    title: caption,
-                    onEditImage: nil,
-                    onClose: { showFullscreen = false }
-                )
-            }
-        } else {
-            Label(caption, systemImage: "photo")
-                .font(CodegTheme.secondary)
-                .foregroundStyle(palette.textSecondary)
-                .lineLimit(2)
         }
-    }
-
-    private var caption: String {
-        if let mimeType, !mimeType.isEmpty { return mimeType }
-        if let uri, !uri.isEmpty { return uri }
-        return "图片"
+        .task(id: item) {
+            let result = await ChatImages.shared.thumbnail(item)
+            if !Task.isCancelled { preview = result }
+        }
     }
 }
 
@@ -2330,46 +2341,24 @@ struct PhotoStackCardMetrics: Equatable {
 /// swipeable gallery where each photo supports pinch-to-zoom and direct thumbnail selection.
 struct PhotoStackView: View {
     @Environment(\.codegPalette) private var palette
-    @Environment(\.messageActions) private var messageActions
     let items: [ImagePieceData]
     var alignment: HorizontalAlignment = .trailing
-
-    @State private var showGallery = false
-
-    private var decodedPhotos: [(item: ImagePieceData, image: UIImage)] {
-        items.compactMap { item in
-            guard let img = BlockImage.decodeCachedImage(data: item.data, rawData: item.rawData) else { return nil }
-            return (item, img)
-        }
-    }
+    @State private var previews: [UIImage] = []
 
     var body: some View {
-        let photos = decodedPhotos
-        if photos.isEmpty {
-            Label("\(items.count) 张图片", systemImage: "photo.on.rectangle.angled")
-                .font(CodegTheme.secondary)
-                .foregroundStyle(palette.textSecondary)
-        } else if photos.count == 1, let only = photos.first {
-            BlockImage(data: only.item.data, rawData: only.item.rawData, mimeType: only.item.mimeType, uri: only.item.uri)
-        } else {
-            let previewSlice = Array(photos.prefix(PhotoStackCardMetrics.maxVisibleCards))
-            let deckSize = PhotoStackCardMetrics.containerSize(visibleCount: previewSlice.count)
-            Button {
-                if let openImages = messageActions.onOpenImages {
-                    openImages(ImageGalleryPayload(
-                        images: photos.map(\.image),
-                        titles: photos.map(\.item.caption),
-                        initialIndex: 0
-                    ))
-                } else {
-                    showGallery = true
-                }
-            } label: {
+        let deckSize = PhotoStackCardMetrics.containerSize(visibleCount: items.count)
+        GalleryButton(items: items) {
+            if previews.isEmpty {
+                Label("\(items.count) 张图片", systemImage: "photo.on.rectangle.angled")
+                    .font(CodegTheme.secondary)
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: deckSize.width, height: deckSize.height)
+            } else {
                 ZStack(alignment: .leading) {
-                    ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
+                    ForEach(Array(previews.enumerated().reversed()), id: \.offset) { idx, entry in
                         let card = PhotoStackCardMetrics.metrics(for: idx)
 
-                        Image(uiImage: entry.image)
+                        Image(uiImage: entry)
                             .resizable()
                             .scaledToFill()
                             .frame(width: PhotoStackCardMetrics.cardWidth, height: PhotoStackCardMetrics.cardHeight)
@@ -2389,7 +2378,7 @@ struct PhotoStackView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("\(photos.count) 张")
+                        Text("\(items.count) 张")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -2407,15 +2396,15 @@ struct PhotoStackView: View {
                 .frame(width: deckSize.width, height: deckSize.height, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
-            .fullScreenCover(isPresented: $showGallery) {
-                ImageGalleryLightbox(
-                    images: photos.map(\.image),
-                    titles: photos.map(\.item.caption),
-                    onClose: { showGallery = false }
-                )
+        }
+        .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
+        .task(id: items) {
+            var images: [UIImage] = []
+            for item in ChatImages.previewItems(items) {
+                if let image = await ChatImages.shared.thumbnail(item) { images.append(image) }
+                guard !Task.isCancelled else { return }
             }
+            previews = images
         }
     }
 }

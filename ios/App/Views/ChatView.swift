@@ -293,6 +293,7 @@ struct ChatView: View {
         }
         missing = false
         unavailable = false
+        created.beginOpeningHistory()
         session = created
         booting = false
         await created.start()
@@ -1322,7 +1323,7 @@ struct ChatContent: View {
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
-    @State private var visibleTurnLimit = 24
+    @State private var visibleTurnLimit = HistoryWindow.initial
     @State private var selectingTextItem: ShareTextItem?
     @State private var selectingAskedText: String?
     @State private var askingExcerptItem: ShareTextItem?
@@ -1453,6 +1454,11 @@ struct ChatContent: View {
                             .background(ChatScrollViewFinder(controller: scrollController))
                         }
                         .defaultScrollAnchor(.bottom)
+                        .task(id: ObjectIdentifier(session)) {
+                            // The transcript replaces the loading screen before this grace period starts.
+                            try? await Task.sleep(for: .seconds(3))
+                            if !Task.isCancelled { session.finishOpeningHistory() }
+                        }
                         .environment(\.chatScrollActions, ChatScrollActions(
                             beginExpansion: { turnId, groupId, headerScrollId in
                                 scrollController.configureSession(scrollSessionKey)
@@ -2421,17 +2427,19 @@ private struct HistoryRows: View, Equatable {
     }
 
     var body: some View {
-        ForEach(visibleTurns) { turn in
-            let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
-            let resolved = resolvedChecksForTurn(turn)
-            TurnView(
-                turn: turn,
-                previousUserTurnId: prevUser?.id,
-                previousUserText: prevUser?.text,
-                canonicalCheckText: resolved.canonicalText,
-                messageChecks: resolved.checks
-            )
-            .id(turn.id)
+        LazyVStack(alignment: .leading, spacing: 18) {
+            ForEach(visibleTurns) { turn in
+                let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
+                let resolved = resolvedChecksForTurn(turn)
+                TurnView(
+                    turn: turn,
+                    previousUserTurnId: prevUser?.id,
+                    previousUserText: prevUser?.text,
+                    canonicalCheckText: resolved.canonicalText,
+                    messageChecks: resolved.checks
+                )
+                .id(turn.id)
+            }
         }
     }
 

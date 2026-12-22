@@ -468,6 +468,7 @@ struct AuxiliaryPanelView: View {
             overviewTab
         case .nav:
             navTab
+                .task(id: session.historyRevision) { await session.loadNavOutlineIfNeeded() }
         case .subagents:
             subagentsTab
         case .tasks:
