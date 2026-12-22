@@ -1,0 +1,40 @@
+import XCTest
+
+final class IslandHomeTests: XCTestCase {
+    @MainActor
+    func testTapCompactActivityFromHome() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchArguments = ["-testIslandLab"]
+        app.launch()
+        let start = app.buttons["运行演示"]
+        let stop = app.buttons["停止测试"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        start.tap()
+        guard stop.waitForExistence(timeout: 8) else { return XCTFail(app.debugDescription) }
+        let size = app.frame.size
+        // CI uses an iPhone 16. The pill is centered 37 points from the top.
+        guard size.width == 393, size.height == 852 else { throw XCTSkip("Requires iPhone 16 simulator") }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let pill = home.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 37 / size.height))
+        for _ in 0..<3 {
+            sleep(1)
+            pill.tap()
+            if app.wait(for: .runningForeground, timeout: 2) { break }
+        }
+        guard app.state == .runningForeground else {
+            add(XCTAttachment(screenshot: XCUIScreen.main.screenshot()))
+            print(home.debugDescription.prefix(2500))
+            app.activate()
+            return XCTFail("Compact activity did not open Codeg: \(app.debugDescription.prefix(5000))")
+        }
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        stop.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        #else
+        throw XCTSkip("Simulator only")
+        #endif
+    }
+}

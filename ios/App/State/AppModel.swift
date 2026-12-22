@@ -289,7 +289,6 @@ final class AppModel: ObservableObject {
     var speechError: String? { voiceUI.speechError }
 
     private let store = ServerStore()
-    let sessionPicture = SessionPicture()
     private let voice = VoiceController()
     private let keepAlive = BackgroundKeepAlive()
 
@@ -300,7 +299,6 @@ final class AppModel: ObservableObject {
     private let activity: ActivityCoordinator
     private var client: CodegClient? {
         didSet {
-            sessionPicture.reset()
             activeChatSession = nil
             observedAssistant = nil
             previousBusyPersonalBotIds.removeAll()
@@ -1233,7 +1231,6 @@ final class AppModel: ObservableObject {
             if signal.newTurn || (conversation == nil && session.conversationId != nil) {
                 self.activity.selectActivity(serverId: server.id, sessionId: signal.sessionId)
             }
-            self.sessionPicture.update(signal)
             self.activityUpdate(signal)
         }
         session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
@@ -1254,14 +1251,12 @@ final class AppModel: ObservableObject {
         }
         session.onStopped = { [weak self, weak session] in
             guard let self, let session, self.activeChatSession === session else { return }
-            self.sessionPicture.reset()
             self.keepAlive.endTurn(reason: "session_stop")
         }
         if activeChatSession !== session {
             observedAssistant = nil
             keepAlive.endTurn(reason: "session_switched")
         }
-        if activeChatSession !== session { sessionPicture.reset() }
         activeChatSession = session
         return session
     }

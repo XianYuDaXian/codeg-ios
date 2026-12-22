@@ -1,6 +1,5 @@
 import XCTest
 import UIKit
-import CoreMedia
 import SwiftUI
 @testable import Codeg
 
@@ -56,22 +55,29 @@ final class IslandStreamTests: XCTestCase {
         XCTAssertEqual(lines.first?.fade, false)
     }
 
-    @MainActor
-    func testPictureRendersProgressAndHidesApprovalText() throws {
-        var signal = ActivitySignal(sessionId: "21", turnId: "4", state: CodegActivityState.running,
-                                    sessionTitle: "测试", agentName: "Codex", phaseLabel: "正在思考",
-                                    summaryText: "核对输出")
-        let frame = SessionPictureFrame(signal)
-        XCTAssertEqual(frame.body, signal.summaryText)
-        let sample = try XCTUnwrap(frame.sample())
-        XCTAssertTrue(CMSampleBufferIsValid(sample))
-        let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(sample))
-        let size = CMVideoFormatDescriptionGetDimensions(format)
-        XCTAssertEqual(size.width, 640)
-        XCTAssertEqual(size.height, 320)
-        signal.state = CodegActivityState.waiting
-        signal.summaryText = "不要展示审批内容"
-        XCTAssertFalse(SessionPictureFrame(signal).body.contains(signal.summaryText))
+    func testActivityPayloadWorksAcrossWidgetUpgrades() throws {
+        struct LegacyState: Decodable { let isRecordingVoice: Bool }
+        let script = IslandScript.demo
+        for index in script.steps.indices {
+            let frame = script.frame(index, start: Date(), revision: 1)
+            let data = try JSONEncoder().encode(frame)
+            XCTAssertFalse(try JSONDecoder().decode(LegacyState.self, from: data).isRecordingVoice)
+            var previous = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            previous.removeValue(forKey: "isRecordingVoice")
+            let restored = try JSONDecoder().decode(CodegActivityAttributes.ContentState.self,
+                                                   from: JSONSerialization.data(withJSONObject: previous))
+            XCTAssertEqual(restored.displayText, frame.displayText)
+            XCTAssertEqual(restored.detail?.steps, frame.detail?.steps)
+            XCTAssertTrue(restored.actions.isEmpty)
+        }
+    }
+
+    func testWidgetMeasurementProposalsStayBounded() {
+        for height: CGFloat in [.infinity, -.infinity, .nan, .greatestFiniteMagnitude, 0, -10] {
+            XCTAssertTrue((1...IslandStep.limit).contains(IslandStep.capacity(height: height, fontSize: 13)))
+        }
+        XCTAssertEqual(IslandStep.capacity(height: 100, fontSize: 13), 5)
+        XCTAssertEqual(IslandStep.capacity(height: 114, fontSize: 13), 6)
     }
 
     @MainActor

@@ -47,6 +47,8 @@ struct CodegActivityAttributes: ActivityAttributes {
         var pendingAllowOptionId: String?
         var pendingDenyOptionId: String?
         var connectionId: String?
+        // Widget 230 requires this key; 231 omitted it. New activities never request recording.
+        private var isRecordingVoice: Bool? = false
 
         var usableSuggestion: String? {
             guard activityState == CodegActivityState.completed, connectionId?.isEmpty == false,
@@ -338,7 +340,8 @@ struct IslandStep: Identifiable, Codable, Hashable {
     }
 
     static func capacity(height: CGFloat, fontSize: CGFloat) -> Int {
-        max(1, min(limit, Int(height / max(19, fontSize + 6))))
+        guard height.isFinite, height > 0, fontSize.isFinite else { return 1 }
+        return Int(min(CGFloat(limit), max(1, height / max(19, fontSize + 6))))
     }
 
     static func opacity(age: Int) -> Double { max(0.48, 1 - 0.105 * Double(age)) }

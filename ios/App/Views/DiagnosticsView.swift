@@ -42,6 +42,7 @@ struct DiagnosticsView: View {
                 }
                 LabeledContent("提交", value: lab.status)
                 LabeledContent("系统回读", value: lab.readback.isEmpty ? "暂无" : lab.readback)
+                if !lab.widgetStatus.isEmpty { LabeledContent("扩展回执", value: lab.widgetStatus) }
                 if let error = lab.issue { Text(error).font(.caption).foregroundStyle(palette.destructive) }
                 if lab.running {
                     Button { lab.replay() } label: { Label("重播当前脚本", systemImage: "arrow.clockwise") }
@@ -69,6 +70,8 @@ struct DiagnosticsView: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in lab.inspectActivity() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in lab.inspectActivity() }
         .alert("清空本机调试日志？", isPresented: $confirmClear) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { Task { await log.clear(); preview = "" } }

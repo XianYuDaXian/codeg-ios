@@ -23,25 +23,25 @@ struct IslandProgressLayout: View {
     var body: some View {
         GeometryReader { geo in
             let size = state.labStyle?.font ?? 13
-            let capacity = IslandStep.capacity(height: geo.size.height, fontSize: size)
+            let width = geo.size.width.isFinite ? max(1, geo.size.width) : 1
+            let available = geo.size.height.isFinite ? max(1, geo.size.height) : 1
+            let capacity = IslandStep.capacity(height: available, fontSize: size)
             let visible = Array(steps.suffix(capacity))
-            let height = geo.size.height / CGFloat(capacity)
+            let height = available / CGFloat(capacity)
             if visible.isEmpty {
-                text(state.displayText, width: geo.size.width, size: size, rows: capacity, height: height, tail: false)
+                text(state.displayText, width: width, size: size, rows: capacity, height: height, tail: false)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, step in
-                        let age = visible.count - 1 - index
-                        row(step, width: geo.size.width, size: size, height: height,
+                    ForEach(visible) { step in
+                        let age = visible.count - 1 - (visible.firstIndex(of: step) ?? 0)
+                        row(step, width: width, size: size, height: height,
                             rows: age == 0 ? capacity - visible.count + 1 : 1, current: age == 0)
                             .opacity(IslandStep.opacity(age: age))
-                            .transition(reduceMotion ? .opacity : .asymmetric(
-                                insertion: .offset(y: height).combined(with: .opacity),
-                                removal: .offset(y: -height).combined(with: .opacity)))
+                            .transition(reduceMotion ? .opacity : .push(from: .bottom))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible.map(\.id))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: visible.last?.id)
                 .id(state.startedAt)
             }
         }

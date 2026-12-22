@@ -66,6 +66,9 @@ final class IslandLab: ObservableObject {
     @Published private(set) var status = "未开始"
     @Published private(set) var issue: String?
     @Published private(set) var readback = ""
+    @Published private(set) var widgetStatus = ""
+    private var lifecycle: Task<Void, Never>?
+    private var probe: Task<Void, Never>?
     private var activity: Activity<CodegActivityAttributes>?
     private var playback: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
@@ -88,6 +91,7 @@ final class IslandLab: ObservableObject {
         ClientLog.shared.setTesting(true)
         issue = nil
         readback = ""
+        widgetStatus = ""
         started = Date()
         revision = 0
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { stop("系统未允许实时活动"); return }
@@ -98,6 +102,24 @@ final class IslandLab: ObservableObject {
             activity = active
             running = true
             model.setLabActive(true)
+            inspectActivity()
+            lifecycle = Task { [weak self] in
+                for await state in active.activityStateUpdates {
+                    guard !Task.isCancelled, let self, self.activity?.id == active.id else { return }
+                    ClientLog.shared.record("lab", "activityState=\(state)")
+                    if state == .dismissed || state == .ended {
+                        self.stop(state == .dismissed ? "系统已移除实时活动" : "实时活动已结束")
+                        return
+                    }
+                }
+            }
+            probe = Task { [weak self] in
+                for delay in [1, 2, 5] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, self?.activity?.id == active.id else { return }
+                    self?.inspectActivity()
+                }
+            }
             observer = Task { [weak self] in
                 for await content in active.contentUpdates {
                     guard !Task.isCancelled, let self, self.activity?.id == active.id else { return }
@@ -170,10 +192,25 @@ final class IslandLab: ObservableObject {
         }
     }
 
+    func inspectActivity() {
+        guard let activity else { return }
+        let listed = Activity<CodegActivityAttributes>.activities.contains { $0.id == activity.id }
+        let run = activity.attributes.serverId
+        let island = IslandLabReceipt.island.version(for: run)
+        let lock = IslandLabReceipt.lock.version(for: run)
+        widgetStatus = "岛 \(island ?? "暂无") · 锁屏 \(lock ?? "暂无")"
+        ClientLog.shared.record("lab", "activity=\(activity.activityState) listed=\(listed) island=\(island ?? "none") lock=\(lock ?? "none")")
+    }
+
     func stop(_ message: String = "已停止") {
+        inspectActivity()
+        lifecycle?.cancel(); probe?.cancel()
+        lifecycle = nil; probe = nil
         playback?.cancel(); watcher?.cancel(); observer?.cancel(); expiry?.cancel()
         playback = nil; watcher = nil; observer = nil; expiry = nil
-        if let activity { Task { await activity.end(nil, dismissalPolicy: .immediate) } }
+        if let activity, activity.activityState != .ended, activity.activityState != .dismissed {
+            Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
         activity = nil
         running = false
         status = message

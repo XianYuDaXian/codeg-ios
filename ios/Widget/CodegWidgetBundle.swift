@@ -18,12 +18,13 @@ struct CodegLiveActivityWidget: Widget {
                 .activitySystemActionForegroundColor(.white)
                 .widgetURL(context.attributes.destination(for: context.state))
         } dynamicIsland: { context in
+            IslandLabReceipt.island.record(context.attributes)
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
                         ActivityAgentMark(state: state, size: state.labStyle?.icon ?? 19)
-                        Text(state.sessionTitle.isEmpty ? shortAgentLabel(state.agentName) : state.sessionTitle)
+                        Text(shortAgentLabel(state.agentName))
                             .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     }
                     .foregroundStyle(.white)
@@ -33,7 +34,7 @@ struct CodegLiveActivityWidget: Widget {
                     activityStatus(context).padding(.trailing, 12)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    activityBody(context)
+                    activityBody(context, height: 100)
                         .padding(.horizontal, 8)
                         .padding(.bottom, 3)
                 }
@@ -51,6 +52,7 @@ struct CodegLiveActivityWidget: Widget {
     }
 
     private func lockScreen(_ context: ActivityViewContext<CodegActivityAttributes>) -> some View {
+        IslandLabReceipt.lock.record(context.attributes)
         let state = context.state
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 9) {
@@ -60,7 +62,7 @@ struct CodegLiveActivityWidget: Widget {
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 activityStatus(context).layoutPriority(1)
             }
-            activityBody(context)
+            activityBody(context, height: 114)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
     }
@@ -78,7 +80,7 @@ struct CodegLiveActivityWidget: Widget {
         .font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
     }
 
-    private func activityBody(_ context: ActivityViewContext<CodegActivityAttributes>) -> some View {
+    private func activityBody(_ context: ActivityViewContext<CodegActivityAttributes>, height: CGFloat) -> some View {
         let state = context.state
         let actions = state.actions
         return Group {
@@ -87,7 +89,7 @@ struct CodegLiveActivityWidget: Widget {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: state.displayText)
                         .font(.system(size: 14, weight: .medium))
-                        .lineLimit(split ? 2 : 4).minimumScaleFactor(0.85)
+                        .lineLimit(split ? (height >= 114 ? 2 : 1) : 3).minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     if split {
                         buttons(Array(actions.prefix(2)), request, context)
@@ -102,7 +104,7 @@ struct CodegLiveActivityWidget: Widget {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 76, idealHeight: 114, maxHeight: 114)
+        .frame(height: height)
     }
 
     private func buttons(_ actions: [IslandAction], _ request: String,

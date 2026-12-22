@@ -17,7 +17,7 @@ settings:
     IPHONEOS_DEPLOYMENT_TARGET: "17.3"
     TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "0.35.2"
-    CURRENT_PROJECT_VERSION: "202612231"
+    CURRENT_PROJECT_VERSION: "202612232"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
     SWIFT_STRICT_CONCURRENCY: minimal
@@ -119,6 +119,18 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Codeg.app/Codeg"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  CodegUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Codeg
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.codeg.mobile.uitests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: Codeg
 schemes:
   Codeg:
     build:
@@ -127,11 +139,13 @@ schemes:
         CodegShare: all
         CodegWidget: all
         CodegTests: [test]
+        CodegUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - CodegTests
+        - CodegUITests
     archive:
       config: Release
