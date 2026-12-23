@@ -62,11 +62,25 @@ final class ActivityPreviewTests: XCTestCase {
         XCTAssertNil(ActivityPreview.command(in: [.init(id: "x", kind: .toolCall(tool))]))
     }
 
-    func testLongThoughtAdvancesAndAlertsAreSpaced() {
+    func testOnlyFinalAnswerExpandsAfterSilentProgress() {
         XCTAssertEqual(ActivityPreview.latestLine(String(repeating: "旧", count: 800) + "最新", limit: 2), "最新")
-        XCTAssertFalse(ActivityPreview.shouldExpand(state: "running", newTurn: false, newCommand: true, elapsed: 4))
-        XCTAssertTrue(ActivityPreview.shouldExpand(state: "running", newTurn: false, newCommand: true, elapsed: 12))
-        XCTAssertTrue(ActivityPreview.shouldExpand(state: "running", newTurn: false, newCommand: false, elapsed: 30))
+        var frame = CodegActivityAttributes.ContentState(turnId: "t", activityState: "running", updatedAt: 1,
+                                                        phaseLabel: "正在思考", summaryText: "正文")
+        for label in ["开始", "命令", "读取", "搜索", "删除", "编辑", "正在思考", "正在回复"] {
+            frame.phaseLabel = label
+            XCTAssertFalse(ActivityPreview.shouldAlertFinal(frame, current: nil))
+        }
+        for state in ["failed", "cancelled"] {
+            frame.activityState = state
+            XCTAssertFalse(ActivityPreview.shouldAlertFinal(frame, current: nil))
+        }
+        frame.activityState = "completed"
+        frame.summaryText = "  "
+        XCTAssertFalse(ActivityPreview.shouldAlertFinal(frame, current: nil))
+        let waitingForAnswer = frame
+        frame.summaryText = "最终回答"
+        XCTAssertTrue(ActivityPreview.shouldAlertFinal(frame, current: waitingForAnswer))
+        XCTAssertFalse(ActivityPreview.shouldAlertFinal(frame, current: frame))
     }
 
     func testSuggestionOnlyUsableAfterCompletion() {

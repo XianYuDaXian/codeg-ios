@@ -2,6 +2,45 @@ import XCTest
 @testable import Codeg
 
 final class IslandInteractionTests: XCTestCase {
+    @MainActor
+    func testInteractionsAcrossAgentsKeepRequestAndChoiceIndices() throws {
+        for agent in ["grok", "codex", "agy"] {
+            let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                                   serverId: UUID(), agentType: agent, agentDisplayName: agent,
+                                   conversation: nil, folder: nil)
+            var frames: [ActivitySignal] = []
+            chat.onActivity = { frames.append($0) }
+            let labels = ["全程流畅，收尾正常 (Recommended)", "有卡顿或延迟", "尾段选择题未显示", "中途消失过"]
+            chat.apply(["type": "question_request", "question_id": "q/1", "questions": [
+                ["id": "a", "question": "效果如何？", "options": labels.map { ["label": $0] }]
+            ]])
+            let question = try XCTUnwrap(frames.last)
+            XCTAssertEqual(question.pendingRequestId, "q/1")
+            XCTAssertTrue(CodegActivityLink.isSessionToken(question.turnId))
+            XCTAssertEqual(question.detail?.choices, ["全程流畅，收尾正常", "有卡顿或延迟", "尾段选择题未显示", "中途消失过"])
+            XCTAssertEqual(chat.pendingQuestion?.questions.first?.options.first?.label, labels[0])
+            chat.apply(["type": "question_resolved", "question_id": "q/1"])
+            chat.apply(["type": "permission_request", "request_id": "perm/2", "options": [
+                ["kind": "allow_once", "option_id": "yes"], ["kind": "reject_once", "option_id": "no"]]])
+            XCTAssertEqual(frames.last?.pendingAllowOptionId, "yes")
+            XCTAssertEqual(frames.last?.pendingDenyOptionId, "no")
+            chat.apply(["type": "permission_resolved", "request_id": "perm/2"])
+            chat.apply(["type": "plan_approval_request", "approval_id": "plan/3", "plan_markdown": "检查"])
+            XCTAssertEqual(frames.last?.pendingRequestId, "plan/3")
+            XCTAssertEqual(frames.filter { $0.state == CodegActivityState.waiting && $0.forceRefresh }.count, 3)
+        }
+    }
+
+    func testInteractionExpansionIgnoresProgressCooldownAndDeduplicates() {
+        let state = CodegActivityState.waiting
+        XCTAssertTrue(ActivityPreview.shouldAlertInteraction(state: state, request: "a", current: nil))
+        let old = CodegActivityAttributes.ContentState(turnId: "t", activityState: state, updatedAt: 1,
+                                                      phaseLabel: "智能体询问", pendingRequestId: "a")
+        XCTAssertFalse(ActivityPreview.shouldAlertInteraction(state: state, request: "a", current: old))
+        XCTAssertTrue(ActivityPreview.shouldAlertInteraction(state: state, request: "b", current: old))
+        XCTAssertFalse(ActivityPreview.shouldAlertInteraction(state: "running", request: "b", current: old))
+    }
+
     func testCompletedAnswerNeverFallsBackToReasoning() {
         let thought = LiveBlock(id: "t", kind: .thinking("private"))
         let answer = LiveBlock(id: "a", kind: .text("这是最终回复。\n第二行"))

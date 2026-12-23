@@ -99,6 +99,15 @@ struct CodegLiveActivityWidget: Widget {
                     }
                 }
                 .foregroundStyle(.white).padding(.horizontal, 5)
+            } else if state.activityState == CodegActivityState.waiting {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: state.displayText)
+                        .font(.system(size: 14, weight: .medium)).lineLimit(3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    Label("点按进入会话处理", systemImage: "arrow.up.right.circle")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(.orange)
+                }
+                .foregroundStyle(.white).padding(.horizontal, 5)
             } else {
                 IslandProgress(state: state, expanded: expanded)
             }

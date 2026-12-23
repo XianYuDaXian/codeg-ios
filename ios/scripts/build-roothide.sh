@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the same entitlement-stamped app as the IPA.
+# Apply RootHide signing only to the staged DEB copy.
 set -euo pipefail
 export COPYFILE_DISABLE=1
 BUILD_DIR="$(cd "$(dirname "$0")/../build/ipa" && pwd)"
@@ -22,6 +22,27 @@ mkdir -p "$DEB_STAGE/DEBIAN" "$DEB_STAGE/Applications"
 cp -R "$APP" "$DEB_STAGE/Applications/$APP_NAME"
 find "$DEB_STAGE" -name ".DS_Store" -delete 2>/dev/null || true
 xattr -cr "$DEB_STAGE" 2>/dev/null || true
+
+# Preserve the IPA entitlements and keep the audio updater grant local to the DEB host.
+python3 - "$APP/Codeg" "$DEB_STAGE/Applications/$APP_NAME/Codeg" <<'PY'
+import pathlib, plistlib, subprocess, sys, tempfile
+
+def read(binary):
+    return plistlib.loads(subprocess.check_output(['ldid', '-e', binary]))
+
+source, host = sys.argv[1:]
+key = 'com.apple.private.sessionkit.backgroundAudioUpdater'
+expected = read(source)
+if key in expected or 'group.app.codeg.mobile' not in expected.get('com.apple.security.application-groups', []):
+    raise SystemExit('Unexpected IPA entitlements')
+expected[key] = True
+with tempfile.TemporaryDirectory() as directory:
+    plist = pathlib.Path(directory) / 'RootHide.plist'
+    plist.write_bytes(plistlib.dumps(expected))
+    subprocess.run(['ldid', '-S' + str(plist), host], check=True)
+if read(host) != expected:
+    raise SystemExit('RootHide host entitlement verification failed')
+PY
 
 INSTALLED_KB="$(du -sk "$DEB_STAGE/Applications" | awk '{print $1}')"
 

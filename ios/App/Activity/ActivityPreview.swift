@@ -76,6 +76,12 @@ enum ActivityPreview {
                             additions: desc.diff?.additions, deletions: desc.diff?.deletions)
     }
 
+    static func shouldAlertInteraction(state: String, request: String?,
+                                       current: CodegActivityAttributes.ContentState?) -> Bool {
+        guard state == CodegActivityState.waiting else { return false }
+        return current?.activityState != state || current?.pendingRequestId != request
+    }
+
     static func shouldExpand(state: String, newTurn: Bool, newCommand: Bool, elapsed: TimeInterval) -> Bool {
         guard state == CodegActivityState.running else { return false }
         return newTurn || (newCommand && elapsed >= 12) || elapsed >= 30

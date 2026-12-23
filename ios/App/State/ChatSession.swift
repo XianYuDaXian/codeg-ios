@@ -2848,7 +2848,8 @@ final class ChatSession: ObservableObject {
         // A pending excerpt belongs to the previous phase, never to a tool, approval or completion.
         cancelTrailingActivity()
         let session = conversationId.map(String.init) ?? agentSessionId ?? connectionIdValue ?? "0"
-        let turn = turnId ?? "turn-\(turnEpoch)"
+        // Provider request IDs are opaque. Only the deep-link turn needs URL token syntax.
+        let turn = turnId.flatMap { CodegActivityLink.isSessionToken($0) ? $0 : nil } ?? "turn-\(turnEpoch)"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
             return
         }
@@ -2873,10 +2874,14 @@ final class ChatSession: ObservableObject {
             } else if let question = pendingQuestion, question.questionId == pendingRequestId,
                       question.questions.count == 1, let spec = question.questions.first,
                       spec.isSecret != true, !spec.multiSelect {
-                let choices = spec.options.map(\.label)
-                let fits = (1...4).contains(choices.count) && choices.allSatisfy {
-                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 12 && $0.utf8.count <= 96
+                // AppIntent resolves the original label by index. Only shorten the button caption.
+                let choices = spec.options.map { option in
+                    let title = option.label.replacingOccurrences(of: #"(?i)\s*[（(](recommended|推荐)[）)]\s*$"#,
+                        with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return title.count > 12 ? String(title.prefix(11)) + "…" : title
                 }
+                let fits = (1...4).contains(choices.count) && Set(choices).count == choices.count &&
+                    choices.allSatisfy { !$0.isEmpty && $0.utf8.count <= 96 }
                 detail = IslandDetail(choices: fits ? choices : nil, openInApp: !fits)
             } else { detail = IslandDetail(openInApp: true) }
         }

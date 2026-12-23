@@ -512,7 +512,8 @@ final class ActivityCoordinator {
 
         var enriched = update
         // The server activity index carries timestamps and status only.
-        if source == .reconcile, let current, !changedServerTurn, current.activityState == update.state {
+        if source == .reconcile, let current, !changedServerTurn, current.activityState == update.state,
+           update.pendingRequestId == nil || update.pendingRequestId == current.pendingRequestId {
             enriched.detail = current.detail
             enriched.agentType = current.agentType
             enriched.summaryText = current.summaryText
@@ -569,8 +570,13 @@ final class ActivityCoordinator {
                 ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
                                              newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
                                              elapsed: elapsed)
-            let needsAction = wantsAlert && enriched.state == CodegActivityState.waiting && !isAppForeground && !locked
-            let alertConfig = progressAlert || needsAction ? Self.alertConfiguration(for: enriched) : nil
+            // The foreground banner and the activity have separate delivery histories.
+            let needsAction = ActivityPreview.shouldAlertInteraction(state: enriched.state,
+                request: enriched.pendingRequestId, current: current)
+            if enriched.state == CodegActivityState.waiting {
+                ClientLog.shared.record("activity", "interaction revision=\(enriched.updatedAt) alert=\(needsAction) actions=\(content.state.actions.count) foreground=\(isAppForeground) locked=\(locked) existing=\(activities[key] != nil)")
+            }
+            let alertConfig = progressAlert || needsAction ? Self.alertConfiguration(for: enriched, locked: locked) : nil
             if alertConfig != nil { lastExpansion[key] = now }
 
             if CodegActivityState.isTerminal(enriched.state) {
@@ -597,7 +603,7 @@ final class ActivityCoordinator {
                 await delivery.submit(content, alert: alertConfig)
                 deliveredViaLiveActivity = true
                 guard generation == gen else { return }
-            } else if focus.accepts(key), ActivityAuthorizationInfo().areActivitiesEnabled {
+            } else if (focus.accepts(key) || (needsAction && source == .live)), ActivityAuthorizationInfo().areActivitiesEnabled {
                 let attributes = CodegActivityAttributes(
                     sessionId: enriched.sessionId,
                     serverId: enriched.serverId
@@ -685,7 +691,10 @@ final class ActivityCoordinator {
         return heading
     }
 
-    private static func alertConfiguration(for update: ActivityUpdate) -> AlertConfiguration {
+    private static func alertConfiguration(for update: ActivityUpdate, locked: Bool) -> AlertConfiguration {
+        if locked {
+            return AlertConfiguration(title: "Codeg", body: "有新的交互请求，请解锁查看", sound: .default)
+        }
         let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
         let title = "Codeg\(titlePart)"
         let body: String
