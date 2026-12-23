@@ -97,9 +97,29 @@ ensure_ldid() {
   if command -v ldid >/dev/null 2>&1; then
     return
   fi
-  if command -v brew >/dev/null 2>&1; then
-    brew install ldid
+  local arch url sha dest="$IOS/build/tools/ldid"
+  arch="$(uname -m)"
+  case "$arch" in
+    arm64)
+      url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
+      sha="99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df"
+      ;;
+    x86_64)
+      url="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+      sha="d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6"
+      ;;
+    *)
+      echo "unsupported macOS architecture for ldid: $arch" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$dest"
+  if [[ ! -x "$dest/ldid" ]]; then
+    curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 -o "$dest/ldid" "$url"
+    echo "$sha  $dest/ldid" | shasum -a 256 -c -
+    chmod +x "$dest/ldid"
   fi
+  export PATH="$dest:$PATH"
   if ! command -v ldid >/dev/null 2>&1; then
     echo "ldid is required to embed the App Group entitlements" >&2
     exit 1

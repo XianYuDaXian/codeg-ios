@@ -52,7 +52,9 @@ jobs:
 
       - name: Package RootHide DEB
         run: |
-          brew install dpkg
+          if [[ "$(uname -m)" == "arm64" ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install dpkg
+          fi
           bash ios/scripts/build-roothide.sh
 
       - name: Upload unsigned IPA
