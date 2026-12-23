@@ -120,6 +120,9 @@ ensure_ldid() {
     chmod +x "$dest/ldid"
   fi
   export PATH="$dest:$PATH"
+  if [[ -n "${GITHUB_PATH:-}" ]]; then
+    echo "$dest" >> "$GITHUB_PATH"
+  fi
   if ! command -v ldid >/dev/null 2>&1; then
     echo "ldid is required to embed the App Group entitlements" >&2
     exit 1

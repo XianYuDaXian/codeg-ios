@@ -3,6 +3,10 @@
 set -euo pipefail
 export COPYFILE_DISABLE=1
 BUILD_DIR="$(cd "$(dirname "$0")/../build/ipa" && pwd)"
+TOOLS_LDID="$(cd "$(dirname "$0")/.." && pwd)/build/tools/ldid"
+if ! command -v ldid >/dev/null 2>&1 && [[ -x "$TOOLS_LDID/ldid" ]]; then
+  export PATH="$TOOLS_LDID:$PATH"
+fi
 APP_NAME=Codeg.app
 APP="$BUILD_DIR/stage/Payload/$APP_NAME"
 APP_SHORT_VER="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Info.plist")"
