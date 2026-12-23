@@ -50,6 +50,9 @@ private struct TranscriptFixture: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                if ProcessInfo.processInfo.arguments.contains("-testAttachments") {
+                    PreviewablePhoto(image: UIImage(systemName: "photo")!, title: "只读") { Text("Photo") }
+                }
                 Button("Short") { session = ChatSession.fixture(long: false) }
                 Button("Long") { session = ChatSession.fixture(long: true) }
                 Button("Resize") { inset.toggle() }

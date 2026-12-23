@@ -31,7 +31,8 @@ final class ServerActivityTests: XCTestCase {
         let first = UUID(), second = UUID(), offline = UUID()
         let suite = first.uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let coordinator = ActivityCoordinator(emit: { _, _, _ in }, session: URLSession(configuration: config), defaults: defaults)
+        let coordinator = ActivityCoordinator(emit: { _, _, _ in }, session: URLSession(configuration: config), defaults: defaults,
+            presentation: { (active: true, unlocked: true) })
         coordinator.isLiveActivityEnabled = true
         defer { coordinator.reset(); defaults.removePersistentDomain(forName: suite) }
         coordinator.selectActivity(serverId: first, sessionId: "270")

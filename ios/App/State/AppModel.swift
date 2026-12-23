@@ -427,9 +427,9 @@ final class AppModel: ObservableObject {
 
         let relay = ActivityOpenRelay()
         openRelay = relay
-        let coordinator = ActivityCoordinator { type, _, payload in
+        let coordinator = ActivityCoordinator(emit: { type, _, payload in
             relay.open?(type, payload)
-        }
+        })
         activity = coordinator
         self.liveActivityEnabled = coordinator.isLiveActivityEnabled
         activity.onActiveCountChanged = { [weak self] count in

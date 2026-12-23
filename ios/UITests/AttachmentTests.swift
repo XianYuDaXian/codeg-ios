@@ -37,5 +37,14 @@ final class AttachmentTests: XCTestCase {
         app.buttons["清空附件"].tap()
         XCTAssertTrue(clear.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.textViews.firstMatch.exists)
+        let photo = app.buttons["预览图片 只读"]
+        photo.tap()
+        let hint = app.staticTexts["双指捏合或双击缩放 · 上下拖动退出"]
+        XCTAssertTrue(hint.waitForExistence(timeout: 5))
+        XCTAssertFalse(remove.exists)
+        center.doubleTap()
+        center.press(forDuration: 0.12, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)))
+        XCTAssertTrue(hint.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(photo.isHittable)
     }
 }

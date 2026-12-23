@@ -117,6 +117,7 @@ final class ActivityCoordinator {
     private let emit: NativeEmit
     private let relay = ActivityNotificationRelay.shared
     private let session: URLSession
+    private let presentation: @MainActor () -> (active: Bool, unlocked: Bool)
     private var deliveries: [String: ActivityDelivery] = [:]
     private var submitted: [String: CodegActivityAttributes.ContentState] = [:]
     private var activities: [String: Activity<CodegActivityAttributes>] = [:]
@@ -173,7 +174,7 @@ final class ActivityCoordinator {
     func releaseChat(serverId: UUID, id: Int, end: Bool) {
         let key = Self.activityKey(serverId: serverId.uuidString, sessionId: String(id))
         focus.release(key)
-        if end { retire(key); notifyActiveCount() }
+        if end && !isDiscovered(key) { retire(key); notifyActiveCount() }
     }
 
     func selectActivity(serverId: UUID, sessionId: String?) {
@@ -207,7 +208,11 @@ final class ActivityCoordinator {
         inventory.values.contains { $0.contains(key) }
     }
 
-    init(emit: @escaping NativeEmit, session: URLSession? = nil, defaults: UserDefaults = .standard) {
+    init(emit: @escaping NativeEmit, session: URLSession? = nil, defaults: UserDefaults = .standard,
+         presentation: @escaping @MainActor () -> (active: Bool, unlocked: Bool) = {
+             (UIApplication.shared.applicationState == .active, UIApplication.shared.isProtectedDataAvailable)
+         }) {
+        self.presentation = presentation
         self.defaults = defaults
         self.emit = emit
         if defaults.object(forKey: Self.liveActivityEnabledKey) == nil {
@@ -553,8 +558,9 @@ final class ActivityCoordinator {
 
         let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
         let gen = generation
-        let isAppForeground = UIApplication.shared.applicationState == .active && !isDeviceLocked
-        let locked = isDeviceLocked || !UIApplication.shared.isProtectedDataAvailable
+        let environment = presentation()
+        let locked = isDeviceLocked || !environment.unlocked
+        let isAppForeground = environment.active && !locked
         let wantsAlert = deduplicator.shouldAnnounce(
             sessionKey: key,
             turnId: enriched.turnId,
@@ -654,6 +660,9 @@ final class ActivityCoordinator {
             if generation == gen {
                 notifyActiveCount()
             }
+        }
+        if isWaitingOrTerminal {
+            ClientLog.shared.record("activity", "route state=\(enriched.state) announce=\(wantsAlert) visible=\(key == visibleKey) active=\(isAppForeground) locked=\(locked)")
         }
         guard generation == gen, wantsAlert else {
             return
