@@ -169,4 +169,112 @@ final class IslandStreamTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testFileDiffStaysSingleLineWithFadeAndColorsOnIslandAndLockScreen() throws {
+        let rawInput = #"{"file_path":"/Users/xianyu/Temp/ego-benbu/make_shaokeban_guide.py","old_string":"old1\nold2","new_string":"new1\nnew2\nnew3\nnew4"}"#
+        let tool = ToolCallInfo(id: "edit-1", title: "Edit", rawInput: rawInput)
+        let step = try XCTUnwrap(ActivityPreview.steps(in: [.init(id: "edit-1", kind: .toolCall(tool))]).last)
+        XCTAssertEqual(step.label, "编辑")
+        XCTAssertEqual(step.additions, 4)
+        XCTAssertEqual(step.deletions, 2)
+        XCTAssertTrue(step.hasDiff)
+        XCTAssertFalse(step.text.contains("+4"))
+        XCTAssertTrue(step.text.hasSuffix("make_shaokeban_guide.py"))
+        XCTAssertTrue(step.prefersSingleLine(expanded: true))
+        XCTAssertTrue(step.prefersSingleLine(expanded: false))
+
+        // Legacy encoded step without additions/deletions still decodes cleanly.
+        let legacy = try JSONDecoder().decode(
+            IslandStep.self,
+            from: Data(#"{"id":1,"label":"编辑","text":"App.swift"}"#.utf8)
+        )
+        XCTAssertNil(legacy.additions)
+        XCTAssertNil(legacy.deletions)
+        XCTAssertFalse(legacy.hasDiff)
+        XCTAssertTrue(legacy.prefersSingleLine(expanded: true))
+        XCTAssertTrue(legacy.prefersSingleLine(expanded: false))
+
+        // Single-line path flow fills past `/` separators instead of breaking early and fades only on overflow.
+        let longPath = "…/Temp/ego-benbu/make_shaokeban_guide.py"
+        let clipped = IslandTextFlow.lines(longPath, width: 170, fontSize: 13, fullRows: 1)
+        XCTAssertEqual(clipped.count, 1)
+        XCTAssertEqual(clipped.first?.fade, true)
+        XCTAssertTrue(clipped.first?.text.contains("make_") == true)
+        let fitting = IslandTextFlow.lines("App.swift", width: 170, fontSize: 13, fullRows: 1)
+        XCTAssertEqual(fitting.count, 1)
+        XCTAssertEqual(fitting.first?.fade, false)
+
+        func inspectBitmap(step: IslandStep, width: CGFloat, height: CGFloat, expanded: Bool) throws
+            -> (topPixels: Int, bottomPixels: Int, greenPixels: Int, redPixels: Int) {
+            var state = CodegActivityAttributes.ContentState(
+                turnId: "diff",
+                activityState: CodegActivityState.running,
+                updatedAt: 1,
+                phaseLabel: "编辑"
+            )
+            state.detail = IslandDetail(phase: "编辑", tool: step.text,
+                                        additions: step.additions, deletions: step.deletions, steps: [step])
+            let renderer = ImageRenderer(
+                content: IslandProgressLayout(state: state, expanded: expanded, reduceMotion: true)
+                    .frame(width: width, height: height)
+            )
+            renderer.scale = 1
+            let cg = try XCTUnwrap(renderer.cgImage)
+            let w = cg.width
+            let h = cg.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let ctx = try XCTUnwrap(CGContext(data: &rgba, width: w, height: h, bitsPerComponent: 8,
+                                              bytesPerRow: w * 4, space: colorSpace, bitmapInfo: bitmapInfo))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let capacity = IslandStep.capacity(height: height, fontSize: 13)
+            let rowHeight = Int(ceil(height / CGFloat(capacity)))
+            let cutoffY = max(0, h - rowHeight - 2)
+            var topPixels = 0
+            var bottomPixels = 0
+            var greenPixels = 0
+            var redPixels = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = (y * w + x) * 4
+                    let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2]), a = Int(rgba[i + 3])
+                    guard a > 20 else { continue }
+                    if y < cutoffY { topPixels += 1 } else { bottomPixels += 1 }
+                    if x >= 50 {
+                        if g > r * 2 && g * 2 > b * 3 { greenPixels += 1 }
+                        if r > g * 2 && r > b * 2 { redPixels += 1 }
+                    }
+                }
+            }
+            return (topPixels, bottomPixels, greenPixels, redPixels)
+        }
+
+        // Both Dynamic Island (expanded, height 100) and Lock Screen Live Activity (height 114):
+        // strictly 1 row (no pixels above the bottom row), with both green (+243) and red (−12) pixels.
+        let bothDiff = IslandStep(id: 0, label: "编辑", text: longPath, additions: 243, deletions: 12)
+        for (expanded, width, height) in [(true, CGFloat(300), CGFloat(100)), (false, CGFloat(320), CGFloat(114))] {
+            let stats = try inspectBitmap(step: bothDiff, width: width, height: height, expanded: expanded)
+            XCTAssertEqual(stats.topPixels, 0, "File diff wrapped beyond 1 row (expanded=\(expanded))")
+            XCTAssertGreaterThan(stats.bottomPixels, 50, "Missing rendered diff row (expanded=\(expanded))")
+            XCTAssertGreaterThan(stats.greenPixels, 10, "Missing green additions color (expanded=\(expanded))")
+            XCTAssertGreaterThan(stats.redPixels, 10, "Missing red deletions color (expanded=\(expanded))")
+        }
+
+        // Add-only diff (+243, −0) renders green without red; delete-only renders red without green.
+        let addOnly = IslandStep(id: 1, label: "编辑", text: longPath, additions: 243, deletions: 0)
+        let addStats = try inspectBitmap(step: addOnly, width: 300, height: 100, expanded: true)
+        XCTAssertEqual(addStats.topPixels, 0)
+        XCTAssertGreaterThan(addStats.bottomPixels, 50)
+        XCTAssertGreaterThan(addStats.greenPixels, 10)
+        XCTAssertEqual(addStats.redPixels, 0)
+
+        let delOnly = IslandStep(id: 2, label: "编辑", text: longPath, additions: 0, deletions: 18)
+        let delStats = try inspectBitmap(step: delOnly, width: 320, height: 114, expanded: false)
+        XCTAssertEqual(delStats.topPixels, 0)
+        XCTAssertGreaterThan(delStats.bottomPixels, 50)
+        XCTAssertEqual(delStats.greenPixels, 0)
+        XCTAssertGreaterThan(delStats.redPixels, 10)
+    }
+
 }

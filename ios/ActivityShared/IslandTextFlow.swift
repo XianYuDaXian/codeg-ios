@@ -19,7 +19,9 @@ enum IslandTextFlow {
             var rows: [Line] = []
             for _ in 0..<fullRows {
                 guard offset < attributed.length else { break }
-                let length = CTTypesetterSuggestLineBreak(typesetter, offset, Double(width - 1))
+                let length = fullRows == 1
+                    ? CTTypesetterSuggestClusterBreak(typesetter, offset, Double(width - 1))
+                    : CTTypesetterSuggestLineBreak(typesetter, offset, Double(width - 1))
                 guard length > 0 else { break }
                 let range = NSRange(location: offset, length: length)
                 let line = (text as NSString).substring(with: range).trimmingCharacters(in: .whitespaces)

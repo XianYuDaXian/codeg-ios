@@ -322,14 +322,27 @@ struct IslandStep: Identifiable, Codable, Hashable {
     let label: String
     let text: String
     let commandPreview: String?
+    let additions: Int?
+    let deletions: Int?
     static let limit = 6
+
+    var hasDiff: Bool {
+        (additions ?? 0) > 0 || (deletions ?? 0) > 0
+    }
+
+    func prefersSingleLine(expanded: Bool) -> Bool {
+        hasDiff || label == "编辑" || (expanded && commandPreview != nil)
+    }
 
     func display(expanded: Bool) -> String {
         expanded ? (commandPreview ?? text) : text
     }
 
-    init(id: Int, label: String, text: String, commandPreview: String? = nil) {
+    init(id: Int, label: String, text: String, commandPreview: String? = nil,
+         additions: Int? = nil, deletions: Int? = nil) {
         self.commandPreview = commandPreview
+        self.additions = additions
+        self.deletions = deletions
         self.id = id
         self.label = label
         let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")

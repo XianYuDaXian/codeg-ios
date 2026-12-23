@@ -586,8 +586,9 @@ final class PersonalAgentSession: ObservableObject {
             return liveActivityText.isEmpty ? "正在处理你的消息…" : liveActivityText
         }()
         let steps = turnSteps.suffix(IslandStep.limit).map { line in
+            let kind = line.kind.lowercased()
             let label: String
-            switch line.kind.lowercased() {
+            switch kind {
             case "think": label = "思考"
             case "reply": label = "回复"
             case "read": label = "读取"
@@ -595,8 +596,20 @@ final class PersonalAgentSession: ObservableObject {
             case "search", "glob": label = "搜索"
             default: label = "工具"
             }
-            let text = line.kind == "reply" && !liveReplyText.isEmpty ? excerpt : PAStepFormatter.formatStepLine(line)
-            return IslandStep(id: line.n, label: label, text: text)
+            let isEdit = kind == "write" || kind == "edit"
+            let added = isEdit ? line.added : nil
+            let removed = isEdit ? line.removed : nil
+            let hasDiff = (added ?? 0) > 0 || (removed ?? 0) > 0
+            let text: String
+            if kind == "reply", !liveReplyText.isEmpty {
+                text = excerpt
+            } else if isEdit, let target = line.target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                text = target
+            } else {
+                text = PAStepFormatter.formatStepLine(line)
+            }
+            return IslandStep(id: line.n, label: label, text: text,
+                              additions: hasDiff ? added : nil, deletions: hasDiff ? removed : nil)
         }
         onActivity?(ActivitySignal(
             sessionId: activitySessionId,

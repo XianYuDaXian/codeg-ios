@@ -9,6 +9,8 @@ extension ActivityPreview {
             let label: String
             let text: String
             var command: String?
+            var additions: Int?
+            var deletions: Int?
             switch block.kind {
             case .thinking(let value):
                 label = "思考"
@@ -20,8 +22,10 @@ extension ActivityPreview {
                 if let detail = detail(for: [block]), let name = detail.tool {
                     label = detail.phase ?? "工具"
                     if let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
-                        text = "+\(plus) −\(minus)  \(name)"
-                    } else { text = name }
+                        additions = plus
+                        deletions = minus
+                    }
+                    text = name
                 } else {
                     if tool.childSessionId == nil {
                         command = tool.rawInput.flatMap { shellPreview($0) }
@@ -35,7 +39,10 @@ extension ActivityPreview {
                 text = CodegPlainText.cleanSummary(item.content, maxChars: 96)
             case .steering: continue
             }
-            if !text.isEmpty { rows.append(IslandStep(id: index, label: label, text: text, commandPreview: command)) }
+            if !text.isEmpty {
+                rows.append(IslandStep(id: index, label: label, text: text, commandPreview: command,
+                                       additions: additions, deletions: deletions))
+            }
             if rows.count == IslandStep.limit { break }
         }
         return rows.reversed()
