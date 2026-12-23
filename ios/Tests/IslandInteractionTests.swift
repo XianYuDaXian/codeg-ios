@@ -54,28 +54,156 @@ final class IslandInteractionTests: XCTestCase {
             coordinator.reset()
             defaults.removePersistentDomain(forName: suite)
         }
-        func send(_ id: Int, _ text: String) async {
-            coordinator.handle("activity.update", id: UUID().uuidString, payload: [
-                "serverId": suite, "sessionId": String(id), "turnId": "turn-1", "state": "running",
-                "summaryText": text, "sessionTitle": "Session \(id)", "forceRefresh": true,
-                "updatedAt": NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000))
-            ])
+        var clock = Int64(Date().timeIntervalSince1970 * 1000)
+        func send(
+            _ id: Int,
+            _ text: String,
+            state: String = "running",
+            turnId: String = "turn-1",
+            phaseLabel: String = "",
+            pendingRequestId: String? = nil,
+            newTurn: Bool = false
+        ) async {
+            clock += 10
+            var payload: [String: Any] = [
+                "serverId": suite, "sessionId": String(id), "turnId": turnId, "state": state,
+                "summaryText": text, "sessionTitle": "Session \(id)", "phaseLabel": phaseLabel,
+                "forceRefresh": true, "newTurn": newTurn,
+                "updatedAt": NSNumber(value: clock)
+            ]
+            if let pendingRequestId {
+                payload["pendingRequestId"] = pendingRequestId
+            }
+            coordinator.handle("activity.update", id: UUID().uuidString, payload: payload)
             await coordinator.flushPendingUpdates()
         }
+        func score(for id: String) throws -> Double {
+            let cards = Activity<CodegActivityAttributes>.activities.filter { $0.attributes.serverId == suite }
+            return try XCTUnwrap(cards.first { $0.attributes.sessionId == id }).content.relevanceScore
+        }
+
+        func waitUntil(_ predicate: () -> Bool) async throws {
+            for _ in 0..<25 {
+                if predicate() { return }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
         coordinator.selectActivity(serverId: server, sessionId: "101")
-        await send(101, "first")
+        await send(101, "first", phaseLabel: "正在思考")
         coordinator.retainChat(serverId: server, id: 101)
         coordinator.selectActivity(serverId: server, sessionId: "202")
-        await send(202, "second")
-        await send(101, "updated")
-        try await Task.sleep(for: .milliseconds(500))
+        await send(202, "second", phaseLabel: "正在思考")
+        await send(101, "updated", phaseLabel: "正在执行工具")
+        try await waitUntil {
+            let cards = Activity<CodegActivityAttributes>.activities.filter { $0.attributes.serverId == suite }
+            return cards.first { $0.attributes.sessionId == "101" }?.content.state.summaryText == "updated"
+                && cards.first { $0.attributes.sessionId == "202" }?.content.state.summaryText == "second"
+        }
+
         let cards = Activity<CodegActivityAttributes>.activities.filter { $0.attributes.serverId == suite }
         XCTAssertEqual(Set(cards.map { $0.attributes.sessionId }), ["101", "202"])
         XCTAssertEqual(cards.first { $0.attributes.sessionId == "101" }?.content.state.summaryText, "updated")
         XCTAssertEqual(cards.first { $0.attributes.sessionId == "202" }?.content.state.summaryText, "second")
-        print("Concurrent activities verified: \(cards.count)")
+        // Newly created 202 ranks above older 101 even after 101 emits routine tool updates.
+        XCTAssertGreaterThan(try score(for: "202"), try score(for: "101"))
+
+        // When later-created 202 finishes with a reply, it stays pinned on top instead of dropping below 101.
+        let before202Complete = try score(for: "202")
+        await send(202, "202 已完成回复", state: "completed", phaseLabel: "回复已完成")
+        try await waitUntil { ((try? score(for: "202")) ?? 0) > before202Complete }
+        XCTAssertGreaterThan(try score(for: "202"), try score(for: "101"))
+
+        // When 101 requests user interaction, 101 floats to the top above completed 202.
+        await send(101, "需要确认命令权限", state: "waiting", phaseLabel: "等待权限审批", pendingRequestId: "perm-1")
+        try await waitUntil { ((try? score(for: "101")) ?? 0) > ((try? score(for: "202")) ?? .infinity) }
+        XCTAssertGreaterThan(try score(for: "101"), try score(for: "202"))
+
+        // When 202 starts a follow-up turn and begins replying, 202 floats back to the top.
+        await send(202, "新的回复内容", state: "running", turnId: "turn-2", phaseLabel: "正在回复", newTurn: true)
+        try await waitUntil { ((try? score(for: "202")) ?? 0) > ((try? score(for: "101")) ?? .infinity) }
+        XCTAssertGreaterThan(try score(for: "202"), try score(for: "101"))
+        print("Concurrent activities & ranking verified: \(cards.count)")
     }
     #endif
+
+    func testRelevanceRankerPromotesNewSessionsUserInteractionsAndNewReplies() {
+        var ranker = ActivityRelevanceRanker()
+        func makeState(
+            turn: String = "t1",
+            state: String = "running",
+            phase: String = "正在思考",
+            summary: String = "",
+            requestId: String? = nil,
+            steps: [IslandStep]? = nil
+        ) -> CodegActivityAttributes.ContentState {
+            var s = CodegActivityAttributes.ContentState(
+                turnId: turn,
+                activityState: state,
+                updatedAt: 1,
+                phaseLabel: phase,
+                summaryText: summary,
+                pendingRequestId: requestId
+            )
+            if let steps {
+                s.detail = IslandDetail(steps: steps)
+            }
+            return s
+        }
+
+        // 1. Session A created first, Session B created second -> B ranks above A.
+        let a0 = ranker.score(for: "s|a", state: makeState(steps: [IslandStep(id: 0, label: "思考", text: "分析")]))
+        let b0 = ranker.score(for: "s|b", state: makeState(steps: [IslandStep(id: 0, label: "思考", text: "准备")]))
+        XCTAssertGreaterThan(b0, a0)
+
+        // 2. Routine tool/thinking steps on A do not steal top from newer B.
+        let aTool = ranker.score(for: "s|a", state: makeState(phase: "正在执行工具", steps: [
+            IslandStep(id: 0, label: "思考", text: "分析"),
+            IslandStep(id: 1, label: "读取", text: "App.swift")
+        ]))
+        XCTAssertEqual(aTool, a0)
+        XCTAssertGreaterThan(b0, aTool)
+
+        // 3. B completes with a reply -> B promotes and stays above still-running A (never buried underneath A).
+        let bDone = ranker.score(for: "s|b", state: makeState(state: "completed", phase: "回复已完成", summary: "B 的最终回答"))
+        XCTAssertGreaterThan(bDone, b0)
+        XCTAssertGreaterThan(bDone, aTool)
+
+        // 4. A enters waiting for user interaction -> A floats to top above completed B.
+        let aWait = ranker.score(for: "s|a", state: makeState(state: "waiting", phase: "智能体询问", requestId: "q-1"))
+        XCTAssertGreaterThan(aWait, bDone)
+        // Duplicate delivery of the same pending request keeps score stable.
+        XCTAssertEqual(ranker.score(for: "s|a", state: makeState(state: "waiting", phase: "智能体询问", requestId: "q-1")), aWait)
+
+        // 5. User answers A (waiting -> running tools), then B starts a new turn -> B floats to top.
+        let aResumed = ranker.score(for: "s|a", state: makeState(phase: "正在思考", steps: [IslandStep(id: 2, label: "思考", text: "继续")]))
+        XCTAssertEqual(aResumed, aWait)
+        let bTurn2 = ranker.score(for: "s|b", state: makeState(turn: "t2", phase: "正在思考"), newTurn: true)
+        XCTAssertGreaterThan(bTurn2, aResumed)
+
+        // 6. A begins streaming a new reply -> A floats to top once (no thrash on subsequent delta chunks),
+        //    and promotes again if two-phase completion delivers empty summary first and final text second.
+        let aReply1 = ranker.score(for: "s|a", state: makeState(phase: "正在回复", summary: "片段1", steps: [
+            IslandStep(id: 3, label: "回复", text: "片段1")
+        ]))
+        XCTAssertGreaterThan(aReply1, bTurn2)
+        let aReply2 = ranker.score(for: "s|a", state: makeState(phase: "正在回复", summary: "片段1片段2", steps: [
+            IslandStep(id: 3, label: "回复", text: "片段1片段2")
+        ]))
+        XCTAssertEqual(aReply2, aReply1)
+
+        let bReply = ranker.score(for: "s|b", state: makeState(turn: "t2", phase: "正在回复", summary: "B 回复", steps: [
+            IslandStep(id: 0, label: "回复", text: "B 回复")
+        ]))
+        XCTAssertGreaterThan(bReply, aReply2)
+
+        let aDoneEmpty = ranker.score(for: "s|a", state: makeState(state: "completed", phase: "回复已完成", summary: ""))
+        XCTAssertGreaterThan(aDoneEmpty, bReply)
+        let bWait = ranker.score(for: "s|b", state: makeState(turn: "t2", state: "waiting", phase: "等待权限审批", requestId: "p-2"))
+        XCTAssertGreaterThan(bWait, aDoneEmpty)
+        let aDoneFinal = ranker.score(for: "s|a", state: makeState(state: "completed", phase: "回复已完成", summary: "A 的最终回答"))
+        XCTAssertGreaterThan(aDoneFinal, bWait)
+    }
 
     func testConcurrentLockScreenActivitiesSurviveSelectionAndReleaseIndependently() {
         var focus = ActivityFocus()

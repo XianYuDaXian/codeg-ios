@@ -141,6 +141,7 @@ final class ActivityCoordinator {
     private var summaryTasks: [String: Task<Void, Never>] = [:]
     private var visibleKey: String?
     private var focus = ActivityFocus()
+    private var ranker = ActivityRelevanceRanker()
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
     private var observation: [String: Task<Void, Never>] = [:]
     private var isDeviceLocked = false
@@ -195,6 +196,7 @@ final class ActivityCoordinator {
         lastPhase[key] = nil
         deliveries.removeValue(forKey: key)?.cancel()
         submitted[key] = nil
+        ranker.remove(key)
         if let old = activities.removeValue(forKey: key) {
             Task { await old.end(nil, dismissalPolicy: .immediate) }
         }
@@ -248,6 +250,7 @@ final class ActivityCoordinator {
         for delivery in deliveries.values { delivery.cancel() }
         deliveries.removeAll()
         submitted.removeAll()
+        ranker.clearEntries()
         let tracked = activities
         activities.removeAll()
         onActiveCountChanged?(0)
@@ -331,6 +334,7 @@ final class ActivityCoordinator {
         known.removeAll()
         deduplicator.reset()
         focus = ActivityFocus()
+        ranker.reset()
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
         lastPhase.removeAll()
@@ -484,6 +488,7 @@ final class ActivityCoordinator {
             activities[key] = nil
             deliveries.removeValue(forKey: key)?.cancel()
             submitted[key] = nil
+            ranker.remove(key)
             ClientLog.shared.record("activity", "detached expired instance")
         }
         if source == .reconcile, let previous, (update.updatedAt < previous.updatedAt ||
@@ -556,7 +561,17 @@ final class ActivityCoordinator {
             pendingRequestId: enriched.pendingRequestId
         )
 
-        let content = Self.content(for: enriched, staleDate: Self.freshStaleDate(enriched.updatedAt))
+        let contentState = Self.contentState(for: enriched)
+        let relevanceScore = ranker.score(
+            for: key,
+            state: contentState,
+            newTurn: enriched.newTurn || changedServerTurn
+        )
+        let content = ActivityContent(
+            state: contentState,
+            staleDate: Self.freshStaleDate(enriched.updatedAt),
+            relevanceScore: relevanceScore
+        )
         let gen = generation
         let environment = presentation()
         let locked = isDeviceLocked || !environment.unlocked
@@ -605,6 +620,7 @@ final class ActivityCoordinator {
                               CodegActivityState.isTerminal(self.submitted[key]?.activityState ?? current.content.state.activityState) else { return }
                         self.deliveries.removeValue(forKey: key)?.cancel()
                         self.submitted[key] = nil
+                        self.ranker.remove(key)
                         self.activities.removeValue(forKey: key)
                         self.observation.removeValue(forKey: key)?.cancel()
                         await current.end(current.content, dismissalPolicy: .immediate)
@@ -651,6 +667,7 @@ final class ActivityCoordinator {
         } else if let stale = activities.removeValue(forKey: key) {
             deliveries.removeValue(forKey: key)?.cancel()
             submitted[key] = nil
+            ranker.remove(key)
             observation.removeValue(forKey: key)?.cancel()
             deferredEndTasks.removeValue(forKey: key)?.cancel()
             Task { await stale.end(nil, dismissalPolicy: .immediate) }
@@ -747,7 +764,8 @@ final class ActivityCoordinator {
         let now = Date()
         for (key, activity) in activities {
             let state = submitted[key] ?? activity.content.state
-            await activity.update(ActivityContent(state: state, staleDate: now))
+            let score = ranker.currentScore(for: key) ?? activity.content.relevanceScore
+            await activity.update(ActivityContent(state: state, staleDate: now, relevanceScore: score))
         }
     }
 
@@ -829,7 +847,11 @@ final class ActivityCoordinator {
         if let id = UUID(uuidString: serverKey) {
             onInventory?(id, Set(live.compactMap { Int($0.sessionId) }))
         }
-        for update in updates {
+        let orderedUpdates = updates.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt < rhs.updatedAt }
+            return lhs.startedAt < rhs.startedAt
+        }
+        for update in orderedUpdates {
             guard generation == gen, servers[serverKey] == credentials else { return }
             let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
             if CodegActivityState.isTerminal(update.state), known[key] == nil { continue }
@@ -852,6 +874,7 @@ final class ActivityCoordinator {
         known[key] = nil
         deliveries.removeValue(forKey: key)?.cancel()
         submitted[key] = nil
+        ranker.remove(key)
         lastSummaryPushAt[key] = nil
         guard let activity = activities.removeValue(forKey: key) else { return }
         await activity.end(nil, dismissalPolicy: .immediate)
@@ -930,10 +953,9 @@ final class ActivityCoordinator {
         }
     }
 
-    nonisolated private static func content(
-        for update: ActivityUpdate,
-        staleDate: Date?
-    ) -> ActivityContent<CodegActivityAttributes.ContentState> {
+    nonisolated private static func contentState(
+        for update: ActivityUpdate
+    ) -> CodegActivityAttributes.ContentState {
         var state = CodegActivityAttributes.ContentState(
                 turnId: update.turnId,
                 activityState: update.state,
@@ -959,11 +981,7 @@ final class ActivityCoordinator {
         while state.detail?.steps?.isEmpty == false, (try? JSONEncoder().encode(state).count) ?? 0 > 3600 {
             state.detail?.steps?.removeFirst()
         }
-        return ActivityContent(
-            state: state,
-            staleDate: staleDate,
-            relevanceScore: CodegActivityState.isTerminal(update.state) ? 0.6 : 1.0
-        )
+        return state
     }
 
     nonisolated private static func freshStaleDate(_ updatedAt: Int64) -> Date {

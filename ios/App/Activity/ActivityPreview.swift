@@ -29,6 +29,109 @@ struct ActivityRefreshPhase: Equatable {
     }
 }
 
+/// Monotonically ranks concurrent Live Activities so newly started activities,
+/// user-interaction requests, and newly arrived replies float to the top of the
+/// Lock Screen stack and primary Dynamic Island instead of freezing in creation order.
+struct ActivityRelevanceRanker {
+    private struct Entry {
+        var score: Double
+        var turnId: String
+        var state: String
+        var pendingRequestId: String?
+        var replyStepId: Int?
+        var isReplying: Bool
+        var hasFinalSummary: Bool
+    }
+
+    private var nextRank: Double = 10
+    private var entries: [String: Entry] = [:]
+
+    mutating func score(
+        for key: String,
+        state: CodegActivityAttributes.ContentState,
+        newTurn: Bool = false
+    ) -> Double {
+        let normalizedReq = state.pendingRequestId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastReplyStepId: Int? = {
+            guard state.activityState == CodegActivityState.running,
+                  let last = state.detail?.steps?.last,
+                  last.label == "回复" else { return nil }
+            return last.id
+        }()
+        let isReplying: Bool = {
+            guard state.activityState == CodegActivityState.running else { return false }
+            if let steps = state.detail?.steps, !steps.isEmpty {
+                return steps.last?.label == "回复"
+            }
+            return state.compactPhase == "回复" || state.phaseLabel.contains("回复")
+        }()
+        let hasFinalSummary = state.activityState == CodegActivityState.completed
+            && !state.summaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        guard var existing = entries[key] else {
+            let promoted = allocateRank()
+            entries[key] = Entry(
+                score: promoted,
+                turnId: state.turnId,
+                state: state.activityState,
+                pendingRequestId: normalizedReq,
+                replyStepId: lastReplyStepId,
+                isReplying: isReplying,
+                hasFinalSummary: hasFinalSummary
+            )
+            return promoted
+        }
+
+        let resumedFromTerminal = CodegActivityState.isTerminal(existing.state)
+            && !CodegActivityState.isTerminal(state.activityState)
+        let startedNewTurn = newTurn || resumedFromTerminal
+            || (!CodegActivityState.isTerminal(state.activityState) && existing.turnId != state.turnId)
+        let needsInteraction = state.activityState == CodegActivityState.waiting
+            && (existing.state != CodegActivityState.waiting || existing.pendingRequestId != normalizedReq)
+        let enteredNewReplyStream = isReplying
+            && (!existing.isReplying || (lastReplyStepId != nil && lastReplyStepId != existing.replyStepId))
+        let completedWithReply = state.activityState == CodegActivityState.completed
+            && (existing.state != CodegActivityState.completed || (!existing.hasFinalSummary && hasFinalSummary))
+        let newlyFailed = state.activityState == CodegActivityState.failed
+            && existing.state != CodegActivityState.failed
+
+        if startedNewTurn || needsInteraction || enteredNewReplyStream || completedWithReply || newlyFailed {
+            existing.score = allocateRank()
+        }
+        let keepFinalSummary = existing.hasFinalSummary && existing.state == state.activityState && !startedNewTurn
+        existing.turnId = state.turnId
+        existing.state = state.activityState
+        existing.pendingRequestId = normalizedReq
+        existing.replyStepId = lastReplyStepId
+        existing.isReplying = isReplying
+        existing.hasFinalSummary = keepFinalSummary || hasFinalSummary
+        entries[key] = existing
+        return existing.score
+    }
+
+    func currentScore(for key: String) -> Double? {
+        entries[key]?.score
+    }
+
+    mutating func remove(_ key: String) {
+        entries[key] = nil
+    }
+
+    mutating func clearEntries() {
+        entries.removeAll()
+    }
+
+    mutating func reset() {
+        nextRank = 10
+        entries.removeAll()
+    }
+
+    private mutating func allocateRank() -> Double {
+        nextRank += 1
+        return nextRank
+    }
+}
+
 enum ActivityPreview {
     static func finalReply(_ blocks: [LiveBlock]) -> String {
         for block in blocks.reversed() {

@@ -97,4 +97,28 @@ final class ActivityDeliveryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(count, 1)
     }
+
+    func testRelevancePromotionFlushesImmediatelyEvenDuringQuietBackoff() async throws {
+        var observed = frame(0).state
+        var observedScore = 11.0
+        var sentScores: [Double] = []
+        let delivery = ActivityDelivery(
+            category: "test",
+            delays: [10],
+            read: { observed },
+            readScore: { observedScore }
+        ) { content, _ in
+            sentScores.append(content.relevanceScore)
+            if content.relevanceScore > 11 {
+                observed = content.state
+                observedScore = content.relevanceScore
+            }
+        }
+        await delivery.submit(ActivityContent(state: frame(1).state, staleDate: nil, relevanceScore: 11), alert: nil)
+        XCTAssertEqual(sentScores, [11])
+        await delivery.submit(ActivityContent(state: frame(2).state, staleDate: nil, relevanceScore: 14), alert: nil)
+        XCTAssertEqual(sentScores, [11, 14])
+        XCTAssertEqual(observedScore, 14)
+        delivery.cancel()
+    }
 }

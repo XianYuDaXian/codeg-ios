@@ -9,12 +9,14 @@ final class ActivityDelivery {
     private let category: String
     private let delays: [TimeInterval]
     private let read: () -> State?
+    private let readScore: () -> Double?
     private let send: (Frame, AlertConfiguration?) async -> Void
     private var pending: Frame?
     private var pendingAlert: AlertConfiguration?
     private var retry: Task<Void, Never>?
     private var retryAt: TimeInterval = 0
     private var lastSent: State?
+    private var lastSentScore: Double?
     private var failures = 0
     private var sending = false
     private var cancelled = false
@@ -24,16 +26,19 @@ final class ActivityDelivery {
             let item = Activity<CodegActivityAttributes>.activities.first { $0.id == activity.id } ?? activity
             return item.activityState == .ended || item.activityState == .dismissed ? nil : item
         }
-        self.init(category: category, read: { current()?.content.state }) { frame, alert in
+        self.init(category: category, read: { current()?.content.state },
+                  readScore: { current()?.content.relevanceScore }) { frame, alert in
             await current()?.update(frame, alertConfiguration: alert)
         }
     }
 
     init(category: String, delays: [TimeInterval] = [1.5, 4, 8, 15, 30], read: @escaping () -> State?,
+         readScore: @escaping () -> Double? = { nil },
          send: @escaping (Frame, AlertConfiguration?) async -> Void) {
         self.category = category
         self.delays = delays
         self.read = read
+        self.readScore = readScore
         self.send = send
     }
 
@@ -41,13 +46,16 @@ final class ActivityDelivery {
         guard !cancelled else { return }
         let next = frame.state
         let old = pending?.state
-        let urgent = next.activityState != CodegActivityState.running || old?.turnId != next.turnId ||
+        let observed = read()
+        let scoreChanged = pending.map { $0.relevanceScore != frame.relevanceScore }
+            ?? (readScore().map { $0 != frame.relevanceScore } ?? false)
+        let urgent = scoreChanged || next.activityState != CodegActivityState.running || old?.turnId != next.turnId ||
             old?.startedAt != next.startedAt || old?.activityState != next.activityState
         pending = frame
         pendingAlert = alert
         // A late acknowledgement belongs to the sent frame, even if pending has moved on.
-        let observed = read()
-        if urgent || (lastSent != nil && observed == lastSent) { failures = 0 }
+        let sentScoreMatches = lastSentScore.map { sent in readScore().map { $0 == sent } ?? true } ?? true
+        if urgent || (lastSent != nil && observed == lastSent && sentScoreMatches) { failures = 0 }
         if !urgent, retry != nil, failures > 0 {
             let remaining = retryAt - ProcessInfo.processInfo.systemUptime
             // Only quiet retries may back off for tens of seconds. Never postpone a scheduled flush.
@@ -74,6 +82,7 @@ final class ActivityDelivery {
         retry?.cancel()
         retry = nil
         lastSent = nil
+        lastSentScore = nil
         pending = nil
         pendingAlert = nil
         failures = 0
@@ -87,21 +96,24 @@ final class ActivityDelivery {
         defer { sending = false }
         while let frame = pending, !cancelled {
             let expected = frame.state
-            guard let observed = read(), observed != expected, observed.updatedAt <= expected.updatedAt else {
+            let scoreMatches = readScore().map { $0 == frame.relevanceScore } ?? true
+            guard let observed = read(), (observed != expected || !scoreMatches), observed.updatedAt <= expected.updatedAt else {
                 clear()
                 return
             }
             let alert = pendingAlert
             pendingAlert = nil
             let background = UIApplication.shared.applicationState == .background
-            ClientLog.shared.record(category, "\(reason) revision=\(Int64(expected.updatedAt)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil) background=\(background) attempt=\(failures + 1)")
+            ClientLog.shared.record(category, "\(reason) revision=\(Int64(expected.updatedAt)) score=\(Int(frame.relevanceScore)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil) background=\(background) attempt=\(failures + 1)")
             lastSent = expected
+            lastSentScore = frame.relevanceScore
             let start = ProcessInfo.processInfo.systemUptime
             await send(frame, alert)
-            guard !cancelled, pending?.state == expected else { continue }
+            guard !cancelled, pending?.state == expected, pending?.relevanceScore == frame.relevanceScore else { continue }
             guard let actual = read() else { clear(); return }
-            ClientLog.shared.record(category, "returned ms=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) expected=\(Int64(expected.updatedAt)) revision=\(Int64(actual.updatedAt)) matches=\(actual == expected)")
-            if actual == expected || actual.updatedAt > expected.updatedAt { clear(); return }
+            let actualScoreMatches = readScore().map { $0 == frame.relevanceScore } ?? true
+            ClientLog.shared.record(category, "returned ms=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) expected=\(Int64(expected.updatedAt)) revision=\(Int64(actual.updatedAt)) matches=\(actual == expected && actualScoreMatches)")
+            if (actual == expected && actualScoreMatches) || actual.updatedAt > expected.updatedAt { clear(); return }
             // Keep the last unconfirmed frame even after the bounded retry budget runs out.
             guard failures < delays.count else { return }
             let delay = delays[failures]
