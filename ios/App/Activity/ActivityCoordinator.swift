@@ -164,25 +164,37 @@ final class ActivityCoordinator {
     var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool, _ isWaiting: Bool) -> Void)?
     var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
 
-    // ActivityAttributes (including the deep-link target) are immutable. Retire the old
-    // presentation without cancelling its ACP connection or changing the turn clock.
+    func retainChat(serverId: UUID, id: Int) {
+        focus.retain(Self.activityKey(serverId: serverId.uuidString, sessionId: String(id)))
+    }
+
+    func releaseChat(serverId: UUID, id: Int, end: Bool) {
+        let key = Self.activityKey(serverId: serverId.uuidString, sessionId: String(id))
+        focus.release(key)
+        if end { retire(key); notifyActiveCount() }
+    }
+
     func selectActivity(serverId: UUID, sessionId: String?) {
         let target = sessionId.map { Self.activityKey(serverId: serverId.uuidString, sessionId: $0) }
         guard focus.select(target) else { return }
         for key in Array(activities.keys) where !focus.accepts(key) {
-            observation.removeValue(forKey: key)?.cancel()
-            deferredEndTasks.removeValue(forKey: key)?.cancel()
-            summaryTasks.removeValue(forKey: key)?.cancel()
-            pendingSummaries[key] = nil
-            lastSummaryPushAt[key] = nil
-            lastPhase[key] = nil
-            deliveries.removeValue(forKey: key)?.cancel()
-            submitted[key] = nil
-            if let old = activities.removeValue(forKey: key) {
-                Task { await old.end(nil, dismissalPolicy: .immediate) }
-            }
+            if deferredEndTasks[key] == nil { retire(key) }
         }
         notifyActiveCount()
+    }
+
+    private func retire(_ key: String) {
+        observation.removeValue(forKey: key)?.cancel()
+        deferredEndTasks.removeValue(forKey: key)?.cancel()
+        summaryTasks.removeValue(forKey: key)?.cancel()
+        pendingSummaries[key] = nil
+        lastSummaryPushAt[key] = nil
+        lastPhase[key] = nil
+        deliveries.removeValue(forKey: key)?.cancel()
+        submitted[key] = nil
+        if let old = activities.removeValue(forKey: key) {
+            Task { await old.end(nil, dismissalPolicy: .immediate) }
+        }
     }
 
     func setVisibleSessionId(_ sessionId: String?) {
@@ -560,7 +572,7 @@ final class ActivityCoordinator {
 
         var deliveredViaLiveActivity = false
         if isLiveActivityEnabled {
-            let finalAnswer = source == .live && focus.accepts(key) &&
+            let finalAnswer = source == .live && (focus.accepts(key) || activities[key] != nil) &&
                 ActivityPreview.shouldAlertFinal(content.state, current: current)
             // The foreground banner and the activity have separate delivery histories.
             let needsAction = ActivityPreview.shouldAlertInteraction(state: enriched.state,

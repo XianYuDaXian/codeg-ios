@@ -170,6 +170,7 @@ final class AppModel: ObservableObject {
     @Published var liveActivityEnabled: Bool {
         didSet {
             activity.isLiveActivityEnabled = liveActivityEnabled
+            if !liveActivityEnabled { stopBackgroundChats() }
         }
     }
 
@@ -299,6 +300,7 @@ final class AppModel: ObservableObject {
     private let activity: ActivityCoordinator
     private var client: CodegClient? {
         didSet {
+            stopBackgroundChats()
             activeChatSession = nil
             observedAssistant = nil
             previousBusyPersonalBotIds.removeAll()
@@ -314,6 +316,49 @@ final class AppModel: ObservableObject {
     private var personalBotsReload: Task<Void, Never>?
     private var workspaceRevision = 0
     private weak var activeChatSession: ChatSession?
+    private var backgroundChats: [Int: ChatSession] = [:]
+
+    private func chat(for id: Int) -> ChatSession? {
+        activeChatSession?.conversationId == id ? activeChatSession : backgroundChats[id]
+    }
+
+    func leaveChat(_ session: ChatSession?) {
+        guard let session, session === activeChatSession else { return }
+        guard liveActivityEnabled, let server = activeServerId, session.serverId == server, let id = session.conversationId,
+              session.turnStartedAtMs != nil || session.isPrompting || session.pendingPermission != nil ||
+              session.pendingQuestion != nil || session.pendingPlanApproval != nil else {
+            session.stop()
+            activeChatSession = nil
+            return
+        }
+        backgroundChats[id] = session
+        activity.retainChat(serverId: server, id: id)
+        activeChatSession = nil
+        ClientLog.shared.record("activity", "retain id=\(id) backgroundChats=\(backgroundChats.count)")
+    }
+
+    private func stopBackgroundChats() {
+        let chats = backgroundChats
+        backgroundChats.removeAll()
+        for (id, session) in chats {
+            session.stop()
+            activity.releaseChat(serverId: session.serverId, id: id, end: true)
+        }
+    }
+
+    private func finishBackgroundChat(_ session: ChatSession, id: Int, server: UUID) {
+        // A persisted final answer may follow turn_complete after the history request.
+        let epoch = session.turnEpoch
+        Task { [weak self, weak session] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, let session, self.backgroundChats[id] === session,
+                  session.turnEpoch == epoch, session.turnStartedAtMs == nil else { return }
+            self.backgroundChats[id] = nil
+            session.stop()
+            self.activity.releaseChat(serverId: server, id: id, end: false)
+            ClientLog.shared.record("activity", "release id=\(id) backgroundChats=\(self.backgroundChats.count)")
+        }
+    }
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
     private var speechContext: (server: UUID, conversation: Int?)?
@@ -402,7 +447,7 @@ final class AppModel: ObservableObject {
         activity.onTurnClock = { [weak self] server, session, start in
             guard let self, self.activeServerId == UUID(uuidString: server), let id = Int(session) else { return }
             self.saveTurnStartedAtMs(start, conversationId: id)
-            if let chat = self.activeChatSession, chat.conversationId == id {
+            if let chat = self.chat(for: id) {
                 chat.synchronizeClock(start)
             }
         }
@@ -489,7 +534,9 @@ final class AppModel: ObservableObject {
         }
         CodegLiveActivityActionBridge.onRespondPermission = { [weak self] serverId, connectionId, requestId, optionId in
             guard let self, self.liveActivityEnabled else { return }
-            if self.activeServerId == UUID(uuidString: serverId), let session = self.activeChatSession, session.connectionId == connectionId {
+            let match = self.activeChatSession?.connectionId == connectionId ? self.activeChatSession :
+                self.backgroundChats.values.first { $0.connectionId == connectionId && $0.pendingPermission?.requestId == requestId }
+            if self.activeServerId == UUID(uuidString: serverId), let session = match {
                 guard session.pendingPermission?.requestId == requestId else { return }
                 await session.respondPermission(optionId: optionId)
                 return
@@ -501,7 +548,7 @@ final class AppModel: ObservableObject {
 
     private func islandSession(_ server: String, _ id: String, _ connection: String) -> ChatSession? {
         guard let uuid = UUID(uuidString: server), uuid == activeServerId, let cid = Int(id), cid > 0,
-              let session = activeChatSession, session.conversationId == cid, let current = session.connectionId,
+              let session = chat(for: cid), let current = session.connectionId,
               !current.isEmpty, connection == current || connection == id else { return nil }
         return session
     }
@@ -613,11 +660,11 @@ final class AppModel: ObservableObject {
         switch change {
         case .upsert(let row):
             if !folders.contains(where: { $0.id == row.folderId }) { scheduleWorkspaceReload() }
-            activeChatSession?.syncWorkspaceStatus(id: row.id, status: row.status)
+            chat(for: row.id)?.syncWorkspaceStatus(id: row.id, status: row.status)
         case .deleted(let id):
             finishDeletion(id)
         case .status(let id, let status):
-            activeChatSession?.syncWorkspaceStatus(id: id, status: status)
+            chat(for: id)?.syncWorkspaceStatus(id: id, status: status)
         default: break
         }
     }
@@ -813,6 +860,8 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "codeg.ios.lastDest.\(server.uuidString)")
         }
         deletedConversation.send((id, activeChatSession?.conversationId == id))
+        backgroundChats.removeValue(forKey: id)?.stop()
+        if let server = activeServerId { activity.releaseChat(serverId: server, id: id, end: true) }
         if activeChatSession?.conversationId == id {
             activeChatSession?.stop()
             activeChatSession = nil
@@ -1182,8 +1231,13 @@ final class AppModel: ObservableObject {
         guard let client, let server = activeServer, store.token(for: server.id) != nil else {
             return nil
         }
+        leaveChat(activeChatSession)
         let session: ChatSession
-        if let conversation {
+        if let id = conversation?.id, let retained = backgroundChats.removeValue(forKey: id) {
+            activity.releaseChat(serverId: server.id, id: id, end: false)
+            session = retained
+            ClientLog.shared.record("activity", "restore id=\(id) backgroundChats=\(backgroundChats.count)")
+        } else if let conversation {
             let folder = folders.first { $0.id == conversation.folderId }
             session = ChatSession(
                 client: client,
@@ -1227,8 +1281,10 @@ final class AppModel: ObservableObject {
         }
         activity.selectActivity(serverId: server.id, sessionId: conversation.map { String($0.id) })
         session.onActivity = { [weak self, weak session] signal in
-            guard let self, let session, self.activeChatSession === session, self.activeServerId == server.id else { return }
-            if signal.newTurn || (conversation == nil && session.conversationId != nil) {
+            guard let self, let session, self.activeServerId == server.id else { return }
+            let visible = self.activeChatSession === session
+            guard visible || session.conversationId.flatMap({ self.backgroundChats[$0] }) === session else { return }
+            if visible && (signal.newTurn || (conversation == nil && session.conversationId != nil)) {
                 self.activity.selectActivity(serverId: server.id, sessionId: signal.sessionId)
             }
             self.activityUpdate(signal)
@@ -1236,7 +1292,12 @@ final class AppModel: ObservableObject {
         session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
             guard let self, let session, self.activeServerId == server.id else { return }
             self.saveTurnStartedAtMs(ms, conversationId: convId)
-            guard self.activeChatSession === session else { return }
+            guard self.activeChatSession === session else {
+                if ms == nil, let id = session.conversationId, self.backgroundChats[id] === session {
+                    self.finishBackgroundChat(session, id: id, server: server.id)
+                }
+                return
+            }
             if ms != nil {
                 let key = "chat:\(ObjectIdentifier(session).hashValue):\(session.turnEpoch)"
                 self.keepAlive.beginTurn(key: key)

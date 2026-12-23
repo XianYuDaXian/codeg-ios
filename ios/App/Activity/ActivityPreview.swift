@@ -12,7 +12,10 @@ struct ActivityFocus {
         return true
     }
 
-    func accepts(_ candidate: String) -> Bool { !selected || key == candidate }
+    private var retained: Set<String> = []
+    mutating func retain(_ key: String) { retained.insert(key) }
+    mutating func release(_ key: String) { retained.remove(key) }
+    func accepts(_ candidate: String) -> Bool { !selected || key == candidate || retained.contains(candidate) }
 }
 
 struct ActivityRefreshPhase: Equatable {

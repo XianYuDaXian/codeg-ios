@@ -1,3 +1,4 @@
+import ActivityKit
 import XCTest
 @testable import Codeg
 
@@ -39,6 +40,59 @@ final class IslandInteractionTests: XCTestCase {
         XCTAssertFalse(ActivityPreview.shouldAlertInteraction(state: state, request: "a", current: old))
         XCTAssertTrue(ActivityPreview.shouldAlertInteraction(state: state, request: "b", current: old))
         XCTAssertFalse(ActivityPreview.shouldAlertInteraction(state: "running", request: "b", current: old))
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor
+    func testTwoLiveActivitiesKeepDistinctSessions() async throws {
+        let server = UUID()
+        let suite = server.uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let coordinator = ActivityCoordinator(emit: { _, _, _ in }, defaults: defaults)
+        coordinator.isLiveActivityEnabled = true
+        defer {
+            coordinator.reset()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func send(_ id: Int, _ text: String) async {
+            coordinator.handle("activity.update", id: UUID().uuidString, payload: [
+                "serverId": suite, "sessionId": String(id), "turnId": "turn-1", "state": "running",
+                "summaryText": text, "sessionTitle": "Session \(id)", "forceRefresh": true,
+                "updatedAt": NSNumber(value: Int64(Date().timeIntervalSince1970 * 1000))
+            ])
+            await coordinator.flushPendingUpdates()
+        }
+        coordinator.selectActivity(serverId: server, sessionId: "101")
+        await send(101, "first")
+        coordinator.retainChat(serverId: server, id: 101)
+        coordinator.selectActivity(serverId: server, sessionId: "202")
+        await send(202, "second")
+        await send(101, "updated")
+        try await Task.sleep(for: .milliseconds(500))
+        let cards = Activity<CodegActivityAttributes>.activities.filter { $0.attributes.serverId == suite }
+        XCTAssertEqual(Set(cards.map { $0.attributes.sessionId }), ["101", "202"])
+        XCTAssertEqual(cards.first { $0.attributes.sessionId == "101" }?.content.state.summaryText, "updated")
+        XCTAssertEqual(cards.first { $0.attributes.sessionId == "202" }?.content.state.summaryText, "second")
+        print("Concurrent activities verified: \(cards.count)")
+    }
+    #endif
+
+    func testConcurrentLockScreenActivitiesSurviveSelectionAndReleaseIndependently() {
+        var focus = ActivityFocus()
+        XCTAssertTrue(focus.select("server|1"))
+        focus.retain("server|1")
+        XCTAssertTrue(focus.select("server|2"))
+        XCTAssertTrue(focus.accepts("server|1"))
+        XCTAssertTrue(focus.accepts("server|2"))
+        XCTAssertFalse(focus.accepts("other|1"))
+        focus.retain("server|2")
+        XCTAssertTrue(focus.select(nil))
+        focus.release("server|1")
+        XCTAssertFalse(focus.accepts("server|1"))
+        XCTAssertTrue(focus.accepts("server|2"))
+        XCTAssertTrue(focus.select("server|2"))
+        focus.release("server|2")
+        XCTAssertTrue(focus.accepts("server|2"))
     }
 
     func testCompletedAnswerNeverFallsBackToReasoning() {

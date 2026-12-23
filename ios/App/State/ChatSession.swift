@@ -234,7 +234,7 @@ final class ChatSession: ObservableObject {
     var onStopped: (() -> Void)?
 
     private let client: CodegClient
-    private let serverId: UUID
+    let serverId: UUID
     private var preferredModeId: String?
     private var preferredConfigValues: [String: String]
     private var workingDir: String?

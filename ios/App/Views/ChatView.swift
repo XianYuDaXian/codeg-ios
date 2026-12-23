@@ -59,7 +59,7 @@ struct ChatView: View {
         }
         .task(id: route) {
             auxController.bridge = auxBridge
-            session?.stop()
+            model.leaveChat(session)
             session = nil
             missing = false
             auxController.close()
@@ -82,7 +82,7 @@ struct ChatView: View {
         }
         .onDisappear {
             auxController.close()
-            session?.stop()
+            model.leaveChat(session)
         }
         .sheet(isPresented: $showModelConfig) {
             ModelConfigSheet(
