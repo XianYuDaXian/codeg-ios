@@ -378,7 +378,10 @@ struct TurnView: View {
                 } else {
                     ProgressView().controlSize(.small)
                         .task(id: turn.blocks) {
+                            let start = ProcessInfo.processInfo.systemUptime
                             let result = await PreparedAssistant.load(turn.blocks)
+                            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                            ClientLog.shared.record("history", "prepared blocks=\(turn.blocks.count) sections=\(result.sections.count) outputs=\(result.groups.reduce(0) { $0 + $1.finalOutputs.count }) ms=\(elapsed) cancelled=\(Task.isCancelled)")
                             if !Task.isCancelled { prepared = result }
                         }
                 }

@@ -592,4 +592,42 @@ final class ChatScrollControllerTests: XCTestCase {
         XCTAssertFalse(controller.blocksAutoFollowForExpansion)
         XCTAssertTrue(controller.shouldAutoFollow)
     }
+
+    func testFirstLayoutWaitsForAttachmentAndNonzeroViewport() async throws {
+        let controller = ChatScrollController()
+        controller.configureSession("conv-270")
+        controller.requestInitialBottom()
+        let scroll = UIScrollView(frame: .zero)
+        scroll.contentSize = CGSize(width: 390, height: 3100)
+        controller.attach(to: scroll)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(scroll.contentOffset.y, 0)
+        scroll.bounds.size = CGSize(width: 390, height: 700)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 2400, accuracy: 1)
+        scroll.contentSize.height = 6000
+        scroll.bounds.size.height = 390
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 5610, accuracy: 1)
+        scroll.bounds.size.height = 700
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 5300, accuracy: 1)
+    }
+
+    func testPendingFirstLayoutDoesNotStealJumpOrUserScroll() async throws {
+        let (controller, scroll, _) = makeScrollFixture()
+        controller.requestInitialBottom()
+        let jump = controller.beginTurnJump()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+        controller.finishTurnJump(sessionKey: jump.sessionKey, generation: jump.generation)
+        scroll.bounds.size.height = 380
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+        controller.requestInitialBottom()
+        controller.configureSession("conv-110")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+    }
+
 }

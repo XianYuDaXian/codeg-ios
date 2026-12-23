@@ -202,6 +202,7 @@ struct ChatView: View {
                 scrollTargetTurnId: $scrollTargetTurnId
             )
             .modifier(GrokChildHost(session: session))
+            .id(ObjectIdentifier(session))
         } else if unavailable {
             ContentUnavailableView(
                 "尚未连接服务器",
@@ -383,6 +384,8 @@ final class ChatScrollController: NSObject, ObservableObject {
     private var sizeObservation: NSKeyValueObservation?
     private var boundsObservation: NSKeyValueObservation?
     private var insetObservation: NSKeyValueObservation?
+    private var initialLayoutQueued = false
+    private var lastGeometryLog: TimeInterval = 0
     private var pendingNear: Bool?
     private var nearPublishScheduled = false
     private var pendingWorkItems: [DispatchWorkItem] = []
@@ -504,6 +507,23 @@ final class ChatScrollController: NSObject, ObservableObject {
         }
     }
 
+    // Scroll view observation and SwiftUI layout callbacks both run on the main thread.
+    func trace(_ event: String, sampled: Bool = false) {
+        MainActor.assumeIsolated {
+            guard ClientLog.shared.collecting else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if sampled, now - lastGeometryLog < 0.25 { return }
+            if sampled { lastGeometryLog = now }
+            let prefix = "\(sessionKey) \(event) gen=\(operationGeneration) writer=\(activeWriter.rawValue) stick=\(stickToBottom)"
+            guard let sv = scrollView else { ClientLog.shared.record("scroll", "\(prefix) attached=false"); return }
+            let inset = sv.adjustedContentInset
+            let size = sv.contentSize, view = sv.bounds.size
+            let geometry = "content=\(size.width.rounded())x\(size.height.rounded()) viewport=\(view.width.rounded())x\(view.height.rounded())"
+            let position = "y=\(sv.contentOffset.y.rounded()) range=\(minOffset(sv).rounded())...\(maxOffset(sv).rounded()) inset=\(inset.top.rounded())/\(inset.bottom.rounded())"
+            ClientLog.shared.record("scroll", "\(prefix) \(geometry) \(position) touch=\(isUserInteracting(sv)) window=\(sv.window != nil)")
+        }
+    }
+
     func attach(to sv: UIScrollView) {
         guard scrollView !== sv else { return }
         offsetObservation = nil
@@ -511,10 +531,10 @@ final class ChatScrollController: NSObject, ObservableObject {
         scrollView = sv
         boundsObservation = sv.observe(\.bounds, options: [.old, .new]) { [weak self] sv, change in
             guard change.oldValue?.size != change.newValue?.size else { return }
-            self?.handleSizeChange(sv)
+            self?.handleViewportChange(sv)
         }
         insetObservation = sv.observe(\.adjustedContentInset, options: [.new]) { [weak self] sv, _ in
-            self?.handleSizeChange(sv)
+            self?.handleViewportChange(sv)
         }
         offsetObservation = sv.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
             self?.handleOffsetChange(sv)
@@ -527,6 +547,8 @@ final class ChatScrollController: NSObject, ObservableObject {
             stickToBottom = near
         }
         publishNear(near)
+        trace("attached")
+        scheduleInitialLayout()
     }
 
     func minOffset(_ sv: UIScrollView) -> CGFloat {
@@ -593,11 +615,13 @@ final class ChatScrollController: NSObject, ObservableObject {
             item.cancel()
         }
         pendingWorkItems.removeAll()
+        initialLayoutQueued = false
         stopSmoothScrollLink()
         smoothScrollState = nil
         let previousWriter = activeWriter
         operationGeneration &+= 1
         activeWriter = nextWriter
+        trace(reason)
         if previousWriter != .none, let sv = scrollView {
             recordDebug(
                 writer: nextWriter,
@@ -648,6 +672,9 @@ final class ChatScrollController: NSObject, ObservableObject {
             isApplyingProgrammaticOffset = false
         }
         let afterY = sv.contentOffset.y
+        if writer != .autoFollow && writer != .manualScrollToBottom {
+            trace("\(event) from=\(beforeY.rounded()) target=\(clamped.rounded())")
+        }
         let headerAfter = groupId.flatMap { headerViewportY(for: $0, in: sv) }
         recordDebug(
             writer: writer,
@@ -690,7 +717,17 @@ final class ChatScrollController: NSObject, ObservableObject {
         recomputeNearBottom(sv)
     }
 
-    private func handleSizeChange(_ sv: UIScrollView) {
+    private func handleViewportChange(_ sv: UIScrollView) {
+        trace("viewport_change", sampled: true)
+        if activeWriter == .initialSnap { scheduleInitialLayout(); return }
+        guard sv.bounds.height > 0 else { return }
+        // UIKit already animates keyboard insets. A second animation trails the viewport.
+        handleSizeChange(sv, smooth: false)
+    }
+
+    private func handleSizeChange(_ sv: UIScrollView, smooth: Bool = true) {
+        if activeWriter == .initialSnap { scheduleInitialLayout(); return }
+        trace("size_change", sampled: true)
         let flags = interactionFlags(sv)
         let interacting = flags.tracking || flags.dragging || flags.decelerating
         if !interacting && (activeWriter == .userDrag || activeWriter == .userInertia) {
@@ -733,7 +770,7 @@ final class ChatScrollController: NSObject, ObservableObject {
         if stickToBottom, !interacting {
             let target = maxOffset(sv)
             if abs(sv.contentOffset.y - target) > 0.5 {
-                if sv.window != nil, activeWriter == .none, target > sv.contentOffset.y,
+                if smooth, sv.window != nil, activeWriter == .none, target > sv.contentOffset.y,
                    !UIAccessibility.isReduceMotionEnabled {
                     if displayLink == nil {
                         let proxy = ChatDisplayLinkProxy(owner: self)
@@ -782,6 +819,35 @@ final class ChatScrollController: NSObject, ObservableObject {
         guard scope == sessionKey, gen == operationGeneration else { return false }
         if let sv = scrollView, isUserInteracting(sv) { return false }
         return true
+    }
+
+    func requestInitialBottom() {
+        guard !isUserInteracting else { return }
+        cancelPendingOperations(nextWriter: .initialSnap, reason: "open target=chat-bottom anchor=bottom")
+        stickToBottom = true
+        scheduleInitialLayout()
+    }
+
+    private func scheduleInitialLayout() {
+        guard activeWriter == .initialSnap, !initialLayoutQueued, scrollView != nil else { return }
+        initialLayoutQueued = true
+        let scope = sessionKey, generation = operationGeneration
+        schedule(after: 0) { [weak self] in
+            guard let self, self.sessionKey == scope, self.operationGeneration == generation,
+                  self.activeWriter == .initialSnap else { return }
+            defer { self.initialLayoutQueued = false }
+            guard let sv = self.scrollView else { return }
+            sv.layoutIfNeeded()
+            guard self.activeWriter == .initialSnap, self.operationGeneration == generation else { return }
+            guard !self.isUserInteracting else { self.activeWriter = .none; return }
+            guard sv.bounds.height > 0, sv.bounds.width > 0, sv.contentSize.height > 0 else {
+                self.trace("wait_for_layout")
+                return // The next bounds/content observation resumes this request.
+            }
+            self.applyOffset(self.maxOffset(sv), in: sv, writer: .initialSnap, event: "first_layout")
+            self.activeWriter = .none
+            self.recomputeNearBottom(sv)
+        }
     }
 
     func snapToBottomImmediate(fallbackScroll: (() -> Void)? = nil) {
@@ -1388,7 +1454,7 @@ struct ChatContent: View {
                                     if hiddenEarlierCount > 0 {
                                         Button {
                                             if session.turns.count > visibleTurnLimit {
-                                                visibleTurnLimit += 12
+                                                visibleTurnLimit += HistoryWindow.initial
                                             } else {
                                                 Task {
                                                     await session.loadEarlier()
@@ -1415,6 +1481,9 @@ struct ChatContent: View {
                                     HistoryRows(session: session, revision: session.transcriptRevision,
                                                 checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
                                         .equatable()
+                                        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                                            scrollController.trace("history size=\(size.width.rounded())x\(size.height.rounded()) turns=\(session.turns.count)", sampled: false)
+                                        }
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
                                         VStack(alignment: .trailing, spacing: 8) {
                                             if session.pendingUserImages.count > 1 {
@@ -1454,10 +1523,19 @@ struct ChatContent: View {
                             .background(ChatScrollViewFinder(controller: scrollController))
                         }
                         .defaultScrollAnchor(.bottom)
+                        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                            let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                            scrollController.trace("keyboard_will endY=\(frame?.minY ?? -1) height=\(frame?.height ?? -1)")
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in
+                            scrollController.trace("keyboard_did")
+                        }
                         .task(id: ObjectIdentifier(session)) {
                             // The transcript replaces the loading screen before this grace period starts.
                             try? await Task.sleep(for: .seconds(3))
-                            if !Task.isCancelled { session.finishOpeningHistory() }
+                            guard !Task.isCancelled else { return }
+                            session.finishOpeningHistory()
+                            scrollController.trace("open_3s")
                         }
                         .environment(\.chatScrollActions, ChatScrollActions(
                             beginExpansion: { turnId, groupId, headerScrollId in
@@ -1555,9 +1633,9 @@ struct ChatContent: View {
                         .onChange(of: session.turns.count) { oldCount, newCount in
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                            if oldCount == 0 && newCount > 0 {
-                                // First history load: snap instantly without top-to-bottom scroll hitch
-                                scroll(proxy, animated: false, force: true)
+                            scrollController.trace("turns \(oldCount)->\(newCount) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
+                            if oldCount == 0 && newCount > 0 && !didInitialScroll {
+                                scrollController.requestInitialBottom()
                                 didInitialScroll = true
                             } else if scrollController.shouldAutoFollow {
                                 scroll(proxy, animated: true)
@@ -1580,6 +1658,7 @@ struct ChatContent: View {
                             guard let target else { return }
                             scrollController.configureSession(scrollSessionKey)
                             let token = scrollController.beginTurnJump()
+                            scrollController.trace("jump targetIndex=\(session.turns.firstIndex { $0.id == target } ?? -1) anchor=top")
                             // If jumping to a turn older than the current window, expand window first
                             if let idx = session.turns.firstIndex(where: { $0.id == target }) {
                                 let needed = session.turns.count - idx + 4
@@ -1612,8 +1691,9 @@ struct ChatContent: View {
                             if let cid = session.conversationId {
                                 model.setVisibleConversationId(cid)
                             }
+                            scrollController.trace("appear turns=\(session.turns.count) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
                             if !didInitialScroll && !session.turns.isEmpty {
-                                scroll(proxy, animated: false, force: true)
+                                scrollController.requestInitialBottom()
                                 didInitialScroll = true
                             }
                             if session.connectionId != nil, case .idle = session.phase {
@@ -2427,18 +2507,37 @@ private struct HistoryRows: View, Equatable {
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 18) {
-            ForEach(visibleTurns) { turn in
-                let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
-                let resolved = resolvedChecksForTurn(turn)
-                TurnView(
-                    turn: turn,
-                    previousUserTurnId: prevUser?.id,
-                    previousUserText: prevUser?.text,
-                    canonicalCheckText: resolved.canonicalText,
-                    messageChecks: resolved.checks
-                )
-                .id(turn.id)
+        let recent = visibleTurns.suffix(HistoryWindow.initial)
+        let earlier = visibleTurns.dropLast(recent.count)
+        // Never virtualize the bottom anchor's neighbors: their async placeholders can
+        // grow by several screens while iOS 17 is resolving the bottom inset.
+        VStack(alignment: .leading, spacing: 18) {
+            if !earlier.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 18) { rows(earlier) }
+            }
+            rows(recent)
+        }
+    }
+
+    private func rows(_ turns: ArraySlice<MessageTurn>) -> some View {
+        ForEach(turns) { turn in
+            let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
+            let resolved = resolvedChecksForTurn(turn)
+            TurnView(
+                turn: turn,
+                previousUserTurnId: prevUser?.id,
+                previousUserText: prevUser?.text,
+                canonicalCheckText: resolved.canonicalText,
+                messageChecks: resolved.checks
+            )
+            .id(turn.id)
+            .onAppear {
+                ClientLog.shared.record("history", "row_appear id=\(session.conversationId ?? 0) last=\(turn.id == session.turns.last?.id) blocks=\(turn.blocks.count)")
+            }
+            .onDisappear {
+                if turn.id == session.turns.last?.id {
+                    ClientLog.shared.record("history", "last_disappear id=\(session.conversationId ?? 0)")
+                }
             }
         }
     }

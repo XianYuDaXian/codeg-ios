@@ -150,4 +150,23 @@ final class IslandStreamTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testExpandedIslandShowsCommandWithTrailingFadeAndProtectsLockScreen() throws {
+        let tool = ToolCallInfo(id: "shell", title: "Bash", rawInput: #"{"arguments":{"command":"git diff --stat -- ios/App/Views/ChatView.swift","description":"检查变更"}}"#)
+        let step = try XCTUnwrap(ActivityPreview.steps(in: [.init(id: "shell", kind: .toolCall(tool))]).last)
+        XCTAssertEqual(step.text, "检查变更")
+        XCTAssertEqual(step.display(expanded: false), "检查变更")
+        XCTAssertEqual(step.display(expanded: true), "git diff --stat -- ios/App/Views/ChatView.swift")
+        let lines = IslandTextFlow.lines(step.display(expanded: true), width: 138, fontSize: 13, fullRows: 1)
+        XCTAssertTrue(lines.first?.text.hasPrefix("git diff") == true)
+        XCTAssertEqual(lines.last?.fade, true)
+        XCTAssertEqual(ActivityPreview.shellPreview(#"{"cmd":["/bin/bash","-lc","swift test"]}"#), "swift test")
+        XCTAssertEqual(ActivityPreview.shellPreview(#"{"input":{"CommandLine":"npm run build"}}"#), "npm run build")
+        for value in ["curl -H 'Authorization: Bearer sensitive'", "export API_KEY=sensitive", "git clone https://user:sensitive@example.com", "tool --password sensitive"] {
+            let raw = String(decoding: try JSONEncoder().encode(["command": value]), as: UTF8.self)
+            XCTAssertFalse(ActivityPreview.shellPreview(raw)?.contains("sensitive") == true)
+        }
+    }
+
 }

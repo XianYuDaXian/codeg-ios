@@ -321,9 +321,15 @@ struct IslandStep: Identifiable, Codable, Hashable {
     let id: Int
     let label: String
     let text: String
+    let commandPreview: String?
     static let limit = 6
 
-    init(id: Int, label: String, text: String) {
+    func display(expanded: Bool) -> String {
+        expanded ? (commandPreview ?? text) : text
+    }
+
+    init(id: Int, label: String, text: String, commandPreview: String? = nil) {
+        self.commandPreview = commandPreview
         self.id = id
         self.label = label
         let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")

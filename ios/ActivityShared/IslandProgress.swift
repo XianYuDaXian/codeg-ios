@@ -3,15 +3,17 @@ import SwiftUI
 /// Shared by the expanded island and the Lock Screen. Only the newest step may take unused rows.
 struct IslandProgress: View {
     let state: CodegActivityAttributes.ContentState
+    var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        IslandProgressLayout(state: state, reduceMotion: reduceMotion)
+        IslandProgressLayout(state: state, expanded: expanded, reduceMotion: reduceMotion)
     }
 }
 
 struct IslandProgressLayout: View {
     let state: CodegActivityAttributes.ContentState
+    var expanded = false
     let reduceMotion: Bool
 
     private var steps: [IslandStep] {
@@ -64,8 +66,8 @@ struct IslandProgressLayout: View {
                 .font(.system(size: size - 1, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(current ? Color.orange : Color.white)
                 .frame(width: labelWidth, height: height, alignment: .leading)
-            text(step.text, width: max(1, width - 28 - labelWidth), size: size,
-                 rows: rows, height: height, tail: tail)
+            text(step.display(expanded: expanded), width: max(1, width - 28 - labelWidth), size: size,
+                 rows: expanded && step.commandPreview != nil ? 1 : rows, height: height, tail: tail)
         }
         .accessibilityElement(children: .combine)
     }

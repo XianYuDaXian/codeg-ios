@@ -34,7 +34,7 @@ struct CodegLiveActivityWidget: Widget {
                     activityStatus(context).padding(.trailing, 12)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    activityBody(context, height: 100)
+                    activityBody(context, height: 100, expanded: true)
                         .padding(.horizontal, 8)
                         .padding(.bottom, 3)
                 }
@@ -80,7 +80,7 @@ struct CodegLiveActivityWidget: Widget {
         .font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
     }
 
-    private func activityBody(_ context: ActivityViewContext<CodegActivityAttributes>, height: CGFloat) -> some View {
+    private func activityBody(_ context: ActivityViewContext<CodegActivityAttributes>, height: CGFloat, expanded: Bool = false) -> some View {
         let state = context.state
         let actions = state.actions
         return Group {
@@ -100,7 +100,7 @@ struct CodegLiveActivityWidget: Widget {
                 }
                 .foregroundStyle(.white).padding(.horizontal, 5)
             } else {
-                IslandProgress(state: state)
+                IslandProgress(state: state, expanded: expanded)
             }
         }
         .frame(maxWidth: .infinity)

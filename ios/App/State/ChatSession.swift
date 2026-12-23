@@ -483,10 +483,12 @@ final class ChatSession: ObservableObject {
                 base = cached
                 args["fromIndex"] = index
             } else { args["tailTurns"] = HistoryWindow.initial }
+            ClientLog.shared.record("history", "request id=\(id) req=\(request) tail=\(args["tailTurns"] ?? -1) from=\(args["fromIndex"] ?? -1) cached=\(turns.count) offset=\(historyOffset)")
             var (history, bytes) = try await client.history(args)
             guard !stopped, conversationId == id, request == historyRequest else { return }
             if let cached = base, let index = args["fromIndex"], !cached.accepts(history.detail, at: index) {
                 base = nil
+                ClientLog.shared.record("history", "retry id=\(id) req=\(request) tail=\(HistoryWindow.initial) reason=seam")
                 (history, bytes) = try await client.history(["conversationId": id, "tailTurns": HistoryWindow.initial])
             }
             let detail = history.detail
@@ -511,6 +513,7 @@ final class ChatSession: ObservableObject {
             historyHash = window.hash
             if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
             if turns != window.turns { turns = window.turns }
+            ClientLog.shared.record("history", "applied id=\(id) req=\(request) bytes=\(bytes) returned=\(detail.turns.count) offset=\(historyOffset) turns=\(turns.count) blocks=\(turns.reduce(0) { $0 + $1.blocks.count }) revision=\(transcriptRevision)")
             if title == nil { title = detail.summary.title }
             rebuildHistoricalSubagents()
             Task { [weak self] in
@@ -536,8 +539,9 @@ final class ChatSession: ObservableObject {
         defer { loadingEarlier = false }
         let before = historyOffset, request = historyRequest
         do {
+            ClientLog.shared.record("history", "earlier id=\(id) before=\(before) limit=\(HistoryWindow.initial)")
             let page: OlderTurnsPage = try await client.call("get_folder_conversation_turns", args: [
-                "conversationId": id, "beforeIndex": before, "limit": 12
+                "conversationId": id, "beforeIndex": before, "limit": HistoryWindow.initial
             ])
             guard !stopped, conversationId == id, request == historyRequest, before == historyOffset else { return }
             guard page.prefixHashBeforeIndex == historyHash, page.turnsOffset >= 0,
@@ -551,10 +555,11 @@ final class ChatSession: ObservableObject {
             historyOffset = page.turnsOffset
             navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
             turns = page.turns + turns
+            ClientLog.shared.record("history", "prepended id=\(id) added=\(page.turns.count) offset=\(historyOffset) turns=\(turns.count)")
             outlineUserCount = nil
             rebuildHistoricalSubagents()
         } catch let api as CodegAPIError where api.status == 404 {
-            if request == historyRequest { await loadHistory(fromIndex: max(0, before - 12)) }
+            if request == historyRequest { await loadHistory(fromIndex: max(0, before - HistoryWindow.initial)) }
         } catch { if !Task.isCancelled { errorMessage = readable(error) } }
     }
 
@@ -2021,7 +2026,7 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
-            refreshActivityCommand()
+            refreshActivityCommand(inputChanged: rawInput != nil)
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
@@ -2266,10 +2271,10 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live Activity Excerpt Helpers
 
-    private func refreshActivityCommand() {
+    private func refreshActivityCommand(inputChanged: Bool = false) {
         let next = ActivityPreview.command(in: liveBlocks)
         let detail = ActivityPreview.detail(for: liveBlocks)
-        guard next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
+        guard inputChanged || next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
         activityBlockID = liveBlocks.last?.id
         activityDetail = detail
         activityCommand = next
@@ -2948,3 +2953,35 @@ final class ChatSession: ObservableObject {
         return nil
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+extension ChatSession {
+    static func fixture(long: Bool) -> ChatSession {
+        let client = CodegClient(baseURL: "https://example.invalid", token: "")
+        let chat = ChatSession(client: client, serverId: UUID(), agentType: "grok", agentDisplayName: "Grok",
+                               conversation: nil, folder: nil)
+        chat.conversationId = long ? 270 : 110
+        chat.isLoadingHistory = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            var blocks = [[String: String]]()
+            if long {
+                for i in 0..<81 {
+                    blocks.append(["type": "tool_use", "toolName": "Bash", "toolUseId": "t\(i)", "inputPreview": "{}"])
+                    blocks.append(["type": "tool_result", "toolUseId": "t\(i)", "outputPreview": String(repeating: "x", count: 2600)])
+                }
+                blocks.append(["type": "text", "text": String(repeating: "A long paragraph of content.\n\n", count: 46) + "| Test | Status |\n|---|---|\n| layout | ready |\n\nTAILVISIBLE"])
+            } else { blocks.append(["type": "text", "text": "SHORTVISIBLE"]) }
+            let rows: [[String: Any]] = [
+                ["id": "u", "role": "user", "blocks": [["type": "text", "text": "Question"]]],
+                ["id": "a", "role": "assistant", "blocks": blocks]
+            ]
+            chat.historyOffset = long ? 297 : 0
+            let data = try JSONSerialization.data(withJSONObject: rows)
+            chat.turns = try CodegJSON.decode([MessageTurn].self, from: data)
+            chat.isLoadingHistory = false
+        }
+        return chat
+    }
+}
+#endif

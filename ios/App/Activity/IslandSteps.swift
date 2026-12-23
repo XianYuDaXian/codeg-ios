@@ -8,6 +8,7 @@ extension ActivityPreview {
             let block = blocks[index]
             let label: String
             let text: String
+            var command: String?
             switch block.kind {
             case .thinking(let value):
                 label = "思考"
@@ -22,7 +23,9 @@ extension ActivityPreview {
                         text = "+\(plus) −\(minus)  \(name)"
                     } else { text = name }
                 } else {
-                    // Keep raw shell commands, arguments and command output off the Lock Screen.
+                    if tool.childSessionId == nil {
+                        command = tool.rawInput.flatMap { shellPreview($0) }
+                    }
                     label = tool.childSessionId == nil ? "命令" : "助手"
                     text = tool.rawInput.flatMap { description(in: $0) } ?? (tool.isError ? "执行失败" : "执行任务")
                 }
@@ -32,9 +35,38 @@ extension ActivityPreview {
                 text = CodegPlainText.cleanSummary(item.content, maxChars: 96)
             case .steering: continue
             }
-            if !text.isEmpty { rows.append(IslandStep(id: index, label: label, text: text)) }
+            if !text.isEmpty { rows.append(IslandStep(id: index, label: label, text: text, commandPreview: command)) }
             if rows.count == IslandStep.limit { break }
         }
         return rows.reversed()
+    }
+
+    // Only an explicit command field may supply the expanded preview, never stdout.
+    static func shellPreview(_ input: String) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
+        for source in [object, object["arguments"] as? [String: Any], object["input"] as? [String: Any]] {
+            guard let source else { continue }
+            for key in ["command", "cmd", "CommandLine", "commandLine", "command_line", "script", "argv"] {
+                let value = source[key]
+                var raw = value as? String
+                if let args = value as? [String] {
+                    if args.count == 3, ["-lc", "-c", "-command"].contains(args[1].lowercased()) {
+                        raw = args[2]
+                    } else { raw = args.joined(separator: " ") }
+                }
+                guard let line = raw?.split(whereSeparator: \.isNewline).first else { continue }
+                let command = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                guard !command.isEmpty else { continue }
+                guard command.range(of: #"(?i)private|secret|password|passwd|token|credential|cookie|authorization|bearer|api[-_]?key|access[-_]?key|://[^/\s]*@|(?:^|\s)(?:-u|-p|-H|--header|--user|--data\S*|-d)\s|\b\w+=\S|[a-z0-9_+/=-]{32,}"#, options: .regularExpression) == nil else { return nil }
+                // Leave room for all six step descriptions and the rest of ContentState.
+                var preview = ""
+                for character in command {
+                    guard preview.utf8.count + character.utf8.count <= 120 else { break }
+                    preview.append(character)
+                }
+                return preview.isEmpty ? nil : preview
+            }
+        }
+        return nil
     }
 }
