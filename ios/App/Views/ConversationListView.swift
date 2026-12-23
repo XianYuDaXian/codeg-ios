@@ -292,8 +292,57 @@ private struct ConversationTreeGuideOverlay: View {
     }
 }
 
-struct ConversationBranch<Content: View>: View {
+struct ConversationTreeRowView<Content: View>: View {
     @Environment(\.codegPalette) private var palette
+    let row: ConversationTreeRow
+    @Binding var expanded: Set<Int>
+    var metrics: ConversationTreeMetrics = .list
+    let content: (DbConversationSummary) -> Content
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if row.chevronSlotLeadingX > 0 {
+                Color.clear
+                    .frame(width: row.chevronSlotLeadingX, height: 1)
+                    .allowsHitTesting(false)
+            }
+
+            if row.showsChevron {
+                Button {
+                    if row.isExpanded {
+                        expanded.remove(row.id)
+                    } else {
+                        expanded.insert(row.id)
+                    }
+                } label: {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .frame(width: row.chevronSlotWidth, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(row.isExpanded ? "收起子会话" : "展开子会话")
+            } else {
+                Color.clear
+                    .frame(width: row.chevronSlotWidth, height: 1)
+                    .allowsHitTesting(false)
+            }
+
+            content(row.item)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .overlay(alignment: .leading) {
+            ConversationTreeGuideOverlay(
+                row: row,
+                lineWidth: metrics.guideLineWidth,
+                color: palette.borderStrong.opacity(0.65)
+            )
+        }
+    }
+}
+
+struct ConversationBranch<Content: View>: View {
     let root: DbConversationSummary
     let listing: ConversationListing
     @Binding var expanded: Set<Int>
@@ -313,46 +362,126 @@ struct ConversationBranch<Content: View>: View {
 
     var body: some View {
         ForEach(rows) { row in
-            HStack(spacing: 0) {
-                if row.chevronSlotLeadingX > 0 {
-                    Color.clear
-                        .frame(width: row.chevronSlotLeadingX, height: 1)
-                        .allowsHitTesting(false)
-                }
+            ConversationTreeRowView(
+                row: row,
+                expanded: $expanded,
+                metrics: metrics,
+                content: content
+            )
+        }
+    }
+}
 
-                if row.showsChevron {
-                    Button {
-                        if row.isExpanded {
-                            expanded.remove(row.id)
-                        } else {
-                            expanded.insert(row.id)
-                        }
-                    } label: {
-                        Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(palette.textTertiary)
-                            .frame(width: row.chevronSlotWidth, height: 34)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(row.isExpanded ? "收起子会话" : "展开子会话")
-                } else {
-                    Color.clear
-                        .frame(width: row.chevronSlotWidth, height: 1)
-                        .allowsHitTesting(false)
-                }
+enum SidebarRecentRow: Identifiable, Equatable {
+    case header(groupId: String, title: String, icon: String)
+    case conversation(groupId: String, row: ConversationTreeRow)
 
-                content(row.item)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .overlay(alignment: .leading) {
-                ConversationTreeGuideOverlay(
-                    row: row,
-                    lineWidth: metrics.guideLineWidth,
-                    color: palette.borderStrong.opacity(0.65)
-                )
+    var id: String {
+        switch self {
+        case .header(let groupId, _, _):
+            return "hdr-\(groupId)"
+        case .conversation(let groupId, let row):
+            return "row-\(groupId)-\(row.id)"
+        }
+    }
+}
+
+struct SidebarRecentLayout: Equatable {
+    let rows: [SidebarRecentRow]
+    let hiddenCount: Int
+
+    static let empty = SidebarRecentLayout(rows: [], hiddenCount: 0)
+
+    /// Builds a single flat list for SwiftUI `LazyVStack`, extracting all active
+    /// `in_progress` sessions before applying the initial recent cap so older
+    /// running sessions always surface under "进行中".
+    static func build(
+        pool: [DbConversationSummary],
+        listing: ConversationListing,
+        expanded: Set<Int>,
+        initialLimit: Int,
+        showAll: Bool,
+        isSearching: Bool,
+        metrics: ConversationTreeMetrics = .sidebar,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> SidebarRecentLayout {
+        var running: [DbConversationSummary] = []
+        var nonRunning: [DbConversationSummary] = []
+        running.reserveCapacity(4)
+        nonRunning.reserveCapacity(pool.count)
+        for conv in pool {
+            if conv.status == "in_progress" {
+                running.append(conv)
+            } else {
+                nonRunning.append(conv)
             }
         }
+
+        let limitedNonRunning: [DbConversationSummary]
+        if showAll || isSearching || nonRunning.count <= initialLimit {
+            limitedNonRunning = nonRunning
+        } else {
+            limitedNonRunning = Array(nonRunning.prefix(initialLimit))
+        }
+        let hiddenCount = max(0, nonRunning.count - limitedNonRunning.count)
+
+        var today: [DbConversationSummary] = []
+        var yesterday: [DbConversationSummary] = []
+        var week: [DbConversationSummary] = []
+        var month: [DbConversationSummary] = []
+        var earlier: [DbConversationSummary] = []
+
+        let todayStart = calendar.startOfDay(for: now)
+        let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+        let weekStart = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? yesterdayStart
+        let monthStart = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? weekStart
+
+        for conv in limitedNonRunning {
+            if let date = ChineseTime.parseDate(conv.updatedAt ?? conv.createdAt) {
+                if date >= todayStart {
+                    today.append(conv)
+                } else if date >= yesterdayStart {
+                    yesterday.append(conv)
+                } else if date >= weekStart {
+                    week.append(conv)
+                } else if date >= monthStart {
+                    month.append(conv)
+                } else {
+                    earlier.append(conv)
+                }
+            } else {
+                earlier.append(conv)
+            }
+        }
+
+        let buckets: [(id: String, title: String, icon: String, items: [DbConversationSummary])] = [
+            ("running", "进行中", "waveform.path.ecg", running),
+            ("today", "今天", "calendar", today),
+            ("yesterday", "昨天", "calendar", yesterday),
+            ("week", "近 7 天", "clock", week),
+            ("month", "近 30 天", "calendar", month),
+            ("earlier", "更早", "archivebox", earlier),
+        ]
+
+        var rows: [SidebarRecentRow] = []
+        rows.reserveCapacity((running.count + limitedNonRunning.count) + buckets.count)
+        for bucket in buckets where !bucket.items.isEmpty {
+            rows.append(.header(groupId: bucket.id, title: bucket.title, icon: bucket.icon))
+            for root in bucket.items {
+                let treeRows = ConversationTreeLayout.rows(
+                    root: root,
+                    listing: listing,
+                    expanded: expanded,
+                    hasFolderRootGuide: false,
+                    metrics: metrics
+                )
+                for treeRow in treeRows {
+                    rows.append(.conversation(groupId: bucket.id, row: treeRow))
+                }
+            }
+        }
+        return SidebarRecentLayout(rows: rows, hiddenCount: hiddenCount)
     }
 }
 
@@ -519,6 +648,10 @@ enum ChineseTime {
     static func parseDate(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         return fractional.date(from: raw) ?? internet.date(from: raw)
+    }
+
+    static func formatISO8601(_ date: Date = Date()) -> String {
+        internet.string(from: date)
     }
 
     private static func parse(_ raw: String?) -> Date? {

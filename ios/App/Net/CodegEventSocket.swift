@@ -32,7 +32,10 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     private var reconnectToken = UUID()
     private var budget = ChatRetryBudget()
     private var handshakeTimeout: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var lastReceivedAt = Date()
     var limitRetries = false
+    var enableHeartbeat = false
     private(set) var state: State = .idle
 
     init(baseURL: String, token: String) {
@@ -181,6 +184,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func deliver(_ message: URLSessionWebSocketTask.Message) {
+        lastReceivedAt = Date()
         let data: Data?
         switch message {
         case .string(let text):
@@ -206,8 +210,34 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func markOpen() {
         guard wanted, state != .open else { return }
+        lastReceivedAt = Date()
         if !limitRetries { confirmSubscription() }
         setState(.open)
+        startHeartbeatIfEnabled()
+    }
+
+    private func startHeartbeatIfEnabled() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        guard enableHeartbeat else { return }
+        let ticket = generation
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                guard !Task.isCancelled, let self, self.generation == ticket, self.state == .open else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastReceivedAt) >= 20 else { continue }
+                let sentAt = now
+                self.sendPing()
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled, self.generation == ticket, self.state == .open else { return }
+                if self.lastReceivedAt < sentAt {
+                    ClientLog.shared.record("socket", "\(ObjectIdentifier(self).hashValue) heartbeat timeout generation=\(ticket)")
+                    self.handleDrop()
+                    return
+                }
+            }
+        }
     }
 
     func confirmSubscription() {
@@ -245,6 +275,8 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         generation += 1
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         readTask?.cancel()
         readTask = nil
         task?.cancel(with: .goingAway, reason: nil)

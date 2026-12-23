@@ -7,6 +7,7 @@ final class RemoteActivityStreams {
     private var observers: [UUID: [Int: ChatSession]] = [:]
     private var lookups: [UUID: Task<Void, Never>] = [:]
     var emit: ((UUID, ActivitySignal) -> Void)?
+    var onStatusChanged: ((UUID, Int, String) -> Void)?
 
     func session(server: UUID, id: Int) -> ChatSession? { observers[server]?[id] }
 
@@ -45,6 +46,10 @@ final class RemoteActivityStreams {
                     guard let self, let observer, self.session(server: server, id: id) === observer,
                           signal.sessionId == String(id) else { return }
                     self.emit?(server, signal)
+                }
+                observer.onConversationStatusChanged = { [weak self, weak observer] cid, status in
+                    guard let self, let observer, self.session(server: server, id: id) === observer else { return }
+                    self.onStatusChanged?(server, cid, status)
                 }
                 observer.onStopped = { [weak self, weak observer] in
                     if let observer, self?.session(server: server, id: id) === observer {

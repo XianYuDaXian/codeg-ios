@@ -306,6 +306,8 @@ final class AppModel: ObservableObject {
             previousBusyPersonalBotIds.removeAll()
             personalBots = []
             ksRulesByAgent = [:]
+            lastWorkspaceSyncAt = .distantPast
+            statusGrace.removeAll()
             keepAlive.endTurn(reason: "client_reset")
             setWorkspaceSyncEnabled(workspaceSyncEnabled)
         }
@@ -315,6 +317,8 @@ final class AppModel: ObservableObject {
     private var workspaceReload: Task<Void, Never>?
     private var personalBotsReload: Task<Void, Never>?
     private var workspaceRevision = 0
+    private var lastWorkspaceSyncAt: Date = .distantPast
+    private var statusGrace = WorkspaceStatusGrace()
     private weak var activeChatSession: ChatSession?
     private var backgroundChats: [Int: ChatSession] = [:]
     private let remoteActivities = RemoteActivityStreams()
@@ -460,6 +464,9 @@ final class AppModel: ObservableObject {
         }
         remoteActivities.emit = { [weak self] server, signal in
             self?.activityUpdate(signal, origin: server)
+        }
+        remoteActivities.onStatusChanged = { [weak self] server, id, status in
+            self?.applyLocalConversationStatus(id: id, status: status, serverId: server)
         }
 
         openRelay.open = { [weak self] type, payload in
@@ -630,6 +637,7 @@ final class AppModel: ObservableObject {
         workspaceSocket = nil
         guard enabled, let client else { return }
         let socket = CodegEventSocket(baseURL: client.baseURL, token: client.token)
+        socket.enableHeartbeat = true
         workspaceSocket = socket
         socket.onFrame = { [weak self, weak socket] frame in
             guard let self, self.workspaceSocket === socket else { return }
@@ -650,6 +658,40 @@ final class AppModel: ObservableObject {
         socket.connect()
     }
 
+    func ensureWorkspaceSyncAlive() {
+        guard workspaceSyncEnabled, client != nil else { return }
+        if let socket = workspaceSocket {
+            if socket.state == .open {
+                socket.sendPing()
+            } else if socket.state != .connecting {
+                socket.connect()
+            }
+        } else {
+            setWorkspaceSyncEnabled(true)
+        }
+    }
+
+    func handleDrawerOpened() {
+        guard client != nil else { return }
+        ensureWorkspaceSyncAlive()
+        let socketOpen = workspaceSocket?.state == .open
+        if !socketOpen || Date().timeIntervalSince(lastWorkspaceSyncAt) >= 1.5 {
+            scheduleWorkspaceReload(delayMs: 0)
+        }
+    }
+
+    func applyLocalConversationStatus(id: Int, status: String, serverId: UUID? = nil) {
+        if let serverId, serverId != activeServerId { return }
+        statusGrace.record(id: id, status: status)
+        workspaceRevision += 1
+        var rows = conversationSummaries
+        guard ConversationChange.status(id, status).apply(to: &rows) else {
+            scheduleWorkspaceReload(delayMs: 120)
+            return
+        }
+        if rows != conversationSummaries { conversationSummaries = rows }
+    }
+
     private func schedulePersonalBotsReload() {
         personalBotsReload?.cancel()
         personalBotsReload = Task { [weak self] in
@@ -662,28 +704,47 @@ final class AppModel: ObservableObject {
     private func receiveWorkspaceChange(_ change: ConversationChange) {
         ClientLog.shared.record("workspace", Mirror(reflecting: change).children.first?.label ?? "reload")
         workspaceRevision += 1
+        switch change {
+        case .status(let id, _), .deleted(let id):
+            statusGrace.clear(id: id)
+        case .upsert, .activity, .reload:
+            break
+        }
         var rows = conversationSummaries
         guard change.apply(to: &rows) else {
             scheduleWorkspaceReload()
             return
         }
+        var needsFollowup = false
+        if case .upsert = change {
+            needsFollowup = statusGrace.reconcile(&rows) { [weak self] id in
+                self?.chat(for: id)?.isPrompting
+            }
+        }
         if rows != conversationSummaries { conversationSummaries = rows }
+        if needsFollowup, workspaceSyncEnabled {
+            scheduleWorkspaceReload(delayMs: 1_200)
+        }
         switch change {
         case .upsert(let row):
             if !folders.contains(where: { $0.id == row.folderId }) { scheduleWorkspaceReload() }
-            chat(for: row.id)?.syncWorkspaceStatus(id: row.id, status: row.status)
+            let effectiveStatus = rows.first(where: { $0.id == row.id })?.status ?? row.status
+            chat(for: row.id)?.syncWorkspaceStatus(id: row.id, status: effectiveStatus)
         case .deleted(let id):
             finishDeletion(id)
         case .status(let id, let status):
             chat(for: id)?.syncWorkspaceStatus(id: id, status: status)
-        default: break
+        case .activity, .reload:
+            break
         }
     }
 
-    private func scheduleWorkspaceReload() {
+    private func scheduleWorkspaceReload(delayMs: UInt64 = 250) {
         workspaceReload?.cancel()
         workspaceReload = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            }
             guard !Task.isCancelled, let self, let client = self.client else { return }
             let revision = self.workspaceRevision
             do {
@@ -706,12 +767,20 @@ final class AppModel: ObservableObject {
             if workspaceSyncEnabled { scheduleWorkspaceReload() }
             return
         }
+        lastWorkspaceSyncAt = Date()
+        var reconciled = rows
+        let needsFollowup = statusGrace.reconcile(&reconciled) { [weak self] id in
+            self?.chat(for: id)?.isPrompting
+        }
         if folders != self.folders { self.folders = folders }
-        if let id = activeChatSession?.conversationId, let row = rows.first(where: { $0.id == id }) {
+        if let id = activeChatSession?.conversationId, let row = reconciled.first(where: { $0.id == id }) {
             let changed = conversationSummaries.first(where: { $0.id == id }) != row
             activeChatSession?.syncWorkspaceStatus(id: id, status: row.status, detailChanged: changed)
         }
-        if rows != conversationSummaries { conversationSummaries = rows }
+        if reconciled != conversationSummaries { conversationSummaries = reconciled }
+        if needsFollowup, workspaceSyncEnabled {
+            scheduleWorkspaceReload(delayMs: 1_200)
+        }
     }
 
     private var refreshGeneration = 0
@@ -1292,10 +1361,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor in await self?.refresh() }
         }
         session.onConversationStatusChanged = { [weak self] id, status in
-            guard let self else { return }
-            for index in self.conversationSummaries.indices where self.conversationSummaries[index].id == id {
-                self.conversationSummaries[index].status = status
-            }
+            self?.applyLocalConversationStatus(id: id, status: status, serverId: server.id)
         }
         activity.selectActivity(serverId: server.id, sessionId: conversation.map { String($0.id) })
         session.onActivity = { [weak self, weak session] signal in
@@ -1310,6 +1376,10 @@ final class AppModel: ObservableObject {
         session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
             guard let self, let session, self.activeServerId == server.id else { return }
             self.saveTurnStartedAtMs(ms, conversationId: convId)
+            if ms == nil, let convId,
+               self.conversationSummaries.first(where: { $0.id == convId })?.status == "in_progress" {
+                self.scheduleWorkspaceReload(delayMs: 350)
+            }
             guard self.activeChatSession === session else {
                 if ms == nil, let id = session.conversationId, self.backgroundChats[id] === session {
                     self.finishBackgroundChat(session, id: id, server: server.id)

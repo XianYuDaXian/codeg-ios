@@ -55,7 +55,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let externalId: String?
     let messageCount: Int
     let createdAt: String?
-    let updatedAt: String?
+    var updatedAt: String?
     let pinnedAt: String?
     let source: String?
     let parentId: Int?

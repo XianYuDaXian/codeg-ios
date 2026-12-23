@@ -115,6 +115,10 @@ final class CodegProtocolTests: XCTestCase {
             .turnComplete(sessionId: "s1", stopReason: "end_turn")
         )
         XCTAssertEqual(
+            AcpEvent.parse(object(#"{"type":"conversation_status_changed","conversation_id":42,"status":"in_progress"}"#)),
+            .conversationStatusChanged(conversationId: 42, status: "in_progress")
+        )
+        XCTAssertEqual(
             AcpEvent.parse(object(#"{"type":"error","message":"nope","agent_type":"grok","code":null}"#)),
             .error(message: "nope", code: nil)
         )

@@ -13,6 +13,7 @@ struct SidebarDrawerView: View {
     let selectedConversationId: Int?
     let isViewingPersonalAgent: Bool
     let selectedPersonalBotId: Int?
+    let isDrawerOpen: Bool
     var onSelectConversation: (DbConversationSummary) -> Void
     var onNewChat: () -> Void
     var onNewChatMode: () -> Void
@@ -54,8 +55,7 @@ struct SidebarDrawerView: View {
     @State private var cachedByFolder: [Int: [DbConversationSummary]] = [:]
     @State private var cachedPinned: [DbConversationSummary] = []
     @State private var cachedChats: [DbConversationSummary] = []
-    @State private var cachedRecentGroups: [RecentGroup] = []
-    @State private var cachedRecentTotal = 0
+    @State private var cachedRecentLayout = SidebarRecentLayout.empty
 
     private let recentInitialLimit = 10
 
@@ -103,6 +103,10 @@ struct SidebarDrawerView: View {
         .onChange(of: remoteSearchResults) { _, _ in rebuildCache() }
         .onChange(of: recentFilter) { _, _ in rebuildCache() }
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
+        .onChange(of: expandedConversations) { _, _ in rebuildCache() }
+        .onChange(of: isDrawerOpen) { _, open in
+            if open { rebuildCache() }
+        }
         .onChange(of: model.conversationSummaries) { _, _ in rebuildCache() }
         .onChange(of: model.folders) { _, _ in rebuildCache() }
         .alert("删除会话？", isPresented: Binding(
@@ -452,21 +456,29 @@ struct SidebarDrawerView: View {
                     // 3. 最近 (Recent)
                     Section {
                         if recentExpanded {
-                            if cachedRecentGroups.isEmpty {
+                            if cachedRecentLayout.rows.isEmpty {
                                 Text(query.isEmpty ? "还没有最近会话" : "没有匹配的会话")
                                     .font(CodegTheme.caption)
                                     .foregroundStyle(palette.textTertiary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 12)
                             } else {
-                                ForEach(cachedRecentGroups, id: \.id) { group in
-                                    recentSubheader(group)
-                                    ForEach(group.items) { conv in
-                                        conversationBranch(conv)
+                                ForEach(cachedRecentLayout.rows) { entry in
+                                    switch entry {
+                                    case .header(_, let title, let icon):
+                                        recentSubheader(title: title, icon: icon)
+                                    case .conversation(_, let treeRow):
+                                        ConversationTreeRowView(
+                                            row: treeRow,
+                                            expanded: $expandedConversations,
+                                            metrics: .sidebar
+                                        ) { item in
+                                            conversationRow(item, showFolderHint: false, byCreation: false)
+                                        }
                                     }
                                 }
-                                if !showAllRecent && query.isEmpty && cachedRecentTotal > recentInitialLimit {
-                                    let hiddenCount = cachedRecentTotal - recentInitialLimit
+                                if !showAllRecent && query.isEmpty && cachedRecentLayout.hiddenCount > 0 {
+                                    let hiddenCount = cachedRecentLayout.hiddenCount
                                     Button {
                                         showAllRecent = true
                                     } label: {
@@ -614,12 +626,12 @@ struct SidebarDrawerView: View {
         .background(palette.drawerBackground)
     }
 
-    private func recentSubheader(_ group: RecentGroup) -> some View {
+    private func recentSubheader(title: String, icon: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: group.icon)
+            Image(systemName: icon)
                 .font(.system(size: 11.5))
                 .foregroundStyle(palette.textTertiary)
-            Text(group.title)
+            Text(title)
                 .font(CodegTheme.caption)
                 .foregroundStyle(palette.textTertiary)
             Spacer()
@@ -859,6 +871,7 @@ struct SidebarDrawerView: View {
                             .controlSize(.mini)
                             .tint(palette.warning)
                             .scaleEffect(0.85)
+                            .id("running-\(conversation.id)")
                     } else if isError {
                         Image(systemName: "xmark.circle")
                             .font(.system(size: 13))
@@ -1209,13 +1222,6 @@ struct SidebarDrawerView: View {
 
     // MARK: - Cache & Grouping
 
-    private struct RecentGroup {
-        let id: String
-        let title: String
-        let icon: String
-        let items: [DbConversationSummary]
-    }
-
     private func rebuildCache() {
         var folderMap: [Int: String] = [:]
         var chatIds: Set<Int> = []
@@ -1253,7 +1259,7 @@ struct SidebarDrawerView: View {
             }
         }
 
-        // Build Recent section (respecting recentFilter)
+        // Build Recent section (respecting recentFilter) as a flat list for LazyVStack
         let recentPool = listing.recent.filter { conv in
             guard isChat(conv) || folderMap[conv.folderId] != nil else { return false }
             switch recentFilter {
@@ -1262,69 +1268,15 @@ struct SidebarDrawerView: View {
             case .folders: return !isChat(conv)
             }
         }
-        cachedRecentTotal = recentPool.count
-
-        let limitedRecent: [DbConversationSummary]
-        if showAllRecent || !needle.isEmpty || recentPool.count <= recentInitialLimit {
-            limitedRecent = recentPool
-        } else {
-            limitedRecent = Array(recentPool.prefix(recentInitialLimit))
-        }
-
-        var running: [DbConversationSummary] = []
-        var today: [DbConversationSummary] = []
-        var yesterday: [DbConversationSummary] = []
-        var week: [DbConversationSummary] = []
-        var month: [DbConversationSummary] = []
-        var earlier: [DbConversationSummary] = []
-
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
-        let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
-        let weekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? yesterdayStart
-        let monthStart = cal.date(byAdding: .day, value: -29, to: todayStart) ?? weekStart
-        for conv in limitedRecent {
-            if conv.status == "in_progress" {
-                running.append(conv)
-                continue
-            }
-            if let date = ChineseTime.parseDate(conv.updatedAt ?? conv.createdAt) {
-                if date >= todayStart {
-                    today.append(conv)
-                } else if date >= yesterdayStart {
-                    yesterday.append(conv)
-                } else if date >= weekStart {
-                    week.append(conv)
-                } else if date >= monthStart {
-                    month.append(conv)
-                } else {
-                    earlier.append(conv)
-                }
-            } else {
-                earlier.append(conv)
-            }
-        }
-
-        var groups: [RecentGroup] = []
-        if !running.isEmpty {
-            groups.append(RecentGroup(id: "running", title: "进行中", icon: "waveform.path.ecg", items: running))
-        }
-        if !today.isEmpty {
-            groups.append(RecentGroup(id: "today", title: "今天", icon: "calendar", items: today))
-        }
-        if !yesterday.isEmpty {
-            groups.append(RecentGroup(id: "yesterday", title: "昨天", icon: "calendar", items: yesterday))
-        }
-        if !week.isEmpty {
-            groups.append(RecentGroup(id: "week", title: "近 7 天", icon: "clock", items: week))
-        }
-        if !month.isEmpty {
-            groups.append(RecentGroup(id: "month", title: "近 30 天", icon: "calendar", items: month))
-        }
-        if !earlier.isEmpty {
-            groups.append(RecentGroup(id: "earlier", title: "更早", icon: "archivebox", items: earlier))
-        }
-        cachedRecentGroups = groups
+        cachedRecentLayout = SidebarRecentLayout.build(
+            pool: recentPool,
+            listing: listing,
+            expanded: expandedConversations,
+            initialLimit: recentInitialLimit,
+            showAll: showAllRecent,
+            isSearching: !needle.isEmpty,
+            metrics: .sidebar
+        )
     }
 
     private func scheduleContentSearch(_ rawQuery: String) {

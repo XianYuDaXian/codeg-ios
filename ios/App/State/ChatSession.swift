@@ -700,6 +700,9 @@ final class ChatSession: ObservableObject {
         let sendingEpoch = turnEpoch
         turnStartedAtMs = startMs
         onTurnStartedChanged?(conversationId, startMs)
+        if let id = conversationId {
+            onConversationStatusChanged?(id, "in_progress")
+        }
         errorMessage = nil
 
         var announced = false
@@ -716,6 +719,9 @@ final class ChatSession: ObservableObject {
             optimisticUserText = nil
             turnStartedAtMs = nil
             onTurnStartedChanged?(conversationId, nil)
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "cancelled")
+            }
         }
 
         do {
@@ -736,6 +742,7 @@ final class ChatSession: ObservableObject {
                             title = shown.isEmpty ? folderName : String(shown.prefix(36))
                         }
                         onTurnStartedChanged?(conversationId, startMs)
+                        onConversationStatusChanged?(newId, "in_progress")
                         onConversationChanged?()
                     } else {
                         let created = try await client.createChatConversation(agentType: agentType)
@@ -746,6 +753,7 @@ final class ChatSession: ObservableObject {
                         workingDir = folderPath
                         if title == nil { title = created.folder.name }
                         onTurnStartedChanged?(conversationId, startMs)
+                        onConversationStatusChanged?(created.conversationId, "in_progress")
                         onConversationChanged?()
                     }
                 }
@@ -1686,6 +1694,7 @@ final class ChatSession: ObservableObject {
         if socket != nil { return }
         let created = CodegEventSocket(baseURL: client.baseURL, token: client.token)
         created.limitRetries = true
+        created.enableHeartbeat = true
         created.onState = { [weak self] state in
             self?.socketStateChanged(state)
         }
@@ -1861,6 +1870,9 @@ final class ChatSession: ObservableObject {
                 turnEpoch &+= 1
             }
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "in_progress")
+            }
             if let perm = pendingPermission {
                 let allowOpt = perm.options.first(where: { !isRejectOption($0.kind) })?.optionId
                 let denyOpt = perm.options.first(where: { isRejectOption($0.kind) })?.optionId
@@ -1930,12 +1942,16 @@ final class ChatSession: ObservableObject {
         let message = "连接失败，已重试 3 次，请重新连接"
         phase = .failed(message)
         errorMessage = message
-        if turnStartedAtMs != nil {
+        let hadTurn = turnStartedAtMs != nil
+        if hadTurn {
             emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
         }
         isPrompting = false
         turnStartedAtMs = nil
         onTurnStartedChanged?(conversationId, nil)
+        if hadTurn, let id = conversationId {
+            onConversationStatusChanged?(id, "cancelled")
+        }
         finalizeRunningInlineSubagents(status: "cancelled")
     }
 
@@ -2109,7 +2125,7 @@ final class ChatSession: ObservableObject {
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)
             if let id = conversationId {
-                onConversationStatusChanged?(id, stopReason == "cancelled" ? "cancelled" : (stopReason == "end_turn" ? "completed" : "error"))
+                onConversationStatusChanged?(id, stopReason == "end_turn" ? "pending_review" : "cancelled")
             }
             let state: String
             let label: String
@@ -2165,6 +2181,8 @@ final class ChatSession: ObservableObject {
                 onConversationChanged?()
                 Task { [weak self] in await self?.loadMessageChecks() }
             }
+        case .conversationStatusChanged(let cid, let status):
+            onConversationStatusChanged?(cid, status)
         case .feedbackSubmitted(let item):
             if item.isVisible {
                 var resolved = item
@@ -2203,6 +2221,9 @@ final class ChatSession: ObservableObject {
             if !imgs.isEmpty {
                 pendingUserImages = imgs
             }
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "in_progress")
+            }
         case .error(let message, let code):
             let endedCompaction = isCompacting
             if endedCompaction { isPrompting = false }
@@ -2220,16 +2241,25 @@ final class ChatSession: ObservableObject {
             if status == "prompting" {
                 if !isPrompting { promptSuggestion = nil; completedSummary = nil }
                 isPrompting = true
+                if let id = conversationId {
+                    onConversationStatusChanged?(id, "in_progress")
+                }
                 emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
             } else if status == "error" {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接出错", summaryText: errorMessage ?? "连接已中断", forceRefresh: true)
                 if turnStartedAtMs != nil {
                     turnStartedAtMs = nil
                     onTurnStartedChanged?(conversationId, nil)
+                    if let id = conversationId {
+                        onConversationStatusChanged?(id, "cancelled")
+                    }
                 }
             } else if endedCompaction || status == "closed", turnStartedAtMs != nil {
                 turnStartedAtMs = nil
                 onTurnStartedChanged?(conversationId, nil)
+                if status == "closed", let id = conversationId {
+                    onConversationStatusChanged?(id, "cancelled")
+                }
             }
         case .planUpdate(let entries):
             replacePlan(entries)

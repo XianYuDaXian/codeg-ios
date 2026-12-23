@@ -24,6 +24,7 @@ enum AcpEvent: Equatable {
     case turnComplete(sessionId: String?, stopReason: String?)
     case sessionStarted(sessionId: String)
     case conversationLinked(conversationId: Int, folderId: Int?)
+    case conversationStatusChanged(conversationId: Int, status: String)
     case userMessage(PendingUserMessage)
     case feedbackSubmitted(LiveFeedbackBubble)
     case feedbackConsumed([String])
@@ -111,6 +112,12 @@ enum AcpEvent: Equatable {
                 conversationId: CodegJSONRead.int(raw["conversation_id"]) ?? 0,
                 folderId: CodegJSONRead.int(raw["folder_id"])
             )
+        case "conversation_status_changed":
+            guard let cid = CodegJSONRead.int(raw["conversation_id"]),
+                  let status = CodegJSONRead.string(raw["status"]), !status.isEmpty else {
+                return .unknown(type)
+            }
+            return .conversationStatusChanged(conversationId: cid, status: status)
         case "feedback_submitted":
             guard let item = LiveFeedbackBubble(raw: CodegJSONRead.object(raw["item"])) else { return .unknown(type) }
             return .feedbackSubmitted(item)

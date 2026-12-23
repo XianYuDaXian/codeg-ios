@@ -77,6 +77,7 @@ struct RootView: View {
                     selectedConversationId: isViewingPersonalAgent ? nil : (activeRoute.conversationId ?? model.openChatID),
                     isViewingPersonalAgent: isViewingPersonalAgent,
                     selectedPersonalBotId: activePersonalBotId,
+                    isDrawerOpen: drawerOpen,
                     onSelectConversation: { conv in
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
@@ -345,8 +346,13 @@ struct RootView: View {
                     model.setWorkspaceSyncEnabled(true)
                     model.refreshInbox()
                     Task { await model.refresh() }
+                } else {
+                    model.ensureWorkspaceSyncAlive()
                 }
             }
+        }
+        .onChange(of: drawerOpen) { _, open in
+            if open { model.handleDrawerOpened() }
         }
         .sheet(item: $sheet, onDismiss: {
             if configureAfterFolder {
