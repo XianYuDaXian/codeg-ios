@@ -82,10 +82,14 @@ enum ActivityPreview {
         return current?.activityState != state || current?.pendingRequestId != request
     }
 
-    static func shouldExpand(state: String, newTurn: Bool, newCommand: Bool, elapsed: TimeInterval) -> Bool {
-        guard state == CodegActivityState.running else { return false }
-        return newTurn || (newCommand && elapsed >= 12) || elapsed >= 30
+    static func shouldAlertFinal(_ frame: CodegActivityAttributes.ContentState,
+                                 current: CodegActivityAttributes.ContentState?) -> Bool {
+        guard frame.activityState == CodegActivityState.completed,
+              !frame.summaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let current, current.activityState == frame.activityState, current.turnId == frame.turnId else { return true }
+        return current.summaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
     static func command(in blocks: [LiveBlock]) -> String? {
         for block in blocks.reversed() {
             guard case .toolCall(let tool) = block.kind,

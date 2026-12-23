@@ -135,7 +135,6 @@ final class ActivityCoordinator {
     private var lastPhase: [String: ActivityRefreshPhase] = [:]
     private var pendingSummaries: [String: ActivityUpdate] = [:]
     private var summaryTasks: [String: Task<Void, Never>] = [:]
-    private var lastExpansion: [String: Date] = [:]
     private var visibleSessionId: String?
     private var focus = ActivityFocus()
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
@@ -177,7 +176,6 @@ final class ActivityCoordinator {
             pendingSummaries[key] = nil
             lastSummaryPushAt[key] = nil
             lastPhase[key] = nil
-            lastExpansion[key] = nil
             deliveries.removeValue(forKey: key)?.cancel()
             submitted[key] = nil
             if let old = activities.removeValue(forKey: key) {
@@ -225,7 +223,6 @@ final class ActivityCoordinator {
         deferredEndTasks.removeAll()
         for task in observation.values { task.cancel() }
         observation.removeAll()
-        lastExpansion.removeAll()
         for delivery in deliveries.values { delivery.cancel() }
         deliveries.removeAll()
         submitted.removeAll()
@@ -311,7 +308,6 @@ final class ActivityCoordinator {
         notificationIds.removeAll()
         lastSummaryPushAt.removeAll()
         lastPhase.removeAll()
-        lastExpansion.removeAll()
         for task in summaryTasks.values { task.cancel() }
         summaryTasks.removeAll()
         pendingSummaries.removeAll()
@@ -473,7 +469,6 @@ final class ActivityCoordinator {
         let stateChanged = previous?.turnId != update.turnId
             || previous?.state != update.state
             || previous?.pendingRequestId != update.pendingRequestId
-        let now = Date()
         // ActivityKit's observed state may still be one or more updates behind the stream.
         let current = submitted[key] ?? activities[key]?.content.state
         if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
@@ -565,21 +560,18 @@ final class ActivityCoordinator {
 
         var deliveredViaLiveActivity = false
         if isLiveActivityEnabled {
-            let elapsed = now.timeIntervalSince(lastExpansion[key] ?? .distantPast)
-            let progressAlert = focus.accepts(key) && source == .live && !locked && !isAppForeground &&
-                ActivityPreview.shouldExpand(state: enriched.state, newTurn: enriched.newTurn || previous?.state != enriched.state,
-                                             newCommand: enriched.commandDescription != nil && current?.commandDescription != enriched.commandDescription,
-                                             elapsed: elapsed)
+            let finalAnswer = source == .live && focus.accepts(key) &&
+                ActivityPreview.shouldAlertFinal(content.state, current: current)
             // The foreground banner and the activity have separate delivery histories.
             let needsAction = ActivityPreview.shouldAlertInteraction(state: enriched.state,
                 request: enriched.pendingRequestId, current: current)
             if enriched.state == CodegActivityState.waiting {
                 ClientLog.shared.record("activity", "interaction revision=\(enriched.updatedAt) alert=\(needsAction) actions=\(content.state.actions.count) foreground=\(isAppForeground) locked=\(locked) existing=\(activities[key] != nil)")
             }
-            let alertConfig = progressAlert || needsAction ? Self.alertConfiguration(for: enriched, locked: locked) : nil
-            if alertConfig != nil { lastExpansion[key] = now }
+            let alertConfig = finalAnswer || needsAction ? Self.alertConfiguration(for: enriched, locked: locked) : nil
 
             if CodegActivityState.isTerminal(enriched.state) {
+                ClientLog.shared.record("activity", "terminal revision=\(enriched.updatedAt) alert=\(finalAnswer) existing=\(activities[key] != nil)")
                 if let delivery = deliveries[key] {
                     submitted[key] = content.state
                     await delivery.submit(content, alert: alertConfig)
@@ -693,7 +685,7 @@ final class ActivityCoordinator {
 
     private static func alertConfiguration(for update: ActivityUpdate, locked: Bool) -> AlertConfiguration {
         if locked {
-            return AlertConfiguration(title: "Codeg", body: "有新的交互请求，请解锁查看", sound: .default)
+            return AlertConfiguration(title: "Codeg", body: update.state == CodegActivityState.waiting ? "有新的交互请求，请解锁查看" : "回复已完成，请解锁查看", sound: .default)
         }
         let titlePart = update.sessionTitle.isEmpty || update.sessionTitle == "Codeg" ? "" : " · \(update.sessionTitle)"
         let title = "Codeg\(titlePart)"
