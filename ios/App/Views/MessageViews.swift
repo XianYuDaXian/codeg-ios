@@ -2418,6 +2418,7 @@ struct ImageGalleryLightbox: View {
     let titles: [String]
     let initialIndex: Int
     var onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)?
+    var onDeleteImageAt: ((Int) -> Void)?
     var onClose: () -> Void
 
     @State private var currentIndex: Int
@@ -2429,6 +2430,7 @@ struct ImageGalleryLightbox: View {
         titles: [String],
         initialIndex: Int = 0,
         onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)? = nil,
+        onDeleteImageAt: ((Int) -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.images = images
@@ -2436,6 +2438,7 @@ struct ImageGalleryLightbox: View {
         let clamped = images.isEmpty ? 0 : max(0, min(initialIndex, images.count - 1))
         self.initialIndex = clamped
         self.onEditImageAt = onEditImageAt
+        self.onDeleteImageAt = onDeleteImageAt
         self.onClose = onClose
         self._currentIndex = State(initialValue: clamped)
         self._activeImages = State(initialValue: images)
@@ -2447,7 +2450,7 @@ struct ImageGalleryLightbox: View {
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, image in
-                    ZoomableImageScrollView(image: image)
+                    ZoomableImageScrollView(image: image, onDragDismiss: onDeleteImageAt == nil ? nil : onClose)
                         .ignoresSafeArea()
                         .tag(idx)
                 }
@@ -2483,6 +2486,15 @@ struct ImageGalleryLightbox: View {
 
                     Spacer()
 
+                    if let onDeleteImageAt, activeImages.indices.contains(currentIndex) {
+                        Button { onDeleteImageAt(currentIndex) } label: {
+                            Image(systemName: "trash").font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.white).frame(width: 40, height: 40)
+                                .background(.white.opacity(0.16), in: Circle())
+                        }
+                        .accessibilityLabel("移除当前图片")
+                        .accessibilityIdentifier("draft.deletePhoto")
+                    }
                     if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
                         Button {
                             showEditor = true

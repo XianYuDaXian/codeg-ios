@@ -84,17 +84,8 @@ struct ComposerBar: View {
             }
 
             if !attachments.isEmpty && !layout.hideAttachments {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(attachments) { item in
-                            if layout.compactAttachments {
-                                compactAttachmentPill(item)
-                            } else {
-                                attachmentCard(item)
-                            }
-                        }
-                    }
-                    .padding(.top, layout.compactAttachments ? 0 : 2)
+                DraftAttachmentStrip(items: $attachments, compact: layout.compactAttachments) { item in
+                    if layout.compactAttachments { compactAttachmentPill(item) } else { attachmentCard(item) }
                 }
             }
 
@@ -477,33 +468,8 @@ struct ComposerBar: View {
                 dispatchBuiltInCommandPayload(payload)
             }
         }
-        .fullScreenCover(item: $previewAttachment) { item in
-            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
-                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
-                return (att, img)
-            }
-            if !imageItems.isEmpty {
-                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
-                ImageGalleryLightbox(
-                    images: imageItems.map(\.image),
-                    titles: imageItems.map(\.attachment.name),
-                    initialIndex: startIdx,
-                    onEditImageAt: { idx, editedImage in
-                        guard imageItems.indices.contains(idx) else { return }
-                        replaceEditedAttachment(imageItems[idx].attachment, with: editedImage)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            } else if let data = item.previewData, let img = UIImage(data: data) {
-                ImageAttachmentLightbox(
-                    image: img,
-                    title: item.name,
-                    onEditImage: { editedImage in
-                        replaceEditedAttachment(item, with: editedImage)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            }
+        .fullScreenCover(item: $previewAttachment) { _ in
+            DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEditedAttachment)
         }
     }
 
@@ -1167,9 +1133,8 @@ struct ComposerBar: View {
             defer { uploadCount -= 1 }
             if let uploaded = await model.uploadAttachment(data: data, fileName: newName, mimeType: "image/jpeg") {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
-                    attachments[idx] = uploaded
-                } else {
-                    attachments.append(uploaded)
+                    attachments[idx] = PromptAttachment(id: original.id, name: uploaded.name,
+                        mimeType: uploaded.mimeType, path: uploaded.path, isImage: uploaded.isImage, previewData: uploaded.previewData)
                 }
             }
         }
@@ -1223,6 +1188,17 @@ struct ComposerBar: View {
             text = restored.text
             quotedText = restored.quotedText
             attachments = restored.attachments
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-testAttachments") {
+                let image = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 240)).image { ctx in
+                    UIColor.systemOrange.setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 180, height: 240))
+                }
+                attachments = (1...12).map { PromptAttachment(name: "image-\($0).jpg", mimeType: "image/jpeg",
+                    path: "fixture-\($0)", isImage: true, previewData: image.jpegData(compressionQuality: 0.8)) }
+                attachments.insert(PromptAttachment(name: "notes.txt", mimeType: "text/plain", path: "notes", isImage: false), at: 1)
+            }
+            #endif
         }
     }
 

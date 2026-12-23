@@ -6,6 +6,7 @@ import UIKit
 
 struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
+    var onDragDismiss: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -43,11 +44,16 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
+        if onDragDismiss != nil {
+            scrollView.alwaysBounceVertical = true
+            scrollView.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.drag(_:)))
+        }
 
         return scrollView
     }
 
     func updateUIView(_ uiView: UIScrollView, context: Context) {
+        context.coordinator.dismiss = onDragDismiss
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             uiView.setZoomScale(1.0, animated: false)
@@ -57,6 +63,16 @@ struct ZoomableImageScrollView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
         weak var scrollView: UIScrollView?
+        var dismiss: (() -> Void)?
+        private var singleFinger = false
+
+        @objc func drag(_ pan: UIPanGestureRecognizer) {
+            if pan.state == .began { singleFinger = pan.numberOfTouches == 1 }
+            if pan.numberOfTouches > 1 || scrollView?.isZooming == true { singleFinger = false }
+            guard singleFinger, pan.state == .ended else { return }
+            let delta = pan.translation(in: scrollView?.window)
+            if abs(delta.y) > 84 && abs(delta.y) > 1.4 * abs(delta.x) { dismiss?() }
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             imageView
@@ -637,6 +653,74 @@ extension UIImage {
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+
+struct DraftAttachmentStrip<Chip: View>: View {
+    @Binding var items: [PromptAttachment]
+    var compact = false
+    @ViewBuilder var chip: (PromptAttachment) -> Chip
+    @Environment(\.codegPalette) private var palette
+    @State private var confirmClear = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 8) {
+                    ForEach(items) { item in chip(item).fixedSize(horizontal: true, vertical: false) }
+                }
+                .padding(.vertical, compact ? 1 : 4)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("draft.strip")
+            Divider().frame(height: compact ? 20 : 32)
+            Button { confirmClear = true } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 40, height: compact ? 32 : 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清空全部附件")
+            .accessibilityIdentifier("draft.clear")
+            .alert("清空全部 \(items.count) 个附件？", isPresented: $confirmClear) {
+                Button("取消", role: .cancel) {}
+                Button("清空附件", role: .destructive) { items.removeAll() }
+            } message: { Text("仅从当前输入框移除，原文件会保留。") }
+        }
+    }
+}
+
+struct DraftPhotoPreview: View {
+    @Binding var items: [PromptAttachment]
+    @Binding var selection: PromptAttachment?
+    let edit: (PromptAttachment, UIImage) -> Void
+    // Freeze the page-to-ID mapping while uploads finish or the draft changes.
+    @State private var pages: [(item: PromptAttachment, image: UIImage)] = []
+
+    var body: some View {
+        Group {
+            if !pages.isEmpty {
+                ImageGalleryLightbox(images: pages.map(\.image), titles: pages.map(\.item.name),
+                    initialIndex: pages.firstIndex { $0.item.id == selection?.id } ?? 0,
+                    onEditImageAt: { index, image in edit(pages[index].item, image) },
+                    onDeleteImageAt: { index in
+                        let id = pages[index].item.id
+                        items.removeAll { $0.id == id }
+                        selection = nil
+                    }, onClose: { selection = nil })
+            } else {
+                Color.black.ignoresSafeArea().onAppear {
+                    pages = items.compactMap { item in
+                        guard item.isImage, let data = item.previewData, let image = UIImage(data: data) else { return nil }
+                        return (item, image)
+                    }
+                    if !pages.contains(where: { $0.item.id == selection?.id }) { selection = nil }
+                }
+            }
         }
     }
 }

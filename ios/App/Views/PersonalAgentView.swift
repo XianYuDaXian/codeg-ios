@@ -2612,13 +2612,7 @@ private struct PersonalAgentComposerBar: View {
                 }
 
                 if !attachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attachments) { item in
-                                attachmentChip(item)
-                            }
-                        }
-                    }
+                    DraftAttachmentStrip(items: $attachments) { item in attachmentChip(item) }
                 }
 
                 PasteableTextView(
@@ -2798,33 +2792,8 @@ private struct PersonalAgentComposerBar: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             importFiles(result)
         }
-        .fullScreenCover(item: $previewAttachment) { item in
-            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
-                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
-                return (att, img)
-            }
-            if !imageItems.isEmpty {
-                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
-                ImageGalleryLightbox(
-                    images: imageItems.map(\.image),
-                    titles: imageItems.map(\.attachment.name),
-                    initialIndex: startIdx,
-                    onEditImageAt: { idx, edited in
-                        guard imageItems.indices.contains(idx) else { return }
-                        replaceEdited(imageItems[idx].attachment, with: edited)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            } else if let data = item.previewData, let img = UIImage(data: data) {
-                ImageAttachmentLightbox(
-                    image: img,
-                    title: item.name,
-                    onEditImage: { edited in
-                        replaceEdited(item, with: edited)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            }
+        .fullScreenCover(item: $previewAttachment) { _ in
+            DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEdited)
         }
     }
 
@@ -3068,7 +3037,8 @@ private struct PersonalAgentComposerBar: View {
             defer { uploadCount -= 1 }
             if let uploaded = await model.uploadAttachment(data: data, fileName: "edited-\(original.name).jpg", mimeType: "image/jpeg") {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
-                    attachments[idx] = uploaded
+                    attachments[idx] = PromptAttachment(id: original.id, name: uploaded.name,
+                        mimeType: uploaded.mimeType, path: uploaded.path, isImage: uploaded.isImage, previewData: uploaded.previewData)
                 }
             }
         }
