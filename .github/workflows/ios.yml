@@ -28,7 +28,7 @@ concurrency:
 jobs:
   unsigned-ipa:
     name: Unsigned iOS IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
