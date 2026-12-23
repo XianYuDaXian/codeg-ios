@@ -30,6 +30,34 @@ final class ActivityDeliveryTests: XCTestCase {
         XCTAssertEqual(sends.count, 2)
     }
 
+    func testDelayedAcknowledgementUnblocksLatestEvenAfterIntermediateFrames() async {
+        var observed = frame(0).state
+        var sends: [Double] = []
+        let delivery = ActivityDelivery(category: "test", read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+        }
+        await delivery.submit(frame(1), alert: nil)
+        await delivery.submit(frame(2), alert: nil)
+        observed = frame(1).state
+        await delivery.submit(frame(3), alert: nil)
+        XCTAssertEqual(sends, [1001, 1003])
+        delivery.cancel()
+    }
+
+    func testNewProgressDoesNotWaitForLongQuietRetry() async throws {
+        let observed = frame(0).state
+        var sends: [Double] = []
+        let delivery = ActivityDelivery(category: "test", delays: [0.02, 10], read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+        }
+        await delivery.submit(frame(1), alert: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        await delivery.submit(frame(2), alert: nil)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(sends, [1001, 1001, 1002])
+        delivery.cancel()
+    }
+
     func testRetryConfirmsQuietFrameAndNeverRepeatsAlert() async throws {
         var observed = frame(0).state
         var alerts: [Bool] = []

@@ -13,6 +13,8 @@ final class ActivityDelivery {
     private var pending: Frame?
     private var pendingAlert: AlertConfiguration?
     private var retry: Task<Void, Never>?
+    private var retryAt: TimeInterval = 0
+    private var lastSent: State?
     private var failures = 0
     private var sending = false
     private var cancelled = false
@@ -43,9 +45,14 @@ final class ActivityDelivery {
             old?.startedAt != next.startedAt || old?.activityState != next.activityState
         pending = frame
         pendingAlert = alert
-        if urgent || old == read() { failures = 0 }
+        // A late acknowledgement belongs to the sent frame, even if pending has moved on.
+        let observed = read()
+        if urgent || (lastSent != nil && observed == lastSent) { failures = 0 }
         if !urgent, retry != nil, failures > 0 {
-            ClientLog.shared.record(category, "coalesced revision=\(Int64(next.updatedAt))")
+            let remaining = retryAt - ProcessInfo.processInfo.systemUptime
+            // Only quiet retries may back off for tens of seconds. Never postpone a scheduled flush.
+            if let interval = delays.first, remaining > interval { scheduleRetry(after: interval) }
+            ClientLog.shared.record(category, "coalesced revision=\(Int64(next.updatedAt)) observed=\(Int64(observed?.updatedAt ?? 0)) waitMs=\(Int(max(0, retryAt - ProcessInfo.processInfo.systemUptime) * 1000))")
             return
         }
         await flush(reason: "submit")
@@ -66,6 +73,7 @@ final class ActivityDelivery {
     private func clear() {
         retry?.cancel()
         retry = nil
+        lastSent = nil
         pending = nil
         pendingAlert = nil
         failures = 0
@@ -87,22 +95,30 @@ final class ActivityDelivery {
             pendingAlert = nil
             let background = UIApplication.shared.applicationState == .background
             ClientLog.shared.record(category, "\(reason) revision=\(Int64(expected.updatedAt)) bytes=\((try? JSONEncoder().encode(expected).count) ?? 0) alert=\(alert != nil) background=\(background) attempt=\(failures + 1)")
+            lastSent = expected
+            let start = ProcessInfo.processInfo.systemUptime
             await send(frame, alert)
             guard !cancelled, pending?.state == expected else { continue }
             guard let actual = read() else { clear(); return }
-            ClientLog.shared.record(category, "returned revision=\(Int64(actual.updatedAt)) matches=\(actual == expected)")
+            ClientLog.shared.record(category, "returned ms=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) expected=\(Int64(expected.updatedAt)) revision=\(Int64(actual.updatedAt)) matches=\(actual == expected)")
             if actual == expected || actual.updatedAt > expected.updatedAt { clear(); return }
             // Keep the last unconfirmed frame even after the bounded retry budget runs out.
             guard failures < delays.count else { return }
             let delay = delays[failures]
             failures += 1
-            retry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, let self else { return }
-                self.retry = nil
-                await self.flush(reason: "retry")
-            }
+            scheduleRetry(after: delay)
             return
+        }
+    }
+
+    private func scheduleRetry(after delay: TimeInterval) {
+        retry?.cancel()
+        retryAt = ProcessInfo.processInfo.systemUptime + delay
+        retry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.retry = nil
+            await self.flush(reason: "retry")
         }
     }
 }

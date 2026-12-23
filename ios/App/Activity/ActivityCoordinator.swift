@@ -356,6 +356,7 @@ final class ActivityCoordinator {
         let elapsed = ProcessInfo.processInfo.systemUptime - (lastSummaryPushAt[key] ?? 0)
         let delay = update.phase.delay(after: lastPhase[key], elapsed: elapsed, newTurn: update.newTurn)
         if delay > 0 && !update.forceRefresh {
+            ClientLog.shared.record("activity", "defer revision=\(update.updatedAt) ms=\(Int(delay * 1000))")
             pendingSummaries[key] = update
             if summaryTasks[key] == nil {
                 summaryTasks[key] = Task { @MainActor [weak self] in
@@ -377,7 +378,11 @@ final class ActivityCoordinator {
         lastSummaryPushAt[key] = ProcessInfo.processInfo.systemUptime
         lastPhase[key] = update.phase
         activityLog.info("Queued state=\(update.state, privacy: .public) revision=\(update.updatedAt) command=\(update.commandDescription != nil)")
-        enqueue { [weak self] in await self?.apply(update, source: .live) }
+        let queuedAt = ProcessInfo.processInfo.systemUptime
+        enqueue { [weak self] in
+            ClientLog.shared.record("activity", "apply revision=\(update.updatedAt) queueMs=\(Int((ProcessInfo.processInfo.systemUptime - queuedAt) * 1000))")
+            await self?.apply(update, source: .live)
+        }
     }
 
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
