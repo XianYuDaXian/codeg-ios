@@ -24,7 +24,7 @@ enum ActivityNotificationRouter {
         let isTerminal = CodegActivityState.isTerminal(state)
         guard isWaiting || isTerminal else { return .none }
         if isAppForeground && !isDeviceLocked {
-            // Foreground (including currently viewed chat): always use in-app banner, never system notification.
+            // The caller suppresses banners for the visible server/session pair.
             return .inAppBanner
         }
         return liveActivityEnabled ? .none : .systemNotification
@@ -123,19 +123,22 @@ final class ActivityCoordinator {
     private var known: [String: KnownActivity] = [:]
     private var deduplicator = ActivityNotificationDeduplicator()
     private var notificationIds: [String: String] = [:]
-    private var credentials: ServerCredentials?
+    private var servers: [String: ServerCredentials] = [:]
+    private var inventory: [String: Set<String>] = [:]
+    private var polling: Task<Void, Never>?
+    private var requests: [String: Task<Void, Never>] = [:]
+    var onInventory: ((UUID, Set<Int>) -> Void)?
     private var observers: [NSObjectProtocol] = []
     private var chain: Task<Void, Never>?
     private var chainToken: UInt64 = 0
     private var generation = 0
-    private var syncing = false
     private var askedNotificationAuth = false
     private let activityLog = Logger(subsystem: "app.codeg.mobile", category: "LiveActivity")
     private var lastSummaryPushAt: [String: TimeInterval] = [:]
     private var lastPhase: [String: ActivityRefreshPhase] = [:]
     private var pendingSummaries: [String: ActivityUpdate] = [:]
     private var summaryTasks: [String: Task<Void, Never>] = [:]
-    private var visibleSessionId: String?
+    private var visibleKey: String?
     private var focus = ActivityFocus()
     private var deferredEndTasks: [String: Task<Void, Never>] = [:]
     private var observation: [String: Task<Void, Never>] = [:]
@@ -161,8 +164,7 @@ final class ActivityCoordinator {
 
     var onTurnClock: ((String, String, Int64) -> Void)?
     var onActiveCountChanged: ((Int) -> Void)?
-    var onForegroundBanner: ((_ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool, _ isWaiting: Bool) -> Void)?
-    var onEnrichActivity: ((_ sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)?)?
+    var onForegroundBanner: ((_ serverId: String, _ sessionId: String, _ title: String, _ subtitle: String, _ isError: Bool, _ isWaiting: Bool) -> Void)?
 
     func retainChat(serverId: UUID, id: Int) {
         focus.retain(Self.activityKey(serverId: serverId.uuidString, sessionId: String(id)))
@@ -178,7 +180,7 @@ final class ActivityCoordinator {
         let target = sessionId.map { Self.activityKey(serverId: serverId.uuidString, sessionId: $0) }
         guard focus.select(target) else { return }
         for key in Array(activities.keys) where !focus.accepts(key) {
-            if deferredEndTasks[key] == nil { retire(key) }
+            if deferredEndTasks[key] == nil && !isDiscovered(key) { retire(key) }
         }
         notifyActiveCount()
     }
@@ -197,9 +199,12 @@ final class ActivityCoordinator {
         }
     }
 
-    func setVisibleSessionId(_ sessionId: String?) {
-        visibleSessionId = sessionId
-        relay.visibleSessionId = sessionId
+    func setVisibleSessionId(_ sessionId: String?, serverId: UUID? = nil) {
+        visibleKey = serverId.flatMap { id in sessionId.map { Self.activityKey(serverId: id.uuidString, sessionId: $0) } }
+    }
+
+    private func isDiscovered(_ key: String) -> Bool {
+        inventory.values.contains { $0.contains(key) }
     }
 
     init(emit: @escaping NativeEmit, session: URLSession? = nil, defaults: UserDefaults = .standard) {
@@ -288,9 +293,7 @@ final class ActivityCoordinator {
             guard let update = ActivityUpdate(payload: payload) else { return }
             submitLive(update)
         case "activity.configure":
-            guard let next = ServerCredentials(payload: payload) else { return }
-            credentials = next
-            Task { [weak self] in await self?.syncFromServer() }
+            configureServers([payload])
         case "activity.sync":
             Task { [weak self] in await self?.syncFromServer() }
         case "activity.suspend":
@@ -313,7 +316,13 @@ final class ActivityCoordinator {
         chainToken &+= 1
         chain?.cancel()
         chain = nil
-        credentials = nil
+        polling?.cancel()
+        polling = nil
+        for task in requests.values { task.cancel() }
+        requests.removeAll()
+        servers.removeAll()
+        inventory.removeAll()
+        visibleKey = nil
         known.removeAll()
         deduplicator.reset()
         focus = ActivityFocus()
@@ -461,7 +470,7 @@ final class ActivityCoordinator {
         let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
         let previous = known[key]
         let isWaitingOrTerminal = update.state == CodegActivityState.waiting || CodegActivityState.isTerminal(update.state)
-        if !focus.accepts(key), !isWaitingOrTerminal {
+        if !focus.accepts(key), !isDiscovered(key), !isWaitingOrTerminal {
             ClientLog.shared.record("activity", "skip unfocused")
             return
         }
@@ -472,7 +481,9 @@ final class ActivityCoordinator {
             submitted[key] = nil
             ClientLog.shared.record("activity", "detached expired instance")
         }
-        if source == .reconcile, let previous, update.updatedAt < previous.updatedAt {
+        if source == .reconcile, let previous, (update.updatedAt < previous.updatedAt ||
+            (previous.state == update.state && previous.serverTurnId == update.turnId &&
+             (activities[key] != nil || !isLiveActivityEnabled || CodegActivityState.isTerminal(update.state)))) {
             return
         }
         if update.state == CodegActivityState.running {
@@ -491,21 +502,12 @@ final class ActivityCoordinator {
         }
 
         var resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
-        var resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
-        var resolvedConnId = (update.connectionId?.isEmpty == false) ? update.connectionId : previous?.connectionId
+        let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
+        let resolvedConnId = (update.connectionId?.isEmpty == false) ? update.connectionId : previous?.connectionId
 
-        if source == .reconcile, (resolvedTitle.isEmpty || resolvedTitle == "Codeg" || resolvedAgent.isEmpty || resolvedConnId == nil),
-           let enricher = onEnrichActivity,
-           let extra = await enricher(update.sessionId) {
-            if (resolvedTitle.isEmpty || resolvedTitle == "Codeg"), let t = extra.title, !t.isEmpty {
-                resolvedTitle = t
-            }
-            if resolvedAgent.isEmpty, let a = extra.agentName, !a.isEmpty {
-                resolvedAgent = a
-            }
-            if resolvedConnId == nil, let c = extra.connectionId, !c.isEmpty {
-                resolvedConnId = c
-            }
+        let serverName = servers[Self.serverKey(update.serverId)]?.name ?? ""
+        if servers.count > 1 && !serverName.isEmpty && !resolvedTitle.hasPrefix(serverName + " · ") {
+            resolvedTitle = serverName + " · " + resolvedTitle
         }
 
         let activeStart = previous.flatMap { CodegActivityState.isTerminal($0.state) ? nil : $0.startedAt }
@@ -607,7 +609,7 @@ final class ActivityCoordinator {
                 await delivery.submit(content, alert: alertConfig)
                 deliveredViaLiveActivity = true
                 guard generation == gen else { return }
-            } else if (focus.accepts(key) || (needsAction && source == .live)), ActivityAuthorizationInfo().areActivitiesEnabled {
+            } else if (focus.accepts(key) || isDiscovered(key) || (needsAction && source == .live)), ActivityAuthorizationInfo().areActivitiesEnabled {
                 let attributes = CodegActivityAttributes(
                     sessionId: enriched.sessionId,
                     serverId: enriched.serverId
@@ -667,12 +669,13 @@ final class ActivityCoordinator {
         case .none:
             return
         case .inAppBanner:
+            guard key != visibleKey else { return }
             let bannerTitle = enriched.sessionTitle.isEmpty || enriched.sessionTitle == "Codeg"
                 ? (enriched.agentName.isEmpty ? "Codeg" : enriched.agentName)
                 : enriched.sessionTitle
             let bannerBody = Self.alertBody(for: enriched, maxChars: 90)
             onForegroundBanner?(
-                enriched.sessionId,
+                enriched.serverId, enriched.sessionId,
                 bannerTitle,
                 bannerBody,
                 enriched.state == CodegActivityState.failed,
@@ -739,11 +742,46 @@ final class ActivityCoordinator {
         }
     }
 
+    func configureServers(_ payloads: [[String: Any]]) {
+        var next: [String: ServerCredentials] = [:]
+        for payload in payloads {
+            guard let server = ServerCredentials(payload: payload) else { continue }
+            next[Self.serverKey(server.serverId)] = server
+        }
+        for (id, server) in servers where next[id] != server {
+            requests.removeValue(forKey: id)?.cancel()
+            inventory[id] = nil
+            if let uuid = UUID(uuidString: id) { onInventory?(uuid, []) }
+            for key in Set(known.keys).union(activities.keys) where key.hasPrefix(id + "|") {
+                known[key] = nil
+                retire(key)
+            }
+        }
+        servers = next
+        notifyActiveCount()
+        polling?.cancel()
+        guard !servers.isEmpty else { return }
+        polling = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                await self?.syncFromServer()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
     private func syncFromServer() async {
-        guard let credentials, !syncing else { return }
+        // Give each server an independent in-flight slot so an offline host cannot block its peers.
+        for (id, server) in servers where requests[id] == nil {
+            requests[id] = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                await self?.fetchIndex(server)
+                if !Task.isCancelled { self?.requests[id] = nil }
+            }
+        }
+    }
+
+    private func fetchIndex(_ credentials: ServerCredentials) async {
         guard let url = Self.activitiesURL(base: credentials.baseURL) else { return }
-        syncing = true
-        defer { syncing = false }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 8
@@ -760,22 +798,33 @@ final class ActivityCoordinator {
             return
         }
         enqueue { [weak self] in
-            guard let self, self.credentials?.serverId == credentials.serverId else { return }
+            guard let self, self.servers[Self.serverKey(credentials.serverId)] == credentials else { return }
             await self.reconcile(rows: rows, credentials: credentials, gen: gen)
         }
     }
 
     private func reconcile(rows: [Any], credentials: ServerCredentials, gen: Int) async {
         let serverKey = Self.serverKey(credentials.serverId)
-        var seen = Set<String>()
-        for row in rows {
-            guard var payload = row as? [String: Any] else { continue }
+        let updates = rows.compactMap { row -> ActivityUpdate? in
+            guard var payload = row as? [String: Any] else { return nil }
             payload["serverId"] = credentials.serverId
-            guard let update = ActivityUpdate(payload: payload) else { continue }
+            guard var update = ActivityUpdate(payload: payload) else { return nil }
             let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
-            seen.insert(key)
+            if update.sessionTitle.isEmpty && known[key] == nil { update.sessionTitle = "会话 " + update.sessionId }
+            if update.phaseLabel.isEmpty { update.phaseLabel = CodegActivityState.title(for: update.state) }
+            return update
+        }
+        let live = updates.filter { !CodegActivityState.isTerminal($0.state) }
+        let seen = Set(updates.map { Self.activityKey(serverId: $0.serverId, sessionId: $0.sessionId) })
+        inventory[serverKey] = Set(live.map { Self.activityKey(serverId: $0.serverId, sessionId: $0.sessionId) })
+        if let id = UUID(uuidString: serverKey) {
+            onInventory?(id, Set(live.compactMap { Int($0.sessionId) }))
+        }
+        for update in updates {
+            guard generation == gen, servers[serverKey] == credentials else { return }
+            let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
+            if CodegActivityState.isTerminal(update.state), known[key] == nil { continue }
             await apply(update, source: .reconcile)
-            guard generation == gen else { return }
         }
         let staleKeys = activities.keys.filter { key in
             key.hasPrefix(serverKey + "|") && !seen.contains(key)
@@ -1025,7 +1074,8 @@ private struct ActivityUpdate {
     }
 }
 
-private struct ServerCredentials {
+private struct ServerCredentials: Equatable {
+    var name: String
     var baseURL: URL
     var token: String
     var serverId: String
@@ -1046,6 +1096,7 @@ private struct ServerCredentials {
             let serverId = payload["serverId"] as? String,
             UUID(uuidString: serverId) != nil
         else { return nil }
+        self.name = payload["name"] as? String ?? ""
         self.baseURL = baseURL
         self.token = trimmed
         self.serverId = serverId
@@ -1055,7 +1106,6 @@ private struct ServerCredentials {
 final class ActivityNotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ActivityNotificationRelay()
     var onOpen: (@MainActor (URL) -> Void)?
-    @MainActor var visibleSessionId: String?
     @MainActor private var queued: URL?
     @MainActor private var ready = false
 

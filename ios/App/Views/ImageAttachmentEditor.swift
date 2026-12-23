@@ -6,7 +6,7 @@ import UIKit
 
 struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
-    var onDragDismiss: (() -> Void)? = nil
+    var onDragDismiss: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -44,10 +44,8 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
-        if onDragDismiss != nil {
-            scrollView.alwaysBounceVertical = true
-            scrollView.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.drag(_:)))
-        }
+        scrollView.alwaysBounceVertical = true
+        scrollView.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.drag(_:)))
 
         return scrollView
     }
@@ -117,7 +115,7 @@ struct ImageAttachmentLightbox: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            ZoomableImageScrollView(image: activeImage)
+            ZoomableImageScrollView(image: activeImage, onDragDismiss: onClose)
                 .ignoresSafeArea()
 
             VStack {
@@ -160,7 +158,7 @@ struct ImageAttachmentLightbox: View {
 
                 Spacer()
 
-                Text("双指捏合或双击缩放")
+                Text("双指捏合或双击缩放 · 上下拖动退出")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.5))
                     .padding(.bottom, 16)
@@ -657,6 +655,22 @@ extension UIImage {
     }
 }
 
+
+struct PreviewablePhoto<Thumbnail: View>: View {
+    let image: UIImage
+    let title: String
+    @ViewBuilder var thumbnail: () -> Thumbnail
+    @State private var open = false
+
+    var body: some View {
+        Button { open = true } label: { thumbnail() }
+            .buttonStyle(.plain)
+            .accessibilityLabel("预览图片 \(title)")
+            .fullScreenCover(isPresented: $open) {
+                ImageAttachmentLightbox(image: image, title: title, onClose: { open = false })
+            }
+    }
+}
 
 struct DraftAttachmentStrip<Chip: View>: View {
     @Binding var items: [PromptAttachment]

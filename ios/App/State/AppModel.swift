@@ -317,6 +317,7 @@ final class AppModel: ObservableObject {
     private var workspaceRevision = 0
     private weak var activeChatSession: ChatSession?
     private var backgroundChats: [Int: ChatSession] = [:]
+    private let remoteActivities = RemoteActivityStreams()
 
     private func chat(for id: Int) -> ChatSession? {
         activeChatSession?.conversationId == id ? activeChatSession : backgroundChats[id]
@@ -435,8 +436,9 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.keepAlive.setActivityCount(count)
         }
-        activity.onForegroundBanner = { [weak self] sessionId, title, subtitle, isError, isWaiting in
+        activity.onForegroundBanner = { [weak self] serverId, sessionId, title, subtitle, isError, isWaiting in
             self?.presentForegroundToast(
+                serverId: serverId,
                 sessionId: sessionId,
                 title: title,
                 subtitle: subtitle,
@@ -451,9 +453,13 @@ final class AppModel: ObservableObject {
                 chat.synchronizeClock(start)
             }
         }
-        activity.onEnrichActivity = { [weak self] sessionId in
-            guard let self else { return nil }
-            return await self.enrichActivityMetadata(sessionId: sessionId)
+        activity.onInventory = { [weak self] server, ids in
+            guard let self else { return }
+            let desired = ids.filter { server != self.activeServerId || self.chat(for: $0) == nil }
+            self.remoteActivities.sync(server: server, ids: desired, client: self.clientForServer(server.uuidString))
+        }
+        remoteActivities.emit = { [weak self] server, signal in
+            self?.activityUpdate(signal, origin: server)
         }
 
         openRelay.open = { [weak self] type, payload in
@@ -547,8 +553,9 @@ final class AppModel: ObservableObject {
     }
 
     private func islandSession(_ server: String, _ id: String, _ connection: String) -> ChatSession? {
-        guard let uuid = UUID(uuidString: server), uuid == activeServerId, let cid = Int(id), cid > 0,
-              let session = chat(for: cid), let current = session.connectionId,
+        guard let uuid = UUID(uuidString: server), let cid = Int(id), cid > 0 else { return nil }
+        let local = uuid == activeServerId ? chat(for: cid) : nil
+        guard let session = local ?? remoteActivities.session(server: uuid, id: cid), let current = session.connectionId,
               !current.isEmpty, connection == current || connection == id else { return nil }
         return session
     }
@@ -588,6 +595,10 @@ final class AppModel: ObservableObject {
     func select(_ id: UUID) {
         guard store.server(id) != nil else { return }
         let previous = activeServerId
+        if previous != id {
+            dismissForegroundToast()
+            activity.setVisibleSessionId(nil)
+        }
         store.previousId = previous
         store.activeId = id
         store.update(id) { $0.lastUsedAt = Date() }
@@ -1010,6 +1021,7 @@ final class AppModel: ObservableObject {
     }
 
     func presentForegroundToast(
+        serverId: String,
         sessionId: String,
         title: String,
         subtitle: String,
@@ -1018,6 +1030,7 @@ final class AppModel: ObservableObject {
     ) {
         foregroundToastDismissTask?.cancel()
         foregroundToast = ForegroundCompletionToast(
+            serverId: serverId,
             sessionId: sessionId,
             title: title,
             subtitle: subtitle,
@@ -1118,8 +1131,10 @@ final class AppModel: ObservableObject {
                 memory: .empty
             )
         }
+        remoteActivities.remove(server: server.id)
         store.upsert(server)
         store.setToken(token, for: server.id)
+        configureActivityServers()
         servers = store.servers
         syncServerDirectoryForShare()
         let shouldSelect = activeServerId == nil || activeServerId == server.id || store.servers.count == 1
@@ -1132,7 +1147,9 @@ final class AppModel: ObservableObject {
     func removeServer(_ id: UUID) {
         let removingActive = activeServerId == id
         let fallback = store.displayOrder().first { $0.id != id }?.id
+        remoteActivities.remove(server: id)
         store.remove(id)
+        configureActivityServers()
         servers = store.servers
         syncServerDirectoryForShare()
         guard removingActive else { return }
@@ -1232,6 +1249,7 @@ final class AppModel: ObservableObject {
             return nil
         }
         leaveChat(activeChatSession)
+        if let id = conversation?.id { remoteActivities.detach(server: server.id, id: id) }
         let session: ChatSession
         if let id = conversation?.id, let retained = backgroundChats.removeValue(forKey: id) {
             activity.releaseChat(serverId: server.id, id: id, end: false)
@@ -1359,6 +1377,8 @@ final class AppModel: ObservableObject {
         }
         // Parse full CodegActivityLink FIRST (includes `serverId`, `turnId`, `action=voice|compose`)
         if let target = CodegActivityLink.parse(url) {
+            guard let server = UUID(uuidString: target.serverId), store.server(server) != nil else { return }
+            if server != activeServerId { select(server) }
             if target.sessionId.hasPrefix("pa:") {
                 let rawBot = String(target.sessionId.dropFirst(3))
                 let botNum = Int(rawBot) ?? 0
@@ -1393,11 +1413,6 @@ final class AppModel: ObservableObject {
             if let action = target.action, !action.isEmpty {
                 pendingComposerAction = action
                 pendingComposerActionNonce = UUID()
-            }
-            if let serverId = UUID(uuidString: target.serverId),
-               activeServerId != serverId,
-               store.server(serverId) != nil {
-                select(serverId)
             }
             return
         }
@@ -1463,7 +1478,7 @@ final class AppModel: ObservableObject {
     }
 
     func setVisibleConversationId(_ id: Int?) {
-        activity.setVisibleSessionId(id.map(String.init))
+        setVisibleActivity(id.map(String.init))
     }
 
     func setVisiblePersonalBotId(_ botId: Int?) {
@@ -1471,7 +1486,13 @@ final class AppModel: ObservableObject {
         let primary = id <= 0 || personalBots.first(where: { $0.id == id })?.isPrimary == true
         let sessionId = primary ? "pa:0" : "pa:\(id)"
         if let activeServerId { activity.selectActivity(serverId: activeServerId, sessionId: sessionId) }
-        activity.setVisibleSessionId(sessionId)
+        setVisibleActivity(sessionId)
+    }
+
+    private func setVisibleActivity(_ sessionId: String?) {
+        activity.setVisibleSessionId(sessionId, serverId: activeServerId)
+        if let toast = foregroundToast, UUID(uuidString: toast.serverId) == activeServerId,
+           toast.sessionId == sessionId { dismissForegroundToast() }
     }
 
     // MARK: - Active Turn Start & Last Viewed Window Persistence
@@ -1573,45 +1594,6 @@ final class AppModel: ObservableObject {
         }
         await refresh()
         return conversationSummaries.first(where: { $0.id == id })
-    }
-
-    /// Enriches reconciled `/api/ios/activities` entries with real session title, agent badge (`Grok`/`Codex`/`AGY`), and live `connectionId`.
-    private func enrichActivityMetadata(sessionId: String) async -> (title: String?, agentName: String?, connectionId: String?)? {
-        if sessionId.hasPrefix("pa:") {
-            let num = Int(sessionId.dropFirst(3)) ?? 0
-            let bot = num > 0
-                ? personalBots.first(where: { $0.id == num })
-                : (personalBots.first(where: \.isPrimary) ?? personalBots.first)
-            return (bot?.displayName ?? "个人助手", "个人助手", sessionId)
-        }
-        var matched: DbConversationSummary?
-        if let cid = Int(sessionId), cid > 0 {
-            matched = conversationSummaries.first(where: { $0.id == cid })
-            if matched == nil {
-                matched = await resolveConversationSummary(id: cid)
-            }
-        } else {
-            matched = conversationSummaries.first(where: { $0.externalId == sessionId })
-        }
-        let title = matched?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let agentName: String? = matched.map { conv in
-            agents.first(where: { $0.agentType == conv.agentType })?.name ?? conv.agentType
-        }
-        var liveConnId: String? = nil
-        if let active = activeChatSession,
-           let matchedId = matched?.id,
-           active.conversationId == matchedId,
-           let cid = active.connectionId, !cid.isEmpty {
-            liveConnId = cid
-        } else if let matched, let client {
-            liveConnId = try? await client.findConnectionForConversation(
-                conversationId: matched.id, agentType: matched.agentType, sessionId: matched.externalId)
-        }
-        return (
-            (title?.isEmpty == false) ? title : nil,
-            agentName,
-            liveConnId
-        )
     }
 
     func refreshInbox() {
@@ -1728,7 +1710,15 @@ final class AppModel: ObservableObject {
 
     // MARK: - Internal Helpers
 
+    private func configureActivityServers() {
+        activity.configureServers(store.servers.compactMap { server -> [String: Any]? in
+            guard let token = store.token(for: server.id), !token.isEmpty else { return nil }
+            return ["serverId": server.id.uuidString, "baseURL": server.baseURL, "token": token, "name": server.name]
+        })
+    }
+
     private func configureForActiveServer() {
+        configureActivityServers()
         refreshGeneration += 1
         guard let server = activeServer, let token = store.token(for: server.id), !token.isEmpty else {
             client = nil
@@ -1753,15 +1743,7 @@ final class AppModel: ObservableObject {
             voiceUI.speakingTurnId = nil
             voiceUI.speechTranscript = ""
         }
-        activity.handle(
-            "activity.configure",
-            id: UUID().uuidString,
-            payload: [
-                "serverId": server.id.uuidString,
-                "baseURL": server.baseURL,
-                "token": token,
-            ]
-        )
+
     }
 
     private func syncServerDirectoryForShare() {
@@ -1778,9 +1760,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func activityUpdate(_ signal: ActivitySignal) {
+    private func activityUpdate(_ signal: ActivitySignal, origin: UUID? = nil) {
         ClientLog.shared.record("activity", "event state=\(signal.state) chars=\(signal.summaryText.count) command=\(signal.commandDescription != nil)")
-        guard let server = activeServer else { return }
+        guard let id = origin ?? activeServerId, let server = store.server(id) else { return }
         guard CodegActivityLink.isSessionToken(signal.sessionId), CodegActivityLink.isSessionToken(signal.turnId) else {
             return
         }

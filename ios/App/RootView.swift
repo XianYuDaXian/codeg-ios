@@ -164,7 +164,7 @@ struct RootView: View {
                     toast: toast,
                     onTap: {
                         model.dismissForegroundToast()
-                        openSessionFromToast(toast.sessionId)
+                        model.queueOpen(sessionId: toast.sessionId, serverId: toast.serverId)
                     },
                     onDismiss: {
                         model.dismissForegroundToast()
@@ -496,9 +496,6 @@ struct RootView: View {
         return true
     }
 
-    private func openSessionFromToast(_ sessionId: String) {
-        model.queueOpen(sessionId: sessionId, serverId: model.activeServerId?.uuidString)
-    }
 
     @discardableResult
     private func openPending() -> Bool {
@@ -861,6 +858,7 @@ struct BannerBar: View {
 // MARK: - Foreground In-App Bottom Completion Banner (Web/Desktop Toast Parity)
 
 struct ForegroundCompletionToast: Identifiable, Equatable {
+    let serverId: String
     let id = UUID()
     let sessionId: String
     let title: String

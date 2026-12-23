@@ -942,20 +942,7 @@ struct JsonRenderSpecView: View {
         let alt = resolvedString(el.props["alt"], scope: scope) ?? "图片"
         return Group {
             if let url = URL(string: src), url.scheme == "http" || url.scheme == "https" {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    default:
-                        HStack(spacing: 6) {
-                            Image(systemName: "photo").foregroundStyle(palette.textTertiary)
-                            Text(alt).font(CodegTheme.caption).foregroundStyle(palette.textSecondary)
-                        }
-                        .padding(10)
-                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
+                RenderPhoto(url: url, title: alt)
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "photo").foregroundStyle(palette.textTertiary)
@@ -1672,5 +1659,34 @@ enum MarkdownSpecSegment: Identifiable {
         }
         flushBuffer()
         return segments
+    }
+}
+
+
+private struct RenderPhoto: View {
+    let url: URL
+    let title: String
+    @State private var image: UIImage?
+    @Environment(\.codegPalette) private var palette
+
+    var body: some View {
+        Group {
+            if let image {
+                PreviewablePhoto(image: image, title: title) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            } else {
+                Label(title, systemImage: "photo").font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary).padding(10)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .task(id: url) {
+            image = nil
+            if let (data, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled {
+                image = UIImage(data: data)
+            }
+        }
     }
 }

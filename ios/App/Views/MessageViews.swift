@@ -2450,7 +2450,7 @@ struct ImageGalleryLightbox: View {
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, image in
-                    ZoomableImageScrollView(image: image, onDragDismiss: onDeleteImageAt == nil ? nil : onClose)
+                    ZoomableImageScrollView(image: image, onDragDismiss: onClose)
                         .ignoresSafeArea()
                         .tag(idx)
                 }

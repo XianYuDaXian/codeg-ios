@@ -1653,6 +1653,16 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private var activityObserver = false
+
+    // Subscribe only to an existing owner. A passive activity must never start a turn or create a connection.
+    func observeActivity(connection: String) {
+        activityObserver = true
+        stopped = false
+        connectionIdValue = connection
+        openSocket()
+    }
+
     private func resumeSocket() {
         if socket == nil {
             phase = .connecting
@@ -1695,6 +1705,7 @@ final class ChatSession: ObservableObject {
             phase = .connecting
             errorMessage = nil
         case .exhausted:
+            if activityObserver { stop(); return }
             reportDisconnect()
         case .connecting, .idle, .closed:
             phase = .connecting
@@ -1944,6 +1955,7 @@ final class ChatSession: ObservableObject {
     private func handleDetached(_ reason: String?) {
         switch reason {
         case "connection_gone":
+            if activityObserver { stop(); return }
             socket?.detach(subscriptionId: subscriptionId)
             socket?.disconnect()
             socket = nil
@@ -2120,6 +2132,7 @@ final class ChatSession: ObservableObject {
             )
             turnStartedAtMs = nil
             onTurnStartedChanged?(conversationId, nil)
+            if activityObserver && !finalSummary.isEmpty { return }
             Task { [weak self] in
                 await self?.loadHistory()
                 if let self, !self.stopped, self.turnEpoch == endingEpoch, !self.isPrompting,

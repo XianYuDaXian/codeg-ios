@@ -2287,11 +2287,12 @@ private struct QueuedFollowupStrip: View {
                     if let firstImg = item.attachments.first(where: { $0.isImage }),
                        let data = firstImg.previewData,
                        let uiImg = UIImage(data: data) {
-                        Image(uiImage: uiImg)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 28, height: 28)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        PreviewablePhoto(image: uiImg, title: firstImg.name) {
+                            Image(uiImage: uiImg)
+                                .resizable().scaledToFill()
+                                .frame(width: 28, height: 28)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
                     } else if !item.attachments.isEmpty {
                         Image(systemName: "paperclip")
                             .font(.system(size: 12))
