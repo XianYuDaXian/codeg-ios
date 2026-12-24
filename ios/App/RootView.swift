@@ -78,7 +78,6 @@ struct RootView: View {
                     selectedConversationId: isViewingPersonalAgent ? nil : (activeRoute.conversationId ?? model.openChatID),
                     isViewingPersonalAgent: isViewingPersonalAgent,
                     selectedPersonalBotId: activePersonalBotId,
-                    isDrawerOpen: drawerOpen,
                     onSelectConversation: { conv in
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
@@ -155,9 +154,7 @@ struct RootView: View {
                     onOpenLiveOverview: {
                         model.overviewBoard.visible = true
                         model.overviewBoard.sync(model.liveSessions, model: model)
-                        withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
-                            showLiveOverview = true
-                        }
+                        showLiveOverview = true
                     },
                     onOpenSettings: {
                         setDrawer(false)
@@ -167,21 +164,25 @@ struct RootView: View {
             }
         )
         .background(palette.background.ignoresSafeArea())
-        .overlay {
-            if showLiveOverview {
-                LiveOverviewView(
-                    voiceUI: model.voiceUI,
-                    board: model.overviewBoard,
-                    onClose: {
-                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.88)) {
-                            showLiveOverview = false
-                        }
-                    }
-                )
-                .transition(.move(edge: .bottom))
-                .onDisappear { model.overviewBoard.visible = false }
-                .zIndex(85)
-            }
+        .fullScreenCover(isPresented: $showLiveOverview, onDismiss: {
+            model.overviewBoard.visible = false
+        }) {
+            LiveOverviewView(
+                voiceUI: model.voiceUI,
+                board: model.overviewBoard,
+                onClose: { showLiveOverview = false },
+                onNewChat: {
+                    showLiveOverview = false
+                    setDrawer(false)
+                    startNewDraftChat()
+                },
+                onOpenPersonalAgent: { bot in
+                    showLiveOverview = false
+                    setDrawer(false)
+                    activePersonalBotId = bot
+                    isViewingPersonalAgent = true
+                }
+            )
         }
         .overlay(alignment: .bottom) {
             if let toast = model.foregroundToast {

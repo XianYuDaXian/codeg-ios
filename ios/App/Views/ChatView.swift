@@ -13,7 +13,9 @@ struct ChatView: View {
     var onOpenPersonalAgent: (_ botId: Int?) -> Void = { _ in }
     var onOpenConversation: (_ conversationId: Int) -> Void = { _ in }
 
+    var overviewItem: LiveActivitySnapshot? = nil
     @State private var session: ChatSession?
+    @State private var retainedRoute: ChatRoute?
     @State private var missing = false
     @State private var unavailable = false
     @State private var booting = false
@@ -53,12 +55,18 @@ struct ChatView: View {
             auxController.bridge = auxBridge
         }
         .onChange(of: model.pendingOpenAuxOverview) { _, shouldOpen in
-            guard shouldOpen else { return }
+            guard overviewItem == nil, shouldOpen else { return }
             model.pendingOpenAuxOverview = false
             auxController.open(tab: .overview)
         }
         .task(id: route) {
             auxController.bridge = auxBridge
+            if let item = overviewItem {
+                await loadOverview(item)
+                return
+            }
+            if retainedRoute == route, session != nil { retainedRoute = nil; return }
+            retainedRoute = nil
             model.leaveChat(session)
             session = nil
             missing = false
@@ -76,13 +84,17 @@ struct ChatView: View {
             Task { await ensureSession() }
         }
         .onChange(of: model.activeServerId) { _, _ in
+            guard overviewItem == nil else { return }
             model.leaveChat(session)
             session = nil
             Task { await ensureSession() }
         }
         .onDisappear {
             auxController.close()
-            model.leaveChat(session)
+            if overviewItem != nil {
+                if let session { model.closeOverviewChat(session) }
+            } else if model.overviewBoard.visible { retainedRoute = route }
+            else { model.leaveChat(session) }
         }
         .sheet(isPresented: $showModelConfig) {
             ModelConfigSheet(
@@ -113,14 +125,14 @@ struct ChatView: View {
     private var topNavBar: some View {
         HStack(spacing: 8) {
             Button(action: onOpenDrawer) {
-                Image(systemName: "line.3.horizontal")
+                Image(systemName: overviewItem == nil ? "line.3.horizontal" : "xmark")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(palette.text)
                     .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("打开侧栏")
+            .accessibilityLabel(overviewItem == nil ? "打开侧栏" : "关闭会话，返回全览")
 
             Spacer(minLength: 4)
 
@@ -199,10 +211,16 @@ struct ChatView: View {
                 },
                 onOpenPersonalAgent: onOpenPersonalAgent,
                 onOpenConversation: onOpenConversation,
-                scrollTargetTurnId: $scrollTargetTurnId
+                scrollTargetTurnId: $scrollTargetTurnId,
+                isOverview: overviewItem != nil
             )
             .modifier(GrokChildHost(session: session))
             .id(ObjectIdentifier(session))
+        } else if let item = overviewItem, unavailable {
+            VStack {
+                Text("暂时无法打开会话")
+                Button("重试") { Task { await loadOverview(item) } }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if unavailable {
             ContentUnavailableView(
                 "尚未连接服务器",
@@ -253,8 +271,19 @@ struct ChatView: View {
         return opt.currentDisplayLabel
     }
 
+    private func loadOverview(_ item: LiveActivitySnapshot) async {
+        unavailable = false
+        do {
+            let chat = try await model.openOverviewChat(item)
+            guard !Task.isCancelled else { model.closeOverviewChat(chat); return }
+            session = chat
+            if chat.connectionId == nil { await chat.start() }
+            else if chat.turns.isEmpty && !chat.isLoadingHistory { await chat.loadHistory() }
+        } catch { if !Task.isCancelled { unavailable = true } }
+    }
+
     private func ensureSession() async {
-        guard session == nil, !booting else { return }
+        guard overviewItem == nil, session == nil, !booting else { return }
         if model.activeServer == nil || !model.hasToken {
             unavailable = true
             return
@@ -842,7 +871,6 @@ final class ChatScrollController: NSObject, ObservableObject {
                   self.activeWriter == .initialSnap else { return }
             defer { self.initialLayoutQueued = false }
             guard let sv = self.scrollView else { return }
-            sv.layoutIfNeeded()
             guard self.activeWriter == .initialSnap, self.operationGeneration == generation else { return }
             guard !self.isUserInteracting else { self.activeWriter = .none; return }
             guard sv.bounds.height > 0, sv.bounds.width > 0, sv.contentSize.height > 0 else {
@@ -952,10 +980,13 @@ final class ChatScrollController: NSObject, ObservableObject {
         }
         let remaining = distanceFromBottom(sv)
         let fraction = 1 - exp(-max(0.001, link.targetTimestamp - link.timestamp) * 22)
-        let y = remaining <= 1 ? maxOffset(sv) : sv.contentOffset.y + remaining * CGFloat(fraction)
+        // The first resolved Markdown layout can grow by many screens. Snap once on
+        // the display tick instead of animating through all the intermediate rows.
+        let snap = remaining <= 1 || remaining > sv.bounds.height
+        let y = snap ? maxOffset(sv) : sv.contentOffset.y + remaining * CGFloat(fraction)
         applyOffset(y, in: sv, writer: .autoFollow, event: "stream_tick")
         publishNear(true)
-        if remaining <= 1 { stopSmoothScrollLink() }
+        if snap { stopSmoothScrollLink() }
     }
 
     func stepSmoothScroll(at timestamp: CFTimeInterval) {
@@ -1390,6 +1421,7 @@ struct ChatContent: View {
     var onOpenPersonalAgent: (_ botId: Int?) -> Void
     var onOpenConversation: (_ conversationId: Int) -> Void
     @Binding var scrollTargetTurnId: String?
+    var isOverview = false
 
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
@@ -1491,9 +1523,6 @@ struct ChatContent: View {
                                                 historyCount: historyCount,
                                                 checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
                                         .equatable()
-                                        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                                            scrollController.trace("history size=\(size.width.rounded())x\(size.height.rounded()) turns=\(session.turns.count)", sampled: false)
-                                        }
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
                                         VStack(alignment: .trailing, spacing: 8) {
                                             if session.pendingUserImages.count > 1 {
@@ -1698,7 +1727,7 @@ struct ChatContent: View {
                         .onAppear {
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                            if let cid = session.conversationId {
+                            if !isOverview, let cid = session.conversationId {
                                 model.setVisibleConversationId(cid)
                             }
                             scrollController.trace("appear turns=\(session.turns.count) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
@@ -1713,7 +1742,7 @@ struct ChatContent: View {
                         .onChange(of: session.conversationId) { _, nextId in
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                            if let nextId {
+                            if !isOverview, let nextId {
                                 model.setVisibleConversationId(nextId)
                             }
                         }
@@ -2519,7 +2548,7 @@ private struct HistoryRows: View, Equatable {
     }
 
     var body: some View {
-        let recent = visibleTurns.suffix(HistoryWindow.initial)
+        let recent = visibleTurns.suffix(2)
         let earlier = visibleTurns.dropLast(recent.count)
         // Never virtualize the bottom anchor's neighbors: their async placeholders can
         // grow by several screens while iOS 17 is resolving the bottom inset.

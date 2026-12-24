@@ -242,7 +242,7 @@ final class ChatSession: ObservableObject {
     var onTurnStartedChanged: ((Int?, Int64?) -> Void)?
     var onStopped: (() -> Void)?
 
-    private let client: CodegClient
+    let client: CodegClient
     let serverId: UUID
     private var preferredModeId: String?
     private var preferredConfigValues: [String: String]
@@ -533,7 +533,9 @@ final class ChatSession: ObservableObject {
                     cached.externalId == resumeSessionId, let index = cached.refreshIndex {
                 base = cached
                 args["fromIndex"] = index
-            } else { args["tailTurns"] = HistoryWindow.initial }
+            } else {
+                args["tailTurns"] = turns.isEmpty ? HistoryWindow.coldStart : HistoryWindow.initial
+            }
             ClientLog.shared.record("history", "request id=\(id) req=\(request) tail=\(args["tailTurns"] ?? -1) from=\(args["fromIndex"] ?? -1) cached=\(turns.count) offset=\(historyOffset)")
             var (history, bytes) = try await client.history(args)
             guard !stopped, conversationId == id, request == historyRequest else { return }

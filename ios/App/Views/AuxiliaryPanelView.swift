@@ -213,7 +213,7 @@ struct AuxiliaryPanelView: View {
     private var activeTab: AuxiliaryPanelTab { controller.activeTab }
 
     private var workspaceRoot: String? {
-        let p = session.folderPath ?? model.draftFolder?.path
+        let p = session.folderPath ?? (session.serverId == model.activeServerId ? model.draftFolder?.path : nil)
         let trimmed = p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -303,24 +303,24 @@ struct AuxiliaryPanelView: View {
         .task {
             // Let the slide-in spring animation run at locked 120fps before kicking off heavy work
             try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
             transitionSettled = true
             await rebuildNavCache()
+            guard !Task.isCancelled else { return }
             if let pending = controller.pendingFileTarget {
                 controller.pendingFileTarget = nil
-                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: model.apiClient)
-            } else {
-                await refreshActiveTab()
+                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: session.client)
             }
             await loadBranch()
         }
-        .onChange(of: controller.activeTab) { _, _ in
+        .task(id: transitionSettled ? controller.activeTab : nil) {
             guard transitionSettled else { return }
-            Task { await refreshActiveTab() }
+            await refreshActiveTab()
         }
         .onChange(of: controller.pendingFileTarget) { _, target in
             guard let target, transitionSettled else { return }
             controller.pendingFileTarget = nil
-            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: model.apiClient) }
+            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: session.client) }
         }
         .onChange(of: session.historyRevision) { _, _ in
             guard transitionSettled else { return }
@@ -1157,7 +1157,7 @@ struct AuxiliaryPanelView: View {
                                             await fileBrowser.openFilePreview(
                                                 row.relPath,
                                                 workspaceRoot: workspaceRoot,
-                                                client: model.apiClient
+                                                client: session.client
                                             )
                                         }
                                     }
@@ -1245,7 +1245,7 @@ struct AuxiliaryPanelView: View {
                                                 await fileBrowser.openFilePreview(
                                                     row.relPath,
                                                     workspaceRoot: workspaceRoot,
-                                                    client: model.apiClient
+                                                    client: session.client
                                                 )
                                             }
                                         } label: {
@@ -1351,7 +1351,7 @@ struct AuxiliaryPanelView: View {
 
                 if fileBrowser.previewInsideWorkspace && workspaceRoot != nil {
                     Button {
-                        fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: model.apiClient)
+                        fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: session.client)
                     } label: {
                         Image(systemName: "folder.badge.gearshape")
                             .font(.system(size: 13))
@@ -1586,7 +1586,7 @@ struct AuxiliaryPanelView: View {
 
                     if fileBrowser.previewInsideWorkspace && workspaceRoot != nil {
                         Button {
-                            fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: model.apiClient)
+                            fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: session.client)
                         } label: {
                             Label("在文件树定位", systemImage: "folder")
                                 .font(CodegTheme.caption.weight(.semibold))
@@ -1600,7 +1600,7 @@ struct AuxiliaryPanelView: View {
 
                 if allowRetry {
                     Button {
-                        Task { await fileBrowser.retryCurrentPreview(workspaceRoot: workspaceRoot, client: model.apiClient) }
+                        Task { await fileBrowser.retryCurrentPreview(workspaceRoot: workspaceRoot, client: session.client) }
                     } label: {
                         Label("重试预览", systemImage: "arrow.clockwise")
                             .font(CodegTheme.caption.weight(.semibold))
@@ -1705,7 +1705,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func downloadAndShare(rootPath: String, relPath: String, isDir: Bool) async {
-        guard let client = model.apiClient, !downloadingFile else { return }
+        guard !downloadingFile else { return }
+        let client = session.client
         downloadingFile = true
         let windows = FileLinkTarget.normalizePath(rootPath).dropFirst().hasPrefix(":/")
         ClientLog.shared.record("download", "start dir=\(isDir) windows=\(windows) driveSlash=\(rootPath.hasPrefix("/") && windows) depth=\(relPath.split(separator: "/").count)")
@@ -1972,26 +1973,26 @@ struct AuxiliaryPanelView: View {
     // MARK: - Data Loading
 
     private func refreshActiveTab(force: Bool = false) async {
-        let shouldLoadFiles = force || fileBrowser.allWorkspaceFiles.isEmpty
-        if activeTab == .files && shouldLoadFiles {
-            await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: model.apiClient, force: force)
+        switch activeTab {
+        case .files:
+            if force || fileBrowser.allWorkspaceFiles.isEmpty {
+                await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: session.client, force: force)
+            }
+        case .changes: await loadChanges()
+        case .commits: await loadCommits()
+        case .subagents:
+            await session.refreshChildConversations()
+            if force, let id = activeSubagent?.childConversationId { await loadChildTurns(id) }
+        case .nav:
+            if force { await rebuildNavCache() }
+        case .overview, .tasks: break
         }
-        await loadBranch()
-        await session.refreshChildConversations()
-        if let cid = activeSubagent?.childConversationId {
-            await loadChildTurns(cid)
-        }
-        if activeTab != .files && shouldLoadFiles {
-            await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: model.apiClient, force: force)
-        }
-        await loadChanges()
-        if force || gitLogs.isEmpty {
-            await loadCommits()
-        }
+        if force { await loadBranch() }
     }
 
     private func loadBranch() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         gitBranch = try? await client.getGitBranch(path: root)
     }
 
@@ -2002,7 +2003,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func loadChanges() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         loadingChanges = true
         defer { loadingChanges = false }
         if let list = try? await client.gitStatus(path: root) {
@@ -2011,7 +2013,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func openDiff(for file: String) async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         selectedDiffFile = file
         loadingDiff = true
         defer { loadingDiff = false }
@@ -2019,7 +2022,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func loadCommits() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         loadingLogs = true
         defer { loadingLogs = false }
         if let res = try? await client.gitLog(path: root, limit: 30) {
@@ -2028,7 +2032,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func performCommitAll() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }
         committing = true

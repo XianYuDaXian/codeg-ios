@@ -29,6 +29,20 @@ final class OverviewCollisionTests: XCTestCase {
         XCTAssertEqual(layout["third"]!.center.x, 0)
     }
 
+    func testEachCornerKeepsItsOppositeFixed() {
+        let original = OverviewPlacement(center: CGPoint(x: 200, y: -30))
+        for x in [CGFloat(-1), 1] {
+            for y in [CGFloat(-1), 1] {
+                let result = original.resized(x: x, y: y, translation: CGSize(width: x * 100, height: y * 70))
+                XCTAssertGreaterThan(result.scale, 1)
+                XCTAssertEqual(result.center.x - x * result.bounds.width / 2,
+                               original.center.x - x * original.bounds.width / 2, accuracy: 0.001)
+                XCTAssertEqual(result.center.y - y * result.bounds.height / 2,
+                               original.center.y - y * original.bounds.height / 2, accuracy: 0.001)
+            }
+        }
+    }
+
     func testFastDragPushesWholeChain() {
         var layout = aligned()
         OverviewCollision.move("a", to: .init(center: CGPoint(x: 1200, y: 0)), in: &layout)

@@ -379,6 +379,7 @@ private struct CodeBlockCard<LabelView: View>: View {
     let content: String
     let label: LabelView
     let palette: CodegPalette
+    @State private var expanded = false
     @State private var copied = false
 
     var body: some View {
@@ -416,14 +417,22 @@ private struct CodeBlockCard<LabelView: View>: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                label
-                    .fixedSize(horizontal: false, vertical: true)
-                    .markdownTextStyle {
-                        FontFamilyVariant(.monospaced)
-                        FontSize(12.5)
-                        ForegroundColor(palette.text)
-                    }
-                    .padding(12)
+                if !expanded, let preview = ReplyLayout.preview(content) {
+                    Text(verbatim: preview).font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(palette.text).textSelection(.enabled).padding(12)
+                } else {
+                    label.fixedSize(horizontal: false, vertical: true)
+                        .markdownTextStyle {
+                            FontFamilyVariant(.monospaced)
+                            FontSize(12.5)
+                            ForegroundColor(palette.text)
+                        }
+                        .padding(12)
+                }
+            }
+            if ReplyLayout.preview(content) != nil {
+                Button(expanded ? "收起代码" : "展开完整代码") { expanded.toggle() }
+                    .font(CodegTheme.caption).foregroundStyle(palette.accent).padding(10)
             }
         }
         .background(palette.codeBackground)
@@ -473,6 +482,32 @@ private struct StreamFragment: View, Equatable {
     }
 }
 
+struct BoundedToolText: View {
+    let source: String
+    @State private var expanded = false
+
+    var body: some View {
+        let preview = ReplyLayout.preview(source)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: expanded ? source : (preview ?? source)).textSelection(.enabled)
+            if preview != nil {
+                Button(expanded ? "收起" : "展开全文") { expanded.toggle() }.font(CodegTheme.caption)
+                Button("复制全文") { UIPasteboard.general.string = source }.font(CodegTheme.caption)
+            }
+        }
+    }
+}
+
+private struct ReplySection: View, Equatable {
+    let source: String
+    let palette: CodegPalette
+    var body: some View {
+        Markdown(AssistantPaths.markdown(source))
+            .markdownTheme(.codeg(palette: palette))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct MarkdownText: View {
     @State private var chunks = StreamingChunks()
     @Environment(\.codegPalette) private var palette
@@ -487,7 +522,7 @@ struct MarkdownText: View {
     var body: some View {
         if isStreaming {
             let fragments = chunks.parts(text)
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(fragments.indices, id: \.self) { index in
                     let part = fragments[index]
                     let endsLine = index + 1 < fragments.count && part.last?.isNewline == true
@@ -504,23 +539,32 @@ struct MarkdownText: View {
     private var markdownBody: some View {
         let segments = MarkdownSpecSegment.split(text)
         if segments.count == 1, case .markdown(_, let raw) = segments[0] {
-            Markdown(AssistantPaths.markdown(raw))
-                .markdownTheme(.codeg(palette: palette))
-                .frame(maxWidth: .infinity, alignment: .leading)
+            sections(raw)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(segments) { seg in
                     switch seg {
                     case .markdown(_, let md):
-                        Markdown(AssistantPaths.markdown(md))
-                            .markdownTheme(.codeg(palette: palette))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        sections(md)
                     case .spec(_, let spec):
                         JsonRenderSpecView(specText: spec)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func sections(_ raw: String) -> some View {
+        if raw.utf8.count < 4096 {
+            ReplySection(source: raw, palette: palette).equatable()
+        } else {
+            let parts = ReplyLayout.sections(raw)
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(parts.indices, id: \.self) { index in
+                    ReplySection(source: parts[index], palette: palette).equatable()
+                }
+            }
         }
     }
 }

@@ -1203,7 +1203,7 @@ struct TurnStepsCollapseGroup: View {
     }
 
     private var expandedSteps: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(steps) { piece in
                 stepPieceView(piece)
             }
@@ -1331,6 +1331,7 @@ struct LiveTurnView: View {
                         turnId: Self.outerAnchorId,
                         groupId: "live-\(segment.id)"
                     )
+                    .equatable()
                     .id("live-segment-\(segment.id)")
                 }
                 if let item = segment.feedback { SteeringBubble(item: item).id("steering-\(item.id)") }
@@ -1368,7 +1369,7 @@ private struct SteeringBubble: View {
     }
 }
 
-private struct LiveAssistantSegment: View {
+private struct LiveAssistantSegment: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
@@ -1415,6 +1416,10 @@ private struct LiveAssistantSegment: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isPrompting == rhs.isPrompting && lhs.turnId == rhs.turnId && lhs.groupId == rhs.groupId && lhs.blocks == rhs.blocks
     }
 
     private var groupedLiveItems: [TurnPiece] {
@@ -1864,7 +1869,7 @@ struct ActivityToolsSegmentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(segments) { seg in
                 switch seg {
                 case .single(let tool):
@@ -2094,7 +2099,7 @@ struct ToolGroupCard: View {
                                 Text("输入")
                                     .font(CodegTheme.micro.weight(.semibold))
                                     .foregroundStyle(palette.textTertiary)
-                                Text(input)
+                                BoundedToolText(source: input)
                                     .font(CodegTheme.code)
                                     .foregroundStyle(palette.textSecondary)
                                     .textSelection(.enabled)
@@ -2104,7 +2109,7 @@ struct ToolGroupCard: View {
                                 Text("输出")
                                     .font(CodegTheme.micro.weight(.semibold))
                                     .foregroundStyle(palette.textTertiary)
-                                Text(output)
+                                BoundedToolText(source: output)
                                     .font(CodegTheme.code)
                                     .foregroundStyle(tool.isError ? palette.destructive : palette.text)
                                     .textSelection(.enabled)

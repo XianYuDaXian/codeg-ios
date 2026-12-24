@@ -836,10 +836,9 @@ struct ComposerBar: View {
         if model.personalBots.isEmpty {
             await model.refreshPersonalBots()
         }
-        guard let root = session.folderPath ?? model.draftFolder?.path,
-              !root.isEmpty,
-              loadedMentionWorkspace != root,
-              let client = model.apiClient else { return }
+        guard let root = session.folderPath ?? (session.serverId == model.activeServerId ? model.draftFolder?.path : nil),
+              !root.isEmpty, loadedMentionWorkspace != root else { return }
+        let client = session.client
         loadedMentionWorkspace = root
         async let files = try? client.listWorkspaceFiles(path: root)
         async let commits = try? client.gitLog(path: root, limit: 30)
@@ -1131,7 +1130,7 @@ struct ComposerBar: View {
         Task {
             uploadCount += 1
             defer { uploadCount -= 1 }
-            if let uploaded = await model.uploadAttachment(data: data, fileName: newName, mimeType: "image/jpeg") {
+            if let uploaded = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: newName, mimeType: "image/jpeg") {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
                     attachments[idx] = PromptAttachment(id: original.id, name: uploaded.name,
                         mimeType: uploaded.mimeType, path: uploaded.path, isImage: uploaded.isImage, previewData: uploaded.previewData)
@@ -1167,7 +1166,7 @@ struct ComposerBar: View {
     }
 
     private var draftKey: String {
-        let sid = model.activeServerId?.uuidString ?? "none"
+        let sid = session.serverId.uuidString
         if let cid = session.conversationId {
             return "conv:\(sid):\(cid)"
         }
@@ -1238,6 +1237,7 @@ struct ComposerBar: View {
                 uploadCount += 1
                 defer { uploadCount -= 1 }
                 if let att = await model.uploadAttachment(
+                    serverID: session.serverId,
                     data: payload.data,
                     fileName: payload.fileName,
                     mimeType: payload.mimeType
@@ -1411,7 +1411,7 @@ struct ComposerBar: View {
         Task {
             uploadCount += 1
             defer { uploadCount -= 1 }
-            if let att = await model.uploadAttachment(data: data, fileName: name, mimeType: "image/jpeg") {
+            if let att = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: name, mimeType: "image/jpeg") {
                 attachments.append(att)
             }
         }
@@ -1426,7 +1426,7 @@ struct ComposerBar: View {
                 guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else { continue }
                 let mime = Self.imageMime(data)
                 let name = "photo-\(UUID().uuidString.prefix(8)).\(Self.fileExtension(mime))"
-                if let attachment = await model.uploadAttachment(data: data, fileName: name, mimeType: mime) {
+                if let attachment = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: name, mimeType: mime) {
                     attachments.append(attachment)
                 }
             } catch is CancellationError {
@@ -1454,6 +1454,7 @@ struct ComposerBar: View {
                 uploadCount += 1
                 defer { uploadCount -= 1 }
                 if let attachment = await model.uploadAttachment(
+                    serverID: session.serverId,
                     data: payload.0,
                     fileName: payload.1,
                     mimeType: payload.2

@@ -97,13 +97,6 @@ enum ShellPhase: String {
     case idle, connecting, online, failed, recovering
 }
 
-struct ServerProbeState: Equatable {
-    var isChecking = false
-    var ok: Bool?
-    var latencyMs: Int?
-    var message: String = ""
-}
-
 struct ShellBanner: Equatable {
     var message: String
     var retry = false
@@ -173,15 +166,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published private(set) var liveSessions: [LiveActivitySnapshot] = []
+    let overviewBadge = OverviewBadge()
+    private(set) var liveSessions: [LiveActivitySnapshot] = []
     @Published private(set) var servers: [CodegServer] = []
     @Published private(set) var activeServerId: UUID?
     @Published private(set) var phase: ShellPhase = .idle
     @Published var banner: ShellBanner?
     @Published private(set) var serverVersion: String?
-    @Published private(set) var serverLatencyMs: Int?
-    @Published private(set) var serverProbeStates: [UUID: ServerProbeState] = [:]
-    private var serverProbeLastAt: [UUID: Date] = [:]
+    let probes = ServerStatusCache()
+    var serverLatencyMs: Int? {
+        guard let id = activeServerId else { return nil }
+        if let result = probes.results[id] { return result.latencyMs }
+        return activeServer?.latencyMs
+    }
     @Published private(set) var serverIosSettings: ServerIosSettings?
     @Published private(set) var folders: [FolderDetail] = []
     @Published private(set) var conversationSummaries: [DbConversationSummary] = [] {
@@ -386,7 +383,7 @@ final class AppModel: ObservableObject {
         Task { [weak self, weak session] in
             try? await Task.sleep(for: .seconds(15))
             guard let self, let session, self.backgroundChats[key] === session,
-                  session.turnEpoch == epoch, session.turnStartedAtMs == nil,
+                  self.overviewChat !== session, session.turnEpoch == epoch, session.turnStartedAtMs == nil,
                   !session.isPrompting,
                   session.pendingPermission == nil,
                   session.pendingQuestion == nil,
@@ -501,6 +498,7 @@ final class AppModel: ObservableObject {
         activity.onSnapshotsChanged = { [weak self] items in
             guard let self else { return }
             self.liveSessions = items
+            self.overviewBadge.update(count: items.count, waiting: items.contains(where: \.isWaiting))
             self.overviewBoard.sync(items, model: self)
         }
         activity.onOverviewEnd = { [weak self] item in
@@ -680,19 +678,6 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    func overviewHistory(_ item: LiveActivitySnapshot) async throws -> [MessageTurn] {
-        guard let id = item.conversationId, let client = clientForServer(item.serverId.uuidString) else {
-            throw URLError(.notConnectedToInternet)
-        }
-        let (history, _) = try await client.history(["conversationId": id, "tailTurns": 40])
-        let detail = history.detail
-        if !CodegActivityState.isTerminal(item.state.activityState), let stamp = detail.inFlightUserTurnId,
-           let index = detail.turns.lastIndex(where: { $0.role == "user" && $0.id == stamp }) {
-            return Array(detail.turns.prefix(index))
-        }
-        return detail.turns
-    }
-
     func warmConversationSummary(id: Int) -> DbConversationSummary? {
         guard let serverId = activeServerId else { return nil }
         return liveConversationSummary(serverId: serverId, conversationId: id)
@@ -709,43 +694,65 @@ final class AppModel: ObservableObject {
         activity.handle("activity.sync", id: UUID().uuidString, payload: [:])
     }
 
-    // Reuse a warm chat or restore this exact server/conversation without touching the foreground route.
-    private func continueOverviewChat(_ item: LiveActivitySnapshot, text: String) async -> (ok: Bool, notice: String?) {
+    private weak var overviewChat: ChatSession?
+
+    // A preview borrows the foreground or retained session. It never replaces the active route.
+    func openOverviewChat(_ item: LiveActivitySnapshot) async throws -> ChatSession {
+        let session = try await resolveOverviewChat(item)
+        try Task.checkCancellation()
+        overviewChat = session
+        return session
+    }
+
+    func closeOverviewChat(_ session: ChatSession) {
+        guard session === overviewChat else { return }
+        overviewChat = nil
+        if let id = session.conversationId, !session.isPrompting, session.turnStartedAtMs == nil {
+            finishBackgroundChat(session, key: BackgroundChatKey(serverId: session.serverId, conversationId: id))
+        }
+    }
+
+    private func resolveOverviewChat(_ item: LiveActivitySnapshot) async throws -> ChatSession {
         let server = item.serverId
         guard let id = item.conversationId, let client = clientForServer(server.uuidString) else {
-            return (false, "会话已不可用")
+            throw URLError(.notConnectedToInternet)
         }
         let key = BackgroundChatKey(serverId: server, conversationId: id)
-        do {
-            let session: ChatSession
-            if let warm = chat(serverId: server, id: id) {
-                session = warm
+        let session: ChatSession
+        if let warm = chat(serverId: server, id: id) {
+            session = warm
+        } else {
+            let row: DbConversationSummary
+            if let cached = liveConversationSummary(serverId: server, conversationId: id) { row = cached }
+            else { row = try await client.getFolderConversation(conversationId: id, tailTurns: 1).summary }
+            let folder: FolderDetail?
+            if server == activeServerId, let local = folders.first(where: { $0.id == row.folderId }) {
+                folder = local
             } else {
-                let row: DbConversationSummary
-                if let cached = liveConversationSummary(serverId: server, conversationId: id) { row = cached }
-                else { row = try await client.getFolderConversation(conversationId: id, tailTurns: 1).summary }
-                let folder: FolderDetail?
-                if server == activeServerId, let local = folders.first(where: { $0.id == row.folderId }) {
-                    folder = local
-                } else {
-                    folder = try await client.listAllFolderDetails().first { $0.id == row.folderId }
-                }
-                guard row.id == id, store.server(server) != nil, !Task.isCancelled else { return (false, "会话已不可用") }
-                if let warm = chat(serverId: server, id: id) { session = warm }
-                else {
-                    if let observer = remoteActivities.take(server: server, id: id) {
-                        observer.promoteFromActivityObserver(folder: folder, agentDisplayName: agentDisplayName(row.agentType))
-                        session = observer
-                    } else {
-                        session = ChatSession(client: client, serverId: server, agentType: row.agentType,
-                                              agentDisplayName: agentDisplayName(row.agentType), conversation: row, folder: folder)
-                    }
-                    configureChat(session, serverID: server, isDraft: false)
-                    backgroundChats[key] = session
-                    session.setKeepAliveInBackground(true)
-                    activity.retainChat(serverId: server, id: id)
-                }
+                folder = try await client.listAllFolderDetails().first { $0.id == row.folderId }
             }
+            guard row.id == id, store.server(server) != nil, !Task.isCancelled else { throw URLError(.cancelled) }
+            if let warm = chat(serverId: server, id: id) { session = warm }
+            else {
+                if let observer = remoteActivities.take(server: server, id: id) {
+                    observer.promoteFromActivityObserver(folder: folder, agentDisplayName: agentDisplayName(row.agentType))
+                    session = observer
+                } else {
+                    session = ChatSession(client: client, serverId: server, agentType: row.agentType,
+                                          agentDisplayName: agentDisplayName(row.agentType), conversation: row, folder: folder)
+                }
+                configureChat(session, serverID: server, isDraft: false)
+                backgroundChats[key] = session
+                session.setKeepAliveInBackground(true)
+                activity.retainChat(serverId: server, id: id)
+            }
+        }
+        return session
+    }
+
+    private func continueOverviewChat(_ item: LiveActivitySnapshot, text: String) async -> (ok: Bool, notice: String?) {
+        do {
+            let session = try await resolveOverviewChat(item)
             guard !session.isPrompting, !session.isCompacting else { return (false, "会话已开始新回合，请确认后再发送") }
             await session.send(text: text, attachments: [])
             if let error = session.errorMessage { return (false, error) }
@@ -874,7 +881,6 @@ final class AppModel: ObservableObject {
         agentOptionsByType = [:]
         advertisedCommandNamesByAgent = [:]
         serverVersion = nil
-        serverLatencyMs = nil
         serverIosSettings = nil
         listError = nil
         phase = .connecting
@@ -1110,7 +1116,6 @@ final class AppModel: ObservableObject {
                 serverIosSettings = loadedIosCfg
             }
             let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
-            serverLatencyMs = ms
             if let id = activeServerId {
                 store.update(id) { $0.latencyMs = ms }
                 servers = store.servers
@@ -1467,6 +1472,7 @@ final class AppModel: ObservableObject {
         remoteClients.removeValue(forKey: server.id)
         stopBackgroundChats(for: server.id)
         remoteActivities.remove(server: server.id)
+        probes.invalidate(server.id)
         store.upsert(server)
         store.setToken(token, for: server.id)
         configureActivityServers()
@@ -1485,6 +1491,7 @@ final class AppModel: ObservableObject {
         remoteClients.removeValue(forKey: id)
         stopBackgroundChats(for: id)
         remoteActivities.remove(server: id)
+        probes.invalidate(id)
         overviewBoard.forget(server: id)
         store.remove(id)
         configureActivityServers()
@@ -1531,51 +1538,41 @@ final class AppModel: ObservableObject {
         return "连接正常 · \(ms) ms"
     }
 
-    func refreshServerStatuses(force: Bool = false) {
-        let now = Date()
+    func refreshServerStatuses() {
         for server in store.servers {
-            if !force, serverProbeStates[server.id]?.isChecking == true { continue }
-            if !force, let last = serverProbeLastAt[server.id], now.timeIntervalSince(last) < 12 { continue }
-            var state = serverProbeStates[server.id] ?? ServerProbeState()
-            state.isChecking = true
-            state.message = "检测中…"
-            serverProbeStates[server.id] = state
-            Task { [weak self] in _ = await self?.probeServer(server.id) }
+            let id = server.id
+            guard let ticket = probes.begin(id) else { continue }
+            Task { [weak self] in
+                guard let self else { return }
+                let result = await self.measureServer(id)
+                self.probes.finish(id, ticket: ticket, result: result)
+            }
         }
     }
 
-    private func finishServerProbe(_ id: UUID, ok: Bool, latencyMs: Int?, message: String) {
-        serverProbeStates[id] = ServerProbeState(isChecking: false, ok: ok, latencyMs: latencyMs, message: message)
-        serverProbeLastAt[id] = Date()
+    func probeServer(_ id: UUID) async -> ServerProbeState {
+        let ticket = probes.begin(id, manual: true)
+        let result = await measureServer(id)
+        if let ticket { probes.finish(id, ticket: ticket, result: result, manual: true) }
+        return result
     }
 
-    func probeServer(_ id: UUID) async -> (ok: Bool, latencyMs: Int?, message: String) {
-        guard let server = store.servers.first(where: { $0.id == id }) else {
-            finishServerProbe(id, ok: false, latencyMs: nil, message: "找不到服务器")
-            return (false, nil, "找不到服务器")
+    private func measureServer(_ id: UUID) async -> ServerProbeState {
+        guard let server = store.server(id) else {
+            return ServerProbeState(ok: false, message: "找不到服务器")
         }
         guard let token = store.token(for: id), !token.isEmpty else {
-            finishServerProbe(id, ok: false, latencyMs: nil, message: "未配置访问令牌")
-            return (false, nil, "未配置访问令牌")
+            return ServerProbeState(ok: false, message: "未配置访问令牌")
         }
         guard let base = normalizeBaseURL(server.baseURL) else {
-            finishServerProbe(id, ok: false, latencyMs: nil, message: "地址无效")
-            return (false, nil, "地址无效")
+            return ServerProbeState(ok: false, message: "地址无效")
         }
-        let started = Date()
-        let ok = await CodegClient.health(baseURL: base, token: token)
-        guard ok else {
-            finishServerProbe(id, ok: false, latencyMs: nil, message: "无法连接或令牌失效")
-            return (false, nil, "无法连接或令牌失效")
+        let start = ProcessInfo.processInfo.systemUptime
+        guard await CodegClient.health(baseURL: base, token: token) else {
+            return ServerProbeState(ok: false, message: "无法连接或令牌失效")
         }
-        let ms = max(0, Int(Date().timeIntervalSince(started) * 1000))
-        store.update(id) { $0.latencyMs = ms }
-        servers = store.servers
-        if activeServerId == id {
-            serverLatencyMs = ms
-        }
-        finishServerProbe(id, ok: true, latencyMs: ms, message: "在线 · \(ms) ms")
-        return (true, ms, "在线 · \(ms) ms")
+        let ms = max(0, Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+        return ServerProbeState(ok: true, latencyMs: ms, message: "在线 · \(ms) ms")
     }
 
     func makeSession(
@@ -1706,8 +1703,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func uploadAttachment(data: Data, fileName: String, mimeType: String?) async -> PromptAttachment? {
-        guard let client else {
+    func uploadAttachment(serverID: UUID? = nil, data: Data, fileName: String, mimeType: String?) async -> PromptAttachment? {
+        guard let client = (serverID ?? activeServerId).flatMap({ clientForServer($0.uuidString) }) else {
             banner = ShellBanner(message: "还没有连接服务器", note: true)
             return nil
         }

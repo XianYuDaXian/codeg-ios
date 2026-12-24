@@ -15,7 +15,7 @@ struct OverviewCanvas<Card: View>: View {
     @State private var front: String?
     @GestureState private var scroll: CGSize = .zero
     @GestureState private var pinch: CGFloat = 1
-    @State private var dragOrigin: CGPoint?
+    @State private var dragOrigin: OverviewPlacement?
     @State private var scaleOrigin: CGFloat?
 
     private var factor: CGFloat { min(2, max(0.25, zoom * pinch)) }
@@ -103,44 +103,58 @@ struct OverviewCanvas<Card: View>: View {
         front = node.id
     }
 
-    private func handle(_ node: OverviewNode, open: @escaping () -> Void) -> some View {
-        HStack(spacing: 0) {
-            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
-                    .onChanged { value in
-                        guard var place = layout[node.id] else { return }
-                        let origin = dragOrigin ?? place.center
-                        dragOrigin = origin
-                        place.center.x = origin.x + value.translation.width / factor
-                        place.center.y = origin.y + value.translation.height / factor
-                        OverviewCollision.move(node.id, to: place, in: &layout)
-                        front = node.id
-                    }.onEnded { _ in dragOrigin = nil })
-            Button { resize(node, 0.85) } label: { Image(systemName: "minus").frame(width: 42, height: 36) }
-            Button { resize(node, 1 / 0.85) } label: { Image(systemName: "plus").frame(width: 42, height: 36) }
-            Button(action: open) { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 42, height: 36) }
-                .accessibilityLabel("预览会话")
-            Button { close(node) } label: { Image(systemName: "xmark").frame(width: 42, height: 36) }
-                .accessibilityLabel("移除卡片")
-        }
-        .font(.system(size: 13, weight: .semibold)).buttonStyle(.plain)
-        .foregroundStyle(palette.textSecondary).frame(height: 36)
+    private func grip(_ node: OverviewNode, x: CGFloat, y: CGFloat) -> some View {
+        let corner = x != 0 && y != 0
+        let w = cardSize.width, h = cardSize.height
+        return Color.clear
+            .frame(width: x == 0 ? w - 44 : (corner ? 32 : 18),
+                   height: y == 0 ? h - 44 : (corner ? 32 : 18))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                .onChanged { value in
+                    guard let origin = dragOrigin ?? layout[node.id] else { return }
+                    dragOrigin = origin
+                    let delta = CGSize(width: value.translation.width / factor, height: value.translation.height / factor)
+                    var target = origin
+                    if corner {
+                        target = origin.resized(x: x, y: y, translation: delta)
+                    } else {
+                        target.center.x += delta.width
+                        target.center.y += delta.height
+                    }
+                    OverviewCollision.move(node.id, to: target, in: &layout)
+                    front = node.id
+                }.onEnded { _ in dragOrigin = nil })
+            .position(x: w / 2 + x * (w / 2 - 1), y: h / 2 + y * (h / 2 - 1))
+            .accessibilityHidden(true)
     }
 
     private func tile(_ node: OverviewNode, frame: CGRect) -> some View {
         let open: () -> Void = {
             withAnimation(motion) { preview = node.id; front = node.id }
         }
-        let color = tint(node.parent ?? node.id)
-        return VStack(spacing: 0) {
-            handle(node, open: open)
-            card(node, false, open)
-        }
+        return card(node, false, open)
         .frame(width: cardSize.width, height: cardSize.height)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(color.opacity(0.7), lineWidth: 1.4))
+        .environment(\.codegPalette, palette.appearance == .paper ? .warm : palette)
+        .background(Color(red: 0.08, green: 0.08, blue: 0.095))
+        .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .contextMenu {
+            Button("打开会话", systemImage: "arrow.up.left.and.arrow.down.right", action: open)
+            Button("移除卡片", systemImage: "xmark", role: .destructive) { close(node) }
+        }
+        .accessibilityAction(named: "移除卡片") { close(node) }
+        .overlay {
+            ZStack {
+                grip(node, x: -1, y: 0)
+                grip(node, x: 1, y: 0)
+                grip(node, x: 0, y: -1)
+                grip(node, x: 0, y: 1)
+                grip(node, x: -1, y: -1)
+                grip(node, x: 1, y: -1)
+                grip(node, x: -1, y: 1)
+                grip(node, x: 1, y: 1)
+            }
+        }
         .simultaneousGesture(MagnifyGesture().onChanged { value in
             guard let current = layout[node.id]?.scale else { return }
             let origin = scaleOrigin ?? current
@@ -170,7 +184,7 @@ struct OverviewCanvas<Card: View>: View {
             ZStack {
                 backdrop(frames).allowsHitTesting(preview == nil)
                 ForEach(nodes) { node in
-                    if let frame = frames[node.id], frame.intersects(viewport) || focused == node.id {
+                    if let frame = frames[node.id], !frame.isNull, frame.intersects(viewport) || focused == node.id || front == node.id && dragOrigin != nil {
                         tile(node, frame: frame).allowsHitTesting(preview == nil).accessibilityHidden(preview != nil)
                     }
                 }

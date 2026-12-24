@@ -1,10 +1,19 @@
 import Foundation
 
 struct OverviewPlacement: Equatable {
-    static let card = CGSize(width: 348, height: 398)
+    static let card = CGSize(width: 348, height: 260)
     static let gap: CGFloat = 18
     var center: CGPoint
     var scale: CGFloat = 1
+
+    // Project the drag onto the diagonal, keeping the opposite corner stationary.
+    func resized(x: CGFloat, y: CGFloat, translation: CGSize) -> Self {
+        let w = Self.card.width, h = Self.card.height
+        let change = (translation.width * x * w + translation.height * y * h) / (w * w + h * h)
+        let next = min(1.75, max(0.45, scale + change))
+        let delta = (next - scale) / 2
+        return Self(center: CGPoint(x: center.x + x * delta * w, y: center.y + y * delta * h), scale: next)
+    }
 
     var bounds: CGRect {
         let width = Self.card.width * scale, height = Self.card.height * scale

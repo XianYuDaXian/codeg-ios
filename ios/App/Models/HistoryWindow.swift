@@ -10,6 +10,7 @@ struct OlderTurnsPage: Decodable {
 // A cache belongs to one authenticated CodegClient. Keep only confirmed HTTP
 // history; optimistic messages, live overlays and connection state are separate.
 final class HistoryWindow {
+    static let coldStart = 2
     static let initial = 6
     let turns: [MessageTurn]
     let offset: Int

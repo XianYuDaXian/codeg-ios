@@ -1,158 +1,177 @@
 import SwiftUI
 
+struct OverviewHeading: View {
+    let item: LiveActivitySnapshot
+    var agent: SubagentItem? = nil
+    let open: () -> Void
+
+    private var state: CodegActivityAttributes.ContentState {
+        var state = item.state
+        if let agent {
+            state.activityState = agent.isRunning ? CodegActivityState.running :
+                (["error", "failed"].contains(agent.status) ? CodegActivityState.failed : CodegActivityState.completed)
+            state.phaseLabel = "执行"
+            state.detail = nil
+        }
+        return state
+    }
+
+    var body: some View {
+        let title = agent?.title ?? item.sessionTitle
+        let prefix = item.serverName.isEmpty ? "" : "\(item.serverName) · "
+        Button(action: open) {
+            HStack(spacing: 8) {
+                DesktopAgentIcon(agent: agent?.agentName ?? state.agentType ?? state.agentName, size: 23)
+                Text(verbatim: prefix + (title.isEmpty ? "Codeg" : title))
+                    .font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !CodegActivityState.isTerminal(state.activityState) {
+                    let ms = state.startedAt > 0 ? state.startedAt : state.updatedAt
+                    Text(min(Date(timeIntervalSince1970: ms / 1000), Date()), style: .timer)
+                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                        .multilineTextAlignment(.trailing).frame(width: 44).opacity(0.8)
+                }
+                OverviewPhaseBadge(state: state).fixedSize()
+            }.foregroundStyle(.white).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
 struct OverviewNodeBody<Content: View>: View {
     @ObservedObject var node: OverviewNode
     let expanded: Bool
     let open: () -> Void
     @ViewBuilder let content: (LiveActivitySnapshot) -> Content
-    @Environment(\.codegPalette) private var palette
 
     var body: some View {
         if let agent = node.agent {
-            VStack(spacing: 8) {
-                Button(action: open) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.turn.down.right")
-                        Text(agent.title.isEmpty ? agent.agentName : agent.title).lineLimit(1)
+            VStack(spacing: 6) {
+                if expanded {
+                    HStack {
+                        Button(action: open) { Image(systemName: "xmark").frame(width: 44, height: 44) }
+                            .accessibilityLabel("返回全览")
+                        Text(agent.title).font(.headline).lineLimit(1)
                         Spacer()
-                        Text(status(agent)).font(.caption)
-                    }.font(.subheadline.bold()).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                OverviewOutput(node: node, expanded: expanded, prompt: agent.prompt, blocks: []) { EmptyView() }
-            }
-            .foregroundStyle(palette.text).padding(12)
-            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 16))
-        } else {
-            content(node.item)
-        }
-    }
-
-    private func status(_ agent: SubagentItem) -> String {
-        if agent.isRunning { return "运行中" }
-        if ["failed", "error"].contains(agent.status) { return "失败" }
-        if ["cancelled", "canceled"].contains(agent.status) { return "已停止" }
-        return "已完成"
+                    }
+                } else { OverviewHeading(item: node.item, agent: agent, open: open) }
+                OverviewOutput(node: node, expanded: expanded, prompt: agent.prompt, blocks: [], open: open) { EmptyView() }
+            }.padding(.horizontal, 16).padding(.vertical, 12)
+        } else { content(node.item) }
     }
 }
 
 struct OverviewOutput<Interaction: View>: View {
-    @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @ObservedObject var node: OverviewNode
     let expanded: Bool
     let prompt: String?
     let blocks: [LiveBlock]
+    let open: () -> Void
     @ViewBuilder let interaction: () -> Interaction
-    @State private var history: [MessageTurn] = []
-    @State private var failed = false
     @State private var follow = true
-    @State private var retry = 0
+
+    private var tailKey: String {
+        if let agent = node.agent { return "\(agent.toolCalls.count)-\(agent.outputText.isEmpty)-\(agent.status)" }
+        return "\(blocks.last?.id ?? "")-\(blocks.count)-\(node.item.state.activityState)-\(node.outgoing != nil)"
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if let prompt, !prompt.isEmpty { userLine(prompt) }
+                    if let agent = node.agent {
+                        if !agent.thinkingText.isEmpty { line("思考", agent.thinkingText) }
+                        ForEach(agent.toolCalls) { tool in line("工具", tool.title) }
+                        if !agent.outputText.isEmpty { line("回复", agent.outputText) }
+                        if agent.thinkingText.isEmpty && agent.outputText.isEmpty && agent.toolCalls.isEmpty {
+                            line("助手", agent.isRunning ? "等待子代理输出…" : "暂无输出")
+                        }
+                    } else if blocks.isEmpty {
+                        let steps = node.item.state.detail?.steps ?? []
+                        ForEach(steps) { step in stepLine(step, age: step.id == steps.last?.id ? 0 : 2) }
+                        if steps.isEmpty || node.ended { summary(node.item.state.displayText) }
+                    } else {
+                        ForEach(blocks) { block in
+                            if case .steering(let note) = block.kind {
+                                if note.isVisible { userLine(note.text.isEmpty ? "[附件]" : note.text, interjection: true) }
+                            } else if node.ended, block.id == blocks.last?.id, case .text(let text) = block.kind {
+                                summary(text)
+                            } else if let step = ActivityPreview.steps(in: [block]).first {
+                                stepLine(step, age: age(of: block.id))
+                            }
+                        }
+                        if node.ended, !endsInReply { summary(node.item.state.displayText) }
+                    }
+                    if node.ended, let outgoing = node.outgoing { userLine(outgoing) }
+                    interaction()
+                    Color.clear.frame(height: 1).id("tail")
+                        .onAppear { follow = true }.onDisappear { follow = false }
+                }
+                .foregroundStyle(.white)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: tailKey) { _, _ in
+                if follow || node.outgoing != nil { proxy.scrollTo("tail", anchor: .bottom) }
+            }
+            .onChange(of: prompt) { _, _ in follow = true; proxy.scrollTo("tail", anchor: .bottom) }
+        }
+    }
 
     private var endsInReply: Bool {
         if case .text(_)? = blocks.last?.kind { return true }
         return false
     }
 
-    private var terminal: Bool { node.agent.map { !$0.isRunning } ?? node.ended }
+    private func age(of id: String) -> Int {
+        for (age, block) in blocks.suffix(6).reversed().enumerated() where block.id == id { return age }
+        return 6
+    }
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if expanded {
-                        if failed {
-                            Button("重新加载记录") { retry += 1 }
-                        }
-                        ForEach(history) { turn in TurnView(turn: turn) }
-                    }
-                    if !expanded || !terminal || history.isEmpty {
-                        if let prompt, !prompt.isEmpty { bubble(prompt, label: "我") }
-                        if let agent = node.agent {
-                            if !agent.thinkingText.isEmpty { row("思考", agent.thinkingText) }
-                            ForEach(agent.toolCalls) { tool in row("工具", tool.title) }
-                            if !agent.outputText.isEmpty { Text(agent.outputText).textSelection(.enabled) }
-                            if agent.thinkingText.isEmpty && agent.outputText.isEmpty && agent.toolCalls.isEmpty {
-                                Text(agent.isRunning ? "等待子代理输出…" : "暂无输出").foregroundStyle(palette.textSecondary)
-                            }
-                        } else if blocks.isEmpty {
-                            ForEach(node.item.state.detail?.steps ?? []) { step in row(step.label, step.text) }
-                            Text(node.item.state.displayText).textSelection(.enabled)
-                        } else {
-                            ForEach(blocks) { block in blockView(block) }
-                            if terminal && !endsInReply {
-                                Text(node.item.state.displayText).textSelection(.enabled)
-                            }
-                        }
-                    }
-                    if terminal, let outgoing = node.outgoing { bubble(outgoing, label: "新指令") }
-                    interaction()
-                    Color.clear.frame(height: 1).id("tail")
-                        .onAppear { follow = true }
-                        .onDisappear { follow = false }
-                }
-                .font(.system(size: expanded ? 16 : 13)).foregroundStyle(palette.text)
-                .padding(10)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
-                    if follow { proxy.scrollTo("tail", anchor: .bottom) }
-                }
-            }
-            .defaultScrollAnchor(.bottom)
-            .onChange(of: node.outgoing) { _, text in
-                if text != nil { follow = true; proxy.scrollTo("tail", anchor: .bottom) }
-            }
-            .onChange(of: prompt) { _, text in
-                if text != nil { follow = true; proxy.scrollTo("tail", anchor: .bottom) }
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(palette.background, in: RoundedRectangle(cornerRadius: 11))
-            .task(id: "\(expanded)-\(terminal)-\(retry)") {
-                guard expanded, node.item.conversationId != nil else { return }
-                failed = false
-                history = []
-                if !terminal, let chat = node.session {
-                    let count = chat.historyPrefixCount(chat.turns, inFlight: chat.inFlightUserTurnId)
-                    history = Array(chat.turns.prefix(count))
-                    if !history.isEmpty { return }
-                }
-                do {
-                    try await Task.sleep(for: .milliseconds(200))
-                    let turns = try await model.overviewHistory(node.item)
-                    guard !Task.isCancelled else { return }
-                    history = turns
-                } catch { if !Task.isCancelled { failed = true } }
-            }
+    private func stepLine(_ step: IslandStep, age: Int) -> some View {
+        GeometryReader { geometry in
+            IslandProgressLayout(state: node.item.state, reduceMotion: true)
+                .row(step, width: max(1, geometry.size.width), size: 13, height: 20, rows: 1,
+                     current: age == 0 && !node.ended)
+        }
+        .frame(height: 20).opacity(IslandStep.opacity(age: age))
+        .contentShape(Rectangle()).onTapGesture(perform: open)
+    }
+
+    @ViewBuilder private func line(_ label: String, _ text: String) -> some View {
+        if expanded {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            MarkdownText(text, isStreaming: node.agent?.isRunning == true)
+        } else {
+            stepLine(IslandStep(id: 0, label: label, text: ActivityPreview.latestLine(text, limit: 96)), age: 0)
         }
     }
 
-    @ViewBuilder private func blockView(_ block: LiveBlock) -> some View {
-        switch block.kind {
-        case .steering(let note):
-            if note.isVisible {
-                bubble(note.text.isEmpty ? "[附件]" : note.text,
-                       label: ["pending", "queued"].contains(note.status) ? "插话 · 排队" : "插话")
+    private func summary(_ text: String) -> some View {
+        Text(verbatim: String(text.prefix(512)).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+            .font(.system(size: 14)).lineLimit(5).lineSpacing(3)
+            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture(perform: open)
+    }
+
+    @ViewBuilder private func userLine(_ text: String, interjection: Bool = false) -> some View {
+        if expanded { UserBubble(text: text) }
+        else {
+            HStack(alignment: .bottom, spacing: 4) {
+                Spacer(minLength: 24)
+                ViewThatFits(in: .horizontal) {
+                    let compact = String(text.prefix(180)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    Text(verbatim: compact).fixedSize()
+                    Color.clear.frame(height: 19).overlay(alignment: .leading) {
+                        Text(verbatim: compact).fixedSize()
+                    }.clipped().mask(LinearGradient(stops: [.init(color: .white, location: 0.85),
+                                                              .init(color: .clear, location: 1)],
+                                                     startPoint: .leading, endPoint: .trailing))
+                }
+                if interjection { Text("插话").font(.system(size: 9)).opacity(0.8).fixedSize() }
             }
-        case .text(let text): Text(text).textSelection(.enabled)
-        case .thinking(let text): row("思考", text)
-        case .toolCall(let tool):
-            let step = ActivityPreview.steps(in: [block]).first
-            row(step?.label ?? "工具", step?.text ?? tool.title)
-        case .plan(let entries): row("计划", entries.map(\.content).joined(separator: "\n"))
+            .font(.system(size: 13, weight: .medium)).foregroundStyle(palette.accent)
+            .frame(height: 21).contentShape(Rectangle()).onTapGesture(perform: open)
         }
-    }
-
-    private func row(_ label: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text(label).font(.caption.bold()).foregroundStyle(palette.textSecondary).fixedSize()
-            Text(text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-        }
-    }
-
-    private func bubble(_ text: String, label: String) -> some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            Text(label).font(.caption2.bold()).foregroundStyle(palette.accent)
-            Text(text).textSelection(.enabled)
-        }
-        .padding(9).background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 12))
-        .padding(.leading, 26).frame(maxWidth: .infinity, alignment: .trailing)
     }
 }

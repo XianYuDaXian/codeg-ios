@@ -4,7 +4,6 @@ import UIKit
 struct LiveOverviewGroup: Identifiable, Equatable {
     let primary: LiveActivitySnapshot
     let isOrphanSubagent: Bool
-    let orphanParentId: Int?
     let children: [LiveActivitySnapshot]
 
     var id: String { primary.id }
@@ -49,7 +48,6 @@ enum LiveOverviewGrouping {
             groups.append(LiveOverviewGroup(
                 primary: item,
                 isOrphanSubagent: pid != nil,
-                orphanParentId: pid,
                 children: childrenByParentKey[item.key] ?? []
             ))
         }
@@ -63,8 +61,10 @@ struct LiveOverviewView: View {
     @Environment(\.codegPalette) private var palette
 
     @ObservedObject var board: OverviewBoard
-    @GestureState private var pull: CGFloat = 0
     var onClose: () -> Void
+    var onNewChat: () -> Void
+    var onOpenPersonalAgent: (Int?) -> Void
+    @State private var previewBridge = AuxPanelBridge()
 
     @State private var preview: String?
     @State private var selectedServerId: UUID? = nil
@@ -104,45 +104,15 @@ struct LiveOverviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Capsule().fill(.white).frame(width: 42, height: 5)
-                .shadow(color: .black.opacity(0.3), radius: 1)
-                .frame(maxWidth: .infinity).frame(height: 28).contentShape(Rectangle())
-                .gesture(DragGesture(coordinateSpace: .global)
-                    .updating($pull) { value, state, transaction in
-                        transaction.animation = .interactiveSpring()
-                        state = max(0, value.translation.height)
-                    }
-                    .onEnded { value in
-                        if value.translation.height > 78 || value.predictedEndTranslation.height > 180 {
-                            if preview != nil { withAnimation(.easeInOut(duration: 0.21)) { preview = nil } }
-                            else { onClose() }
-                        }
-                    })
-                .accessibilityLabel("下拉关闭全览")
-            if preview != nil {
-                HStack {
-                    Text("会话预览").font(.headline).foregroundStyle(palette.text)
-                    Spacer()
-                    Button {
-                        focusedCardKey = nil
-                        withAnimation(.easeInOut(duration: 0.21)) { preview = nil }
-                    } label: {
-                        Image(systemName: "xmark").frame(width: 44, height: 44)
-                    }.accessibilityLabel("返回全览")
-                }.frame(height: 52).padding(.horizontal, 14)
-            } else { topHeader }
-            if serverBuckets.count > 1 && preview == nil {
-                serverFilterBar
+            if preview == nil {
+                topHeader
+                if serverBuckets.count > 1 { serverFilterBar }
             }
             contentArea
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.background, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(palette.borderStrong, lineWidth: 0.7))
-        .padding(.horizontal, 5).padding(.top, 8)
-        .offset(y: pull)
-        .background(Color.black.opacity(0.4).ignoresSafeArea())
+        .background(palette.background.ignoresSafeArea())
+        .onChange(of: preview) { _, _ in focusedCardKey = nil }
         .onAppear { drafts = board.drafts }
         .onDisappear {
             board.drafts = drafts
@@ -316,8 +286,19 @@ struct LiveOverviewView: View {
                 drafts[node.id] = nil
                 board.close(node)
             }) { node, expanded, open in
-                OverviewNodeBody(node: node, expanded: expanded, open: open) { item in
-                    cardView(for: item, node: node, expanded: expanded, open: open)
+                if expanded, let id = node.item.conversationId {
+                    ChatView(
+                        route: ChatRoute(conversationId: id, agentType: node.item.state.agentType ?? "grok", draftNonce: node.item.serverId),
+                        auxBridge: previewBridge, onOpenDrawer: open, onNewChat: onNewChat,
+                        onSwitchDraftConfig: { _, _ in onNewChat() }, onOpenPersonalAgent: onOpenPersonalAgent,
+                        onOpenConversation: { cid in
+                            model.queueOpen(sessionId: String(cid), serverId: node.item.serverId.uuidString)
+                        }, overviewItem: node.item
+                    ).id(node.id)
+                } else {
+                    OverviewNodeBody(node: node, expanded: expanded, open: open) { item in
+                        cardView(for: item, node: node, expanded: expanded, open: open)
+                    }
                 }
             }
         }
@@ -379,16 +360,11 @@ struct LiveOverviewView: View {
             state: item.state,
             relevanceScore: item.relevanceScore
         )
-        let showServerBadge = model.servers.count > 1 && !resolvedServerName.isEmpty
         LiveOverviewSessionCard(
             item: resolvedItem,
             node: node,
             expanded: expanded,
             session: session,
-            isSubagentCard: node.parent != nil,
-            orphanParentId: nil,
-            hasConnectedChildren: board.nodes.contains { $0.parent == item.key },
-            showServerBadge: showServerBadge,
             draft: draftBinding,
             focusedKey: $focusedCardKey,
             isSending: busySendingKeys.contains(item.key),
@@ -503,10 +479,6 @@ private struct LiveOverviewSessionCard: View {
     let node: OverviewNode
     let expanded: Bool
     let session: ChatSession?
-    let isSubagentCard: Bool
-    let orphanParentId: Int?
-    let hasConnectedChildren: Bool
-    let showServerBadge: Bool
     @Binding var draft: String
     var focusedKey: FocusState<String?>.Binding
     let isSending: Bool
@@ -532,10 +504,6 @@ private struct LiveOverviewSessionCard: View {
                 expanded: expanded,
                 session: session,
                 liveStore: session.liveStore,
-                isSubagentCard: isSubagentCard,
-                orphanParentId: orphanParentId,
-                hasConnectedChildren: hasConnectedChildren,
-                showServerBadge: showServerBadge,
                 draft: $draft,
                 focusedKey: focusedKey,
                 isSending: isSending,
@@ -557,13 +525,8 @@ private struct LiveOverviewSessionCard: View {
                 item: item,
                 node: node,
                 expanded: expanded,
-                isSubagentCard: isSubagentCard,
-                orphanParentId: orphanParentId,
-                hasConnectedChildren: hasConnectedChildren,
-                showServerBadge: showServerBadge,
                 userPromptText: node.ended ? node.prompt : node.outgoing,
                 blocks: node.frozen,
-                compactionStatus: item.state.compactPhase == "压缩" ? "in_progress" : nil,
                 pendingQuestion: nil,
                 pendingPermission: nil,
                 planApprovalText: nil,
@@ -594,10 +557,6 @@ private struct LiveOverviewConnectedCardBody: View {
     let expanded: Bool
     @ObservedObject var session: ChatSession
     @ObservedObject var liveStore: LiveBlocksStore
-    let isSubagentCard: Bool
-    let orphanParentId: Int?
-    let hasConnectedChildren: Bool
-    let showServerBadge: Bool
     @Binding var draft: String
     var focusedKey: FocusState<String?>.Binding
     let isSending: Bool
@@ -623,17 +582,6 @@ private struct LiveOverviewConnectedCardBody: View {
         return node.outgoing
     }
 
-    private var compactionStatus: String? {
-        var latest: String? = nil
-        for block in liveStore.blocks {
-            if case .toolCall(let tool) = block.kind, ContextCompaction.matches(tool.title) {
-                latest = tool.isError ? "failed" : tool.status
-            }
-        }
-        if let latest { return latest }
-        return item.state.compactPhase == "压缩" ? "in_progress" : nil
-    }
-
     private var planApprovalText: String? {
         guard let plan = session.pendingPlanApproval else { return nil }
         let trimmed = plan.planMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -645,13 +593,8 @@ private struct LiveOverviewConnectedCardBody: View {
             item: item,
             node: node,
             expanded: expanded,
-            isSubagentCard: isSubagentCard,
-            orphanParentId: orphanParentId,
-            hasConnectedChildren: hasConnectedChildren,
-            showServerBadge: showServerBadge,
             userPromptText: userPromptText,
             blocks: liveStore.blocks,
-            compactionStatus: compactionStatus,
             pendingQuestion: session.pendingQuestion,
             pendingPermission: session.pendingPermission,
             planApprovalText: planApprovalText,
@@ -681,13 +624,8 @@ private struct LiveOverviewCardFrame: View {
     let item: LiveActivitySnapshot
     let node: OverviewNode
     let expanded: Bool
-    let isSubagentCard: Bool
-    let orphanParentId: Int?
-    let hasConnectedChildren: Bool
-    let showServerBadge: Bool
     let userPromptText: String?
     let blocks: [LiveBlock]
-    let compactionStatus: String?
     let pendingQuestion: PendingQuestion?
     let pendingPermission: PendingPermission?
     let planApprovalText: String?
@@ -712,109 +650,16 @@ private struct LiveOverviewCardFrame: View {
 
     @State private var selectedMultiLabels: Set<String> = []
 
-    private var isCompactingActive: Bool {
-        guard let compactionStatus else { return false }
-        return ContextCompaction.active(compactionStatus)
-    }
-
-    private var borderStrokeColor: Color {
-        if item.isWaiting { return palette.warning.opacity(0.65) }
-        if isCompactingActive { return Color.teal.opacity(0.65) }
-        if isSubagentCard { return Color.purple.opacity(0.32) }
-        if hasConnectedChildren { return palette.accent.opacity(0.35) }
-        return palette.borderStrong
-    }
-
-    private var cardBackground: Color {
-        if isSubagentCard {
-            return palette.appearance == .paper ? Color(hex: 0xF7F5FA) : palette.surface
-        }
-        return palette.elevated
-    }
-
     private var telemetryViewportBackground: Color {
         Color(red: 0.08, green: 0.08, blue: 0.095)
     }
 
-    private var timerStartDate: Date {
-        let ms = displayState.startedAt > 0 ? displayState.startedAt : displayState.updatedAt
-        return min(Date(timeIntervalSince1970: ms / 1000), Date())
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // 1. Tappable Header (opens the session on tap)
-            Button(action: onTapOpen) {
-                HStack(spacing: 8) {
-                    DesktopAgentIcon(
-                        agent: displayState.agentType ?? (displayState.agentName.isEmpty ? "Codeg" : displayState.agentName),
-                        size: isSubagentCard ? 19 : 22
-                    )
-                    .foregroundStyle(palette.text)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            if showServerBadge {
-                                Text(item.serverName)
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 5.5)
-                                    .padding(.vertical, 1.5)
-                                    .background(palette.accentSoft, in: Capsule())
-                            }
-                            if isSubagentCard {
-                                HStack(spacing: 2.5) {
-                                    Image(systemName: "arrow.turn.down.right")
-                                        .font(.system(size: 9, weight: .bold))
-                                    Text(orphanParentId.map { "子代理 #\($0)" } ?? "子代理")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.purple)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.purple.opacity(0.15), in: Capsule())
-                            } else if hasConnectedChildren {
-                                HStack(spacing: 2.5) {
-                                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                                        .font(.system(size: 9, weight: .semibold))
-                                    Text("主会话")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.info)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(palette.info.opacity(0.14), in: Capsule())
-                            }
-                            Text(item.sessionTitle.isEmpty ? "Codeg" : item.sessionTitle)
-                                .font(.system(size: isSubagentCard ? 13.5 : 14.5, weight: .semibold))
-                                .foregroundStyle(palette.text)
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: 5) {
-                        if !node.ended {
-                            Text(timerStartDate, style: .timer)
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.textSecondary)
-                            .multilineTextAlignment(.trailing)
-                            .frame(minWidth: 38, alignment: .trailing)
-
-                        }
-                        OverviewPhaseBadge(state: displayState)
-                    }
-                    .layoutPriority(1)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            OverviewOutput(node: node, expanded: expanded, prompt: userPromptText, blocks: blocks) {
+        VStack(alignment: .leading, spacing: 6) {
+            OverviewHeading(item: item, open: onTapOpen)
+            OverviewOutput(node: node, expanded: expanded, prompt: userPromptText, blocks: blocks, open: onTapOpen) {
                 if item.isWaiting { interactionSection }
             }
-
-            // 7. Inline toast feedback (after sending text / stopping / voice error)
             if let feedback {
                 Text(feedback.text)
                     .font(.system(size: 11.5, weight: .medium))
@@ -823,15 +668,9 @@ private struct LiveOverviewCardFrame: View {
                     .transition(.opacity)
             }
 
-            // 8. Persistent bottom input + voice + stop bar
             if !node.ended || item.conversationId != nil { actionInputBar }
         }
-        .padding(isSubagentCard ? 10 : 12)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: isSubagentCard ? 13 : 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: isSubagentCard ? 13 : 16, style: .continuous)
-                .stroke(borderStrokeColor, lineWidth: item.isWaiting ? 1.1 : 0.7)
-        )
+        .padding(.horizontal, 16).padding(.vertical, 12)
     }
 
     @ViewBuilder
@@ -1086,7 +925,7 @@ private struct LiveOverviewCardFrame: View {
                     text: $draft,
                     axis: .vertical
                 )
-                .lineLimit(1...3)
+                .lineLimit(1...2)
                 .font(.system(size: 13.5))
                 .foregroundStyle(palette.text)
                 .focused(focusedKey, equals: item.key)
@@ -1170,7 +1009,7 @@ private struct LiveOverviewCardFrame: View {
 
 }
 
-private struct OverviewPhaseBadge: View {
+struct OverviewPhaseBadge: View {
     let state: CodegActivityAttributes.ContentState
 
     private var style: (String, Color) {

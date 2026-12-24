@@ -56,7 +56,7 @@ struct IslandProgressLayout: View {
         .clipped()
     }
 
-    private func row(_ step: IslandStep, width: CGFloat, size: CGFloat, height: CGFloat,
+    func row(_ step: IslandStep, width: CGFloat, size: CGFloat, height: CGFloat,
                      rows: Int, current: Bool) -> some View {
         let labelWidth = 2 * size + 2
         let contentWidth = max(1, width - 28 - labelWidth)
