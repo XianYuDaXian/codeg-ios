@@ -4,6 +4,7 @@ import UIKit
 struct LiveOverviewGroup: Identifiable, Equatable {
     let primary: LiveActivitySnapshot
     let isOrphanSubagent: Bool
+    let orphanParentId: Int?
     let children: [LiveActivitySnapshot]
 
     var id: String { primary.id }
@@ -48,6 +49,7 @@ enum LiveOverviewGrouping {
             groups.append(LiveOverviewGroup(
                 primary: item,
                 isOrphanSubagent: pid != nil,
+                orphanParentId: pid,
                 children: childrenByParentKey[item.key] ?? []
             ))
         }
