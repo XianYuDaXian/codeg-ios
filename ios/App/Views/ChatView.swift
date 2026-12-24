@@ -1409,8 +1409,12 @@ struct ChatContent: View {
         model.personalBots.contains(where: \.isPrimary)
     }
 
+    private var historyCount: Int {
+        session.historyPrefixCount(session.turns, inFlight: session.inFlightUserTurnId)
+    }
+
     private var hiddenEarlierCount: Int {
-        session.historyOffset + max(0, session.turns.count - visibleTurnLimit)
+        session.historyOffset + max(0, historyCount - visibleTurnLimit)
     }
 
     var body: some View {
@@ -1458,7 +1462,7 @@ struct ChatContent: View {
                                 } else {
                                     if hiddenEarlierCount > 0 {
                                         Button {
-                                            if session.turns.count > visibleTurnLimit {
+                                            if historyCount > visibleTurnLimit {
                                                 visibleTurnLimit += HistoryWindow.initial
                                             } else {
                                                 Task {
@@ -1484,6 +1488,7 @@ struct ChatContent: View {
                                         .padding(.bottom, 4)
                                     }
                                     HistoryRows(session: session, revision: session.transcriptRevision,
+                                                historyCount: historyCount,
                                                 checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
                                         .equatable()
                                         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -2504,12 +2509,13 @@ private struct ChatTopModelPill: View {
 private struct HistoryRows: View, Equatable {
     let session: ChatSession
     let revision: Int
+    let historyCount: Int
     let checks: [MessageCheckView]
     let visibleTurnLimit: Int
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.checks == rhs.checks
-            && lhs.visibleTurnLimit == rhs.visibleTurnLimit
+            && lhs.historyCount == rhs.historyCount && lhs.visibleTurnLimit == rhs.visibleTurnLimit
     }
 
     var body: some View {
@@ -2625,7 +2631,7 @@ private struct HistoryRows: View, Equatable {
     }
 
     private var visibleTurns: ArraySlice<MessageTurn> {
-        let total = session.turns.count
+        let total = min(historyCount, session.turns.count)
         let start = max(0, total - visibleTurnLimit)
         return session.turns[start..<total]
     }

@@ -151,6 +151,7 @@ final class ActivityCoordinator {
     private var polling: Task<Void, Never>?
     private var requests: [String: Task<Void, Never>] = [:]
     var onInventory: ((UUID, [RemoteActivityEntry]) -> Void)?
+    var onOverviewEnd: ((LiveActivitySnapshot) -> Void)?
     var onSnapshotsChanged: (([LiveActivitySnapshot]) -> Void)?
     var onBecomeActive: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
@@ -661,6 +662,7 @@ final class ActivityCoordinator {
             newTurn: enriched.newTurn || changedServerTurn
         )
         if CodegActivityState.isTerminal(enriched.state) {
+            if let prior = liveSnapshots[key] { onOverviewEnd?(prior.replacing(state: contentState)) }
             if liveSnapshots.removeValue(forKey: key) != nil {
                 publishSnapshots()
             }

@@ -297,6 +297,7 @@ final class AppModel: ObservableObject {
         keepAlive.setLabActive(active)
     }
     private let openRelay: ActivityOpenRelay
+    let overviewBoard = OverviewBoard()
     private let activity: ActivityCoordinator
     private struct BackgroundChatKey: Hashable {
         let serverId: UUID
@@ -498,7 +499,12 @@ final class AppModel: ObservableObject {
             }
         }
         activity.onSnapshotsChanged = { [weak self] items in
-            self?.liveSessions = items
+            guard let self else { return }
+            self.liveSessions = items
+            self.overviewBoard.sync(items, model: self)
+        }
+        activity.onOverviewEnd = { [weak self] item in
+            self?.overviewBoard.finish(item)
         }
         activity.onBecomeActive = { [weak self] in
             self?.ensureLiveStreamsAlive()
@@ -674,8 +680,17 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    func openLiveSession(_ item: LiveActivitySnapshot) {
-        queueOpen(sessionId: item.sessionId, serverId: item.serverId.uuidString)
+    func overviewHistory(_ item: LiveActivitySnapshot) async throws -> [MessageTurn] {
+        guard let id = item.conversationId, let client = clientForServer(item.serverId.uuidString) else {
+            throw URLError(.notConnectedToInternet)
+        }
+        let (history, _) = try await client.history(["conversationId": id, "tailTurns": 40])
+        let detail = history.detail
+        if !CodegActivityState.isTerminal(item.state.activityState), let stamp = detail.inFlightUserTurnId,
+           let index = detail.turns.lastIndex(where: { $0.role == "user" && $0.id == stamp }) {
+            return Array(detail.turns.prefix(index))
+        }
+        return detail.turns
     }
 
     func warmConversationSummary(id: Int) -> DbConversationSummary? {
@@ -694,9 +709,56 @@ final class AppModel: ObservableObject {
         activity.handle("activity.sync", id: UUID().uuidString, payload: [:])
     }
 
+    // Reuse a warm chat or restore this exact server/conversation without touching the foreground route.
+    private func continueOverviewChat(_ item: LiveActivitySnapshot, text: String) async -> (ok: Bool, notice: String?) {
+        let server = item.serverId
+        guard let id = item.conversationId, let client = clientForServer(server.uuidString) else {
+            return (false, "会话已不可用")
+        }
+        let key = BackgroundChatKey(serverId: server, conversationId: id)
+        do {
+            let session: ChatSession
+            if let warm = chat(serverId: server, id: id) {
+                session = warm
+            } else {
+                let row: DbConversationSummary
+                if let cached = liveConversationSummary(serverId: server, conversationId: id) { row = cached }
+                else { row = try await client.getFolderConversation(conversationId: id, tailTurns: 1).summary }
+                let folder: FolderDetail?
+                if server == activeServerId, let local = folders.first(where: { $0.id == row.folderId }) {
+                    folder = local
+                } else {
+                    folder = try await client.listAllFolderDetails().first { $0.id == row.folderId }
+                }
+                guard row.id == id, store.server(server) != nil, !Task.isCancelled else { return (false, "会话已不可用") }
+                if let warm = chat(serverId: server, id: id) { session = warm }
+                else {
+                    if let observer = remoteActivities.take(server: server, id: id) {
+                        observer.promoteFromActivityObserver(folder: folder, agentDisplayName: agentDisplayName(row.agentType))
+                        session = observer
+                    } else {
+                        session = ChatSession(client: client, serverId: server, agentType: row.agentType,
+                                              agentDisplayName: agentDisplayName(row.agentType), conversation: row, folder: folder)
+                    }
+                    configureChat(session, serverID: server, isDraft: false)
+                    backgroundChats[key] = session
+                    session.setKeepAliveInBackground(true)
+                    activity.retainChat(serverId: server, id: id)
+                }
+            }
+            guard !session.isPrompting, !session.isCompacting else { return (false, "会话已开始新回合，请确认后再发送") }
+            await session.send(text: text, attachments: [])
+            if let error = session.errorMessage { return (false, error) }
+            return (true, "新指令已发送")
+        } catch { return (false, readable(error)) }
+    }
+
     func sendLiveSessionText(_ item: LiveActivitySnapshot, text: String) async -> (ok: Bool, notice: String?) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (false, nil) }
+        if CodegActivityState.isTerminal(item.state.activityState) {
+            return await continueOverviewChat(item, text: trimmed)
+        }
         if let session = liveChatSession(for: item) {
             if session.isCompacting {
                 return (false, "正在压缩上下文，请稍候")
@@ -873,6 +935,13 @@ final class AppModel: ObservableObject {
     }
 
     func applyLocalConversationStatus(id: Int, status: String, serverId: UUID? = nil) {
+        if let server = serverId ?? activeServerId {
+            if status == "in_progress", let prompt = (chat(serverId: server, id: id) ?? remoteActivities.session(server: server, id: id))?.pendingUserText {
+                overviewBoard.receivePrompt(server: server, id: id, text: prompt)
+            } else if status == "cancelled" {
+                overviewBoard.receivePrompt(server: server, id: id, text: nil)
+            }
+        }
         if let serverId, serverId != activeServerId { return }
         statusGrace.record(id: id, status: status)
         workspaceRevision += 1
@@ -1416,6 +1485,7 @@ final class AppModel: ObservableObject {
         remoteClients.removeValue(forKey: id)
         stopBackgroundChats(for: id)
         remoteActivities.remove(server: id)
+        overviewBoard.forget(server: id)
         store.remove(id)
         configureActivityServers()
         servers = store.servers
@@ -1569,35 +1639,49 @@ final class AppModel: ObservableObject {
                 initialKeysmithRewrite: UserDefaults.standard.object(forKey: Self.ksRewriteKey) == nil ? nil : draftKeysmithRewrite
             )
         }
+        configureChat(session, serverID: server.id, isDraft: conversation == nil)
+        activity.selectActivity(serverId: server.id, sessionId: targetId.map(String.init))
+        if activeChatSession !== session {
+            observedAssistant = nil
+            keepAlive.endTurn(reason: "session_switched")
+        }
+        activeChatSession = session
+        if session.turnStartedAtMs != nil {
+            let key = "chat:\(ObjectIdentifier(session).hashValue):\(session.turnEpoch)"
+            keepAlive.beginTurn(key: key, reason: "session_restored")
+        }
+        return session
+    }
+
+    private func configureChat(_ session: ChatSession, serverID: UUID, isDraft: Bool) {
         session.onConversationChanged = { [weak self] in
             Task { @MainActor in await self?.refresh() }
         }
         session.onConversationStatusChanged = { [weak self] id, status in
-            self?.applyLocalConversationStatus(id: id, status: status, serverId: server.id)
+            self?.applyLocalConversationStatus(id: id, status: status, serverId: serverID)
         }
-        activity.selectActivity(serverId: server.id, sessionId: targetId.map(String.init))
         session.onActivity = { [weak self, weak session] signal in
             guard let self, let session else { return }
-            let visible = self.activeServerId == server.id && self.activeChatSession === session
+            let visible = self.activeServerId == serverID && self.activeChatSession === session
             let retained = session.conversationId.flatMap {
-                self.backgroundChats[BackgroundChatKey(serverId: server.id, conversationId: $0)]
+                self.backgroundChats[BackgroundChatKey(serverId: serverID, conversationId: $0)]
             } === session
             guard visible || retained else { return }
-            if visible && (signal.newTurn || (conversation == nil && session.conversationId != nil)) {
-                self.activity.selectActivity(serverId: server.id, sessionId: signal.sessionId)
+            if visible && (signal.newTurn || (isDraft && session.conversationId != nil)) {
+                self.activity.selectActivity(serverId: serverID, sessionId: signal.sessionId)
             }
-            self.activityUpdate(signal, origin: server.id)
+            self.activityUpdate(signal, origin: serverID)
         }
         session.onTurnStartedChanged = { [weak self, weak session] convId, ms in
             guard let self, let session else { return }
-            self.saveTurnStartedAtMs(ms, conversationId: convId, serverId: server.id)
-            if self.activeServerId == server.id, ms == nil, let convId,
+            self.saveTurnStartedAtMs(ms, conversationId: convId, serverId: serverID)
+            if self.activeServerId == serverID, ms == nil, let convId,
                self.conversationSummaries.first(where: { $0.id == convId })?.status == "in_progress" {
                 self.scheduleWorkspaceReload(delayMs: 350)
             }
-            guard self.activeServerId == server.id && self.activeChatSession === session else {
+            guard self.activeServerId == serverID && self.activeChatSession === session else {
                 if ms == nil, let id = session.conversationId {
-                    let key = BackgroundChatKey(serverId: server.id, conversationId: id)
+                    let key = BackgroundChatKey(serverId: serverID, conversationId: id)
                     if self.backgroundChats[key] === session {
                         self.finishBackgroundChat(session, key: key)
                     }
@@ -1620,16 +1704,6 @@ final class AppModel: ObservableObject {
             guard let self, let session, self.activeChatSession === session else { return }
             self.keepAlive.endTurn(reason: "session_stop")
         }
-        if activeChatSession !== session {
-            observedAssistant = nil
-            keepAlive.endTurn(reason: "session_switched")
-        }
-        activeChatSession = session
-        if session.turnStartedAtMs != nil {
-            let key = "chat:\(ObjectIdentifier(session).hashValue):\(session.turnEpoch)"
-            keepAlive.beginTurn(key: key, reason: "session_restored")
-        }
-        return session
     }
 
     func uploadAttachment(data: Data, fileName: String, mimeType: String?) async -> PromptAttachment? {

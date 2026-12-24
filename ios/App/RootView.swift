@@ -47,7 +47,6 @@ struct RootView: View {
     @State private var activePersonalBotId: Int? = nil
     @State private var sheet: RootSheet?
     @State private var showLiveOverview = false
-    @State private var overviewExitToSession = false
     @State private var configureAfterFolder = false
     @State private var didLoad = false
     @State private var skippedRestore = false
@@ -154,8 +153,8 @@ struct RootView: View {
                         sheet = .switcher
                     },
                     onOpenLiveOverview: {
-                        setDrawer(false)
-                        overviewExitToSession = false
+                        model.overviewBoard.visible = true
+                        model.overviewBoard.sync(model.liveSessions, model: model)
                         withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
                             showLiveOverview = true
                         }
@@ -172,39 +171,18 @@ struct RootView: View {
             if showLiveOverview {
                 LiveOverviewView(
                     voiceUI: model.voiceUI,
-                    onSelectSession: { item in
-                        overviewExitToSession = true
-                        model.openLiveSession(item)
-                        withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
-                            showLiveOverview = false
-                        }
-                    },
-                    onSelectConversation: { serverId, cid in
-                        overviewExitToSession = true
-                        model.queueOpen(sessionId: String(cid), serverId: serverId.uuidString)
-                        withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
-                            showLiveOverview = false
-                        }
-                    },
+                    board: model.overviewBoard,
                     onClose: {
-                        overviewExitToSession = false
                         withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.88)) {
                             showLiveOverview = false
                         }
                     }
                 )
-                .transition(
-                    .asymmetric(
-                        insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.96)).combined(with: .opacity),
-                        removal: overviewExitToSession
-                            ? .scale(scale: 1.05).combined(with: .opacity)
-                            : .move(edge: .bottom).combined(with: .scale(scale: 0.97)).combined(with: .opacity)
-                    )
-                )
+                .transition(.move(edge: .bottom))
+                .onDisappear { model.overviewBoard.visible = false }
                 .zIndex(85)
             }
         }
-        .animation(.interactiveSpring(response: 0.34, dampingFraction: 0.88), value: showLiveOverview)
         .overlay(alignment: .bottom) {
             if let toast = model.foregroundToast {
                 ForegroundToastBannerView(
@@ -544,7 +522,6 @@ struct RootView: View {
         activePersonalBotId = targetId
         isViewingPersonalAgent = true
         if showLiveOverview {
-            overviewExitToSession = true
             withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
                 showLiveOverview = false
             }
@@ -561,7 +538,6 @@ struct RootView: View {
         guard let id = model.pendingOpenConversationId else { return false }
         isViewingPersonalAgent = false
         if showLiveOverview {
-            overviewExitToSession = true
             withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
                 showLiveOverview = false
             }

@@ -62,10 +62,11 @@ struct LiveOverviewView: View {
     @ObservedObject var voiceUI: VoiceUIState
     @Environment(\.codegPalette) private var palette
 
-    var onSelectSession: (LiveActivitySnapshot) -> Void
-    var onSelectConversation: (UUID, Int) -> Void
+    @ObservedObject var board: OverviewBoard
+    @GestureState private var pull: CGFloat = 0
     var onClose: () -> Void
 
+    @State private var preview: String?
     @State private var selectedServerId: UUID? = nil
     @State private var drafts: [String: String] = [:]
     @State private var voiceTargetKey: String? = nil
@@ -73,12 +74,11 @@ struct LiveOverviewView: View {
     @State private var busySendingKeys: Set<String> = []
     @State private var busyStoppingKeys: Set<String> = []
     @State private var cardFeedback: [String: (text: String, isError: Bool)] = [:]
-    @State private var keyboardHeight: CGFloat = 0
     @FocusState private var focusedCardKey: String?
 
     private var serverBuckets: [(id: UUID, name: String, count: Int)] {
         var counts: [UUID: (name: String, count: Int)] = [:]
-        for item in model.liveSessions {
+        for item in board.nodes.map(\.item) {
             let fallback = model.servers.first { $0.id == item.serverId }?.name ?? "服务器"
             let label = item.serverName.isEmpty ? fallback : item.serverName
             counts[item.serverId] = (label, (counts[item.serverId]?.count ?? 0) + 1)
@@ -93,35 +93,59 @@ struct LiveOverviewView: View {
         return orderedServers + extras.sorted { $0.1 < $1.1 }
     }
 
-    private var filteredItems: [LiveActivitySnapshot] {
-        guard let selectedServerId else { return model.liveSessions }
-        return model.liveSessions.filter { $0.serverId == selectedServerId }
-    }
-
-    private var groupedItems: [LiveOverviewGroup] {
-        LiveOverviewGrouping.build(items: filteredItems) { item in
-            model.liveParentConversationId(for: item)
-        }
+    private var filteredNodes: [OverviewNode] {
+        guard let selectedServerId else { return board.nodes }
+        return board.nodes.filter { $0.item.serverId == selectedServerId }
     }
 
     private var waitingCount: Int {
-        filteredItems.filter(\.isWaiting).count
+        filteredNodes.filter { $0.agent == nil && $0.item.isWaiting }.count
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            topHeader
-            if serverBuckets.count > 1 {
+            Capsule().fill(.white).frame(width: 42, height: 5)
+                .shadow(color: .black.opacity(0.3), radius: 1)
+                .frame(maxWidth: .infinity).frame(height: 28).contentShape(Rectangle())
+                .gesture(DragGesture(coordinateSpace: .global)
+                    .updating($pull) { value, state, transaction in
+                        transaction.animation = .interactiveSpring()
+                        state = max(0, value.translation.height)
+                    }
+                    .onEnded { value in
+                        if value.translation.height > 78 || value.predictedEndTranslation.height > 180 {
+                            if preview != nil { withAnimation(.easeInOut(duration: 0.21)) { preview = nil } }
+                            else { onClose() }
+                        }
+                    })
+                .accessibilityLabel("下拉关闭全览")
+            if preview != nil {
+                HStack {
+                    Text("会话预览").font(.headline).foregroundStyle(palette.text)
+                    Spacer()
+                    Button {
+                        focusedCardKey = nil
+                        withAnimation(.easeInOut(duration: 0.21)) { preview = nil }
+                    } label: {
+                        Image(systemName: "xmark").frame(width: 44, height: 44)
+                    }.accessibilityLabel("返回全览")
+                }.frame(height: 52).padding(.horizontal, 14)
+            } else { topHeader }
+            if serverBuckets.count > 1 && preview == nil {
                 serverFilterBar
             }
             contentArea
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.background.ignoresSafeArea())
-        .onAppear {
-            model.refreshLiveOverview()
-        }
+        .background(palette.background, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24).stroke(palette.borderStrong, lineWidth: 0.7))
+        .padding(.horizontal, 5).padding(.top, 8)
+        .offset(y: pull)
+        .background(Color.black.opacity(0.4).ignoresSafeArea())
+        .onAppear { drafts = board.drafts }
         .onDisappear {
+            board.drafts = drafts
             if voiceTargetKey != nil && (voiceUI.isRecording || voiceUI.isStoppingSpeech) {
                 model.cancelSpeech()
             }
@@ -152,16 +176,8 @@ struct LiveOverviewView: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            withAnimation(.easeOut(duration: 0.24)) {
-                keyboardHeight = frame.height
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            withAnimation(.easeOut(duration: 0.22)) {
-                keyboardHeight = 0
-            }
+        .onChange(of: board.nodes.map(\.id)) { _, _ in
+            if filteredNodes.isEmpty || serverBuckets.count < 2 { selectedServerId = nil }
         }
     }
 
@@ -174,11 +190,11 @@ struct LiveOverviewView: View {
                         .foregroundStyle(palette.text)
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(filteredItems.isEmpty ? palette.textTertiary : palette.success)
+                            .fill(filteredNodes.isEmpty ? palette.textTertiary : palette.success)
                             .frame(width: 6, height: 6)
-                        Text("\(filteredItems.count) 进行中")
+                        Text("\(filteredNodes.count) 张卡片")
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(filteredItems.isEmpty ? palette.textSecondary : palette.text)
+                            .foregroundStyle(filteredNodes.isEmpty ? palette.textSecondary : palette.text)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -238,7 +254,7 @@ struct LiveOverviewView: View {
             HStack(spacing: 7) {
                 filterPill(
                     title: "全部",
-                    count: model.liveSessions.count,
+                    count: board.nodes.count,
                     selected: selectedServerId == nil
                 ) {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -291,77 +307,18 @@ struct LiveOverviewView: View {
         .buttonStyle(CodegButtonStyle())
     }
 
-    private var contentArea: some View {
-        ScrollViewReader { proxy in
-            Group {
-                if groupedItems.isEmpty {
-                    emptyState
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 12) {
-                            ForEach(groupedItems) { group in
-                                VStack(alignment: .leading, spacing: 0) {
-                                    cardView(
-                                        for: group.primary,
-                                        isSubagentCard: group.isOrphanSubagent,
-                                        orphanParentId: group.orphanParentId,
-                                        attachedChildConversationIds: Set(group.children.compactMap(\.conversationId)),
-                                        hasConnectedChildren: !group.children.isEmpty
-                                    )
-                                    .id(group.primary.key)
-
-                                    if !group.children.isEmpty {
-                                        VStack(spacing: 8) {
-                                            ForEach(group.children) { child in
-                                                HStack(alignment: .top, spacing: 0) {
-                                                    SubagentBranchGuide(
-                                                        isLast: child.id == group.children.last?.id,
-                                                        tint: palette.accent.opacity(0.5)
-                                                    )
-                                                    .frame(width: 22)
-
-                                                    cardView(
-                                                        for: child,
-                                                        isSubagentCard: true,
-                                                        orphanParentId: nil,
-                                                        attachedChildConversationIds: [],
-                                                        hasConnectedChildren: false
-                                                    )
-                                                    .id(child.key)
-                                                }
-                                            }
-                                        }
-                                        .padding(.top, 8)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 10)
-                        .padding(.bottom, max(20, keyboardHeight > 0 ? 18 : 24))
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .refreshable {
-                        model.refreshLiveOverview()
-                        try? await Task.sleep(for: .milliseconds(350))
-                    }
-                    .onChange(of: focusedCardKey) { _, key in
-                        guard let key else { return }
-                        scrollFocusedCard(proxy: proxy, key: key)
-                    }
-                    .onChange(of: keyboardHeight) { _, height in
-                        guard height > 0, let key = focusedCardKey else { return }
-                        scrollFocusedCard(proxy: proxy, key: key)
-                    }
+    @ViewBuilder private var contentArea: some View {
+        if filteredNodes.isEmpty {
+            emptyState
+        } else {
+            OverviewCanvas(board: board, nodes: filteredNodes, preview: $preview, focused: focusedCardKey, close: { node in
+                if voiceTargetKey == node.id { model.cancelSpeech(); voiceTargetKey = nil }
+                drafts[node.id] = nil
+                board.close(node)
+            }) { node, expanded, open in
+                OverviewNodeBody(node: node, expanded: expanded, open: open) { item in
+                    cardView(for: item, node: node, expanded: expanded, open: open)
                 }
-            }
-        }
-    }
-
-    private func scrollFocusedCard(proxy: ScrollViewProxy, key: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            withAnimation(.easeOut(duration: 0.24)) {
-                proxy.scrollTo(key, anchor: .bottom)
             }
         }
     }
@@ -402,12 +359,9 @@ struct LiveOverviewView: View {
     @ViewBuilder
     private func cardView(
         for item: LiveActivitySnapshot,
-        isSubagentCard: Bool,
-        orphanParentId: Int?,
-        attachedChildConversationIds: Set<Int>,
-        hasConnectedChildren: Bool
+        node: OverviewNode, expanded: Bool, open: @escaping () -> Void
     ) -> some View {
-        let session = model.liveChatSession(for: item)
+        let session = node.ended ? nil : model.liveChatSession(for: item)
         let draftBinding = Binding<String>(
             get: { drafts[item.key] ?? "" },
             set: { drafts[item.key] = $0 }
@@ -428,11 +382,12 @@ struct LiveOverviewView: View {
         let showServerBadge = model.servers.count > 1 && !resolvedServerName.isEmpty
         LiveOverviewSessionCard(
             item: resolvedItem,
+            node: node,
+            expanded: expanded,
             session: session,
-            isSubagentCard: isSubagentCard,
-            orphanParentId: orphanParentId,
-            attachedChildConversationIds: attachedChildConversationIds,
-            hasConnectedChildren: hasConnectedChildren,
+            isSubagentCard: node.parent != nil,
+            orphanParentId: nil,
+            hasConnectedChildren: board.nodes.contains { $0.parent == item.key },
             showServerBadge: showServerBadge,
             draft: draftBinding,
             focusedKey: $focusedCardKey,
@@ -441,10 +396,7 @@ struct LiveOverviewView: View {
             isRecordingVoice: voiceTargetKey == item.key && (voiceUI.isRecording || voiceUI.isStoppingSpeech),
             speechAvailable: model.isSpeechInputAvailable,
             feedback: cardFeedback[item.key],
-            onTapOpen: { onSelectSession(item) },
-            onTapSubagentConversation: { cid in
-                onSelectConversation(item.serverId, cid)
-            },
+            onTapOpen: open,
             onSendText: { sendText(for: item) },
             onToggleVoice: { toggleVoice(for: item) },
             onStop: { stopSession(for: item) },
@@ -476,12 +428,15 @@ struct LiveOverviewView: View {
         if voiceTargetKey == item.key && voiceUI.isRecording {
             model.stopSpeech()
         }
+        let node = board.nodes.first { $0.id == item.key }
+        if node?.ended == true { node?.outgoing = text }
         busySendingKeys.insert(item.key)
         Task { @MainActor in
             defer { busySendingKeys.remove(item.key) }
             let result = await model.sendLiveSessionText(item, text: text)
+            if !result.ok { node?.outgoing = nil }
             if result.ok {
-                drafts[item.key] = ""
+                if drafts[item.key]?.trimmingCharacters(in: .whitespacesAndNewlines) == text { drafts[item.key] = "" }
                 if focusedCardKey == item.key { focusedCardKey = nil }
             }
             if let notice = result.notice, !notice.isEmpty {
@@ -541,47 +496,15 @@ struct LiveOverviewView: View {
     }
 }
 
-private struct SubagentBranchGuide: View {
-    let isLast: Bool
-    let tint: Color
-
-    var body: some View {
-        GeometryReader { geo in
-            Path { path in
-                let x: CGFloat = 10
-                let cornerY: CGFloat = 24
-                let r: CGFloat = 7
-                path.move(to: CGPoint(x: x, y: -8))
-                if isLast {
-                    path.addLine(to: CGPoint(x: x, y: cornerY - r))
-                    path.addQuadCurve(
-                        to: CGPoint(x: x + r, y: cornerY),
-                        control: CGPoint(x: x, y: cornerY)
-                    )
-                    path.addLine(to: CGPoint(x: geo.size.width - 2, y: cornerY))
-                } else {
-                    path.addLine(to: CGPoint(x: x, y: geo.size.height + 8))
-                    path.move(to: CGPoint(x: x, y: cornerY - r))
-                    path.addQuadCurve(
-                        to: CGPoint(x: x + r, y: cornerY),
-                        control: CGPoint(x: x, y: cornerY)
-                    )
-                    path.addLine(to: CGPoint(x: geo.size.width - 2, y: cornerY))
-                }
-            }
-            .stroke(tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-        }
-    }
-}
-
 private struct LiveOverviewSessionCard: View {
     @Environment(\.codegPalette) private var palette
 
     let item: LiveActivitySnapshot
+    let node: OverviewNode
+    let expanded: Bool
     let session: ChatSession?
     let isSubagentCard: Bool
     let orphanParentId: Int?
-    let attachedChildConversationIds: Set<Int>
     let hasConnectedChildren: Bool
     let showServerBadge: Bool
     @Binding var draft: String
@@ -593,7 +516,6 @@ private struct LiveOverviewSessionCard: View {
     let feedback: (text: String, isError: Bool)?
 
     var onTapOpen: () -> Void
-    var onTapSubagentConversation: (Int) -> Void
     var onSendText: () -> Void
     var onToggleVoice: () -> Void
     var onStop: () -> Void
@@ -606,11 +528,12 @@ private struct LiveOverviewSessionCard: View {
         if let session {
             LiveOverviewConnectedCardBody(
                 item: item,
+                node: node,
+                expanded: expanded,
                 session: session,
                 liveStore: session.liveStore,
                 isSubagentCard: isSubagentCard,
                 orphanParentId: orphanParentId,
-                attachedChildConversationIds: attachedChildConversationIds,
                 hasConnectedChildren: hasConnectedChildren,
                 showServerBadge: showServerBadge,
                 draft: $draft,
@@ -621,7 +544,6 @@ private struct LiveOverviewSessionCard: View {
                 speechAvailable: speechAvailable,
                 feedback: feedback,
                 onTapOpen: onTapOpen,
-                onTapSubagentConversation: onTapSubagentConversation,
                 onSendText: onSendText,
                 onToggleVoice: onToggleVoice,
                 onStop: onStop,
@@ -633,15 +555,15 @@ private struct LiveOverviewSessionCard: View {
         } else {
             LiveOverviewCardFrame(
                 item: item,
+                node: node,
+                expanded: expanded,
                 isSubagentCard: isSubagentCard,
                 orphanParentId: orphanParentId,
                 hasConnectedChildren: hasConnectedChildren,
                 showServerBadge: showServerBadge,
-                userPromptText: nil,
-                steeringBubbles: [],
+                userPromptText: node.ended ? node.prompt : node.outgoing,
+                blocks: node.frozen,
                 compactionStatus: item.state.compactPhase == "压缩" ? "in_progress" : nil,
-                inlineSubagents: [],
-                liveReplyText: item.state.compactPhase == "回复" && !item.state.summaryText.isEmpty ? item.state.summaryText : nil,
                 pendingQuestion: nil,
                 pendingPermission: nil,
                 planApprovalText: nil,
@@ -654,7 +576,6 @@ private struct LiveOverviewSessionCard: View {
                 speechAvailable: speechAvailable,
                 feedback: feedback,
                 onTapOpen: onTapOpen,
-                onTapSubagentConversation: onTapSubagentConversation,
                 onSendText: onSendText,
                 onToggleVoice: onToggleVoice,
                 onStop: onStop,
@@ -669,11 +590,12 @@ private struct LiveOverviewSessionCard: View {
 
 private struct LiveOverviewConnectedCardBody: View {
     let item: LiveActivitySnapshot
+    let node: OverviewNode
+    let expanded: Bool
     @ObservedObject var session: ChatSession
     @ObservedObject var liveStore: LiveBlocksStore
     let isSubagentCard: Bool
     let orphanParentId: Int?
-    let attachedChildConversationIds: Set<Int>
     let hasConnectedChildren: Bool
     let showServerBadge: Bool
     @Binding var draft: String
@@ -685,7 +607,6 @@ private struct LiveOverviewConnectedCardBody: View {
     let feedback: (text: String, isError: Bool)?
 
     var onTapOpen: () -> Void
-    var onTapSubagentConversation: (Int) -> Void
     var onSendText: () -> Void
     var onToggleVoice: () -> Void
     var onStop: () -> Void
@@ -698,22 +619,8 @@ private struct LiveOverviewConnectedCardBody: View {
         if let pending = session.pendingUserText?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
             return pending
         }
-        for turn in session.turns.reversed() where turn.role == "user" {
-            for block in turn.blocks {
-                if case .text(let text) = block {
-                    let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty { return clean }
-                }
-            }
-        }
-        return nil
-    }
-
-    private var steeringBubbles: [LiveFeedbackBubble] {
-        liveStore.blocks.compactMap { block in
-            if case .steering(let bubble) = block.kind { return bubble }
-            return nil
-        }
+        if !session.pendingUserImages.isEmpty { return "[图片]" }
+        return node.outgoing
     }
 
     private var compactionStatus: String? {
@@ -727,42 +634,6 @@ private struct LiveOverviewConnectedCardBody: View {
         return item.state.compactPhase == "压缩" ? "in_progress" : nil
     }
 
-    private var visibleInlineSubagents: [SubagentItem] {
-        session.subagents.filter { sub in
-            if let cid = sub.childConversationId, attachedChildConversationIds.contains(cid) {
-                return false
-            }
-            return sub.isRunning || !sub.outputText.isEmpty || !sub.thinkingText.isEmpty
-        }
-    }
-
-    private var liveReplyText: String? {
-        for block in liveStore.blocks.reversed() {
-            switch block.kind {
-            case .text(let value):
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            case .toolCall:
-                return nil
-            default:
-                continue
-            }
-        }
-        return nil
-    }
-
-    private var enrichedDisplayState: CodegActivityAttributes.ContentState {
-        var state = item.state
-        if state.activityState == CodegActivityState.running, !liveStore.blocks.isEmpty {
-            let steps = ActivityPreview.steps(in: liveStore.blocks)
-            if !steps.isEmpty {
-                if state.detail == nil { state.detail = IslandDetail() }
-                state.detail?.steps = steps
-            }
-        }
-        return state
-    }
-
     private var planApprovalText: String? {
         guard let plan = session.pendingPlanApproval else { return nil }
         let trimmed = plan.planMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -772,19 +643,19 @@ private struct LiveOverviewConnectedCardBody: View {
     var body: some View {
         LiveOverviewCardFrame(
             item: item,
+            node: node,
+            expanded: expanded,
             isSubagentCard: isSubagentCard,
             orphanParentId: orphanParentId,
             hasConnectedChildren: hasConnectedChildren,
             showServerBadge: showServerBadge,
             userPromptText: userPromptText,
-            steeringBubbles: steeringBubbles,
+            blocks: liveStore.blocks,
             compactionStatus: compactionStatus,
-            inlineSubagents: visibleInlineSubagents,
-            liveReplyText: liveReplyText,
             pendingQuestion: session.pendingQuestion,
             pendingPermission: session.pendingPermission,
             planApprovalText: planApprovalText,
-            displayState: enrichedDisplayState,
+            displayState: item.state,
             draft: $draft,
             focusedKey: focusedKey,
             isSending: isSending,
@@ -793,7 +664,6 @@ private struct LiveOverviewConnectedCardBody: View {
             speechAvailable: speechAvailable,
             feedback: feedback,
             onTapOpen: onTapOpen,
-            onTapSubagentConversation: onTapSubagentConversation,
             onSendText: onSendText,
             onToggleVoice: onToggleVoice,
             onStop: onStop,
@@ -809,15 +679,15 @@ private struct LiveOverviewCardFrame: View {
     @Environment(\.codegPalette) private var palette
 
     let item: LiveActivitySnapshot
+    let node: OverviewNode
+    let expanded: Bool
     let isSubagentCard: Bool
     let orphanParentId: Int?
     let hasConnectedChildren: Bool
     let showServerBadge: Bool
     let userPromptText: String?
-    let steeringBubbles: [LiveFeedbackBubble]
+    let blocks: [LiveBlock]
     let compactionStatus: String?
-    let inlineSubagents: [SubagentItem]
-    let liveReplyText: String?
     let pendingQuestion: PendingQuestion?
     let pendingPermission: PendingPermission?
     let planApprovalText: String?
@@ -832,7 +702,6 @@ private struct LiveOverviewCardFrame: View {
     let feedback: (text: String, isError: Bool)?
 
     var onTapOpen: () -> Void
-    var onTapSubagentConversation: (Int) -> Void
     var onSendText: () -> Void
     var onToggleVoice: () -> Void
     var onStop: () -> Void
@@ -904,7 +773,7 @@ private struct LiveOverviewCardFrame: View {
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1.5)
                                 .background(Color.purple.opacity(0.15), in: Capsule())
-                            } else if hasConnectedChildren || !inlineSubagents.isEmpty {
+                            } else if hasConnectedChildren {
                                 HStack(spacing: 2.5) {
                                     Image(systemName: "point.3.connected.trianglepath.dotted")
                                         .font(.system(size: 9, weight: .semibold))
@@ -925,12 +794,14 @@ private struct LiveOverviewCardFrame: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     HStack(spacing: 5) {
-                        Text(timerStartDate, style: .timer)
+                        if !node.ended {
+                            Text(timerStartDate, style: .timer)
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.textSecondary)
                             .multilineTextAlignment(.trailing)
                             .frame(minWidth: 38, alignment: .trailing)
 
+                        }
                         OverviewPhaseBadge(state: displayState)
                     }
                     .layoutPriority(1)
@@ -939,189 +810,8 @@ private struct LiveOverviewCardFrame: View {
             }
             .buttonStyle(.plain)
 
-            // 2. My current input / prompt
-            if let prompt = userPromptText {
-                Button(action: onTapOpen) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("我")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(palette.accentSoft, in: Capsule())
-                        Text(CodegPlainText.cleanSummary(prompt, maxChars: 140))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(palette.muted.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            // 3. Context compaction status banner (active or occurred in this turn)
-            if let compactionStatus {
-                HStack(spacing: 6) {
-                    if isCompactingActive {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.teal)
-                            .scaleEffect(0.85)
-                    } else {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.teal)
-                    }
-                    Text(ContextCompaction.statusText(status: compactionStatus))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.teal)
-                    Spacer()
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.teal.opacity(0.28), lineWidth: 0.5)
-                )
-            }
-
-            // 4. Mid-turn interjections ("插话")
-            if !steeringBubbles.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(steeringBubbles.suffix(2))) { bubble in
-                        HStack(alignment: .top, spacing: 6) {
-                            HStack(spacing: 3) {
-                                Image(systemName: "arrow.turn.down.right")
-                                    .font(.system(size: 9, weight: .bold))
-                                Text("插话")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(palette.warning)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(palette.warning.opacity(0.16), in: Capsule())
-
-                            Text(bubble.text.isEmpty ? "[附件]" : CodegPlainText.cleanSummary(bubble.text, maxChars: 110))
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.text)
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Text(bubble.status == "queued" || bubble.status == "pending" ? "排队" : "已送达")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(palette.textTertiary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(palette.warning.opacity(0.22), lineWidth: 0.5)
-                )
-            }
-
-            // 5. Rolling telemetry steps + scrollable full reply OR scrollable Interaction controls
-            if displayState.activityState == CodegActivityState.waiting {
-                interactionSection
-            } else {
-                Button(action: onTapOpen) {
-                    IslandProgress(state: displayState, expanded: false)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: liveReplyText != nil ? (isSubagentCard ? 76 : 92) : (isSubagentCard ? 96 : 122))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            telemetryViewportBackground,
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .stroke(Color.white.opacity(0.07), lineWidth: 0.5)
-                        )
-                }
-                .buttonStyle(.plain)
-
-                if let reply = liveReplyText, !reply.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "text.bubble")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.cyan)
-                            Text("实时回复 · 可滑动查看全文")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(palette.textSecondary)
-                            Spacer()
-                        }
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Text(reply)
-                                .font(.system(size: 13))
-                                .foregroundStyle(palette.text)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                                .padding(.trailing, 4)
-                        }
-                        .frame(minHeight: 44, maxHeight: isSubagentCard ? 130 : 185)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(Color.cyan.opacity(0.25), lineWidth: 0.6)
-                    )
-                }
-            }
-
-            // 6. Inline spawned subagents (when subagents run inline inside this parent session)
-            if !inlineSubagents.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(inlineSubagents.suffix(3))) { sub in
-                        Button {
-                            if let cid = sub.childConversationId {
-                                onTapSubagentConversation(cid)
-                            } else {
-                                onTapOpen()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrow.turn.down.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.purple.opacity(0.85))
-                                Circle()
-                                    .fill(subagentDotColor(sub))
-                                    .frame(width: 6, height: 6)
-                                Text(sub.title.isEmpty ? sub.agentName : sub.title)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.text)
-                                    .lineLimit(1)
-                                if let excerpt = subagentExcerpt(sub) {
-                                    Text(excerpt)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(palette.textSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 2)
-                                Text(subagentStatusText(sub))
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(subagentDotColor(sub))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color.purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color.purple.opacity(0.22), lineWidth: 0.5)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+            OverviewOutput(node: node, expanded: expanded, prompt: userPromptText, blocks: blocks) {
+                if item.isWaiting { interactionSection }
             }
 
             // 7. Inline toast feedback (after sending text / stopping / voice error)
@@ -1134,7 +824,7 @@ private struct LiveOverviewCardFrame: View {
             }
 
             // 8. Persistent bottom input + voice + stop bar
-            actionInputBar
+            if !node.ended || item.conversationId != nil { actionInputBar }
         }
         .padding(isSubagentCard ? 10 : 12)
         .background(cardBackground, in: RoundedRectangle(cornerRadius: isSubagentCard ? 13 : 16, style: .continuous))
@@ -1149,7 +839,7 @@ private struct LiveOverviewCardFrame: View {
         let actions = displayState.actions
         VStack(alignment: .leading, spacing: 8) {
             if let q = pendingQuestion, q.questions.count == 1, let spec = q.questions.first, spec.isSecret != true {
-                ScrollView(.vertical, showsIndicators: true) {
+                Group {
                     VStack(alignment: .leading, spacing: 4) {
                         if let header = spec.header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
                             Text(header)
@@ -1164,10 +854,9 @@ private struct LiveOverviewCardFrame: View {
                     }
                     .padding(.trailing, 4)
                 }
-                .frame(minHeight: 30, maxHeight: 135)
 
                 if !spec.options.isEmpty {
-                    ScrollView(.vertical, showsIndicators: true) {
+                    Group {
                         VStack(spacing: 6) {
                             ForEach(spec.options.indices, id: \.self) { index in
                                 let option = spec.options[index]
@@ -1218,7 +907,6 @@ private struct LiveOverviewCardFrame: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 190)
 
                     if spec.multiSelect {
                         let ordered = spec.options.map(\.label).filter { selectedMultiLabels.contains($0) }
@@ -1253,7 +941,7 @@ private struct LiveOverviewCardFrame: View {
                     .buttonStyle(CodegButtonStyle())
                 }
             } else if let q = pendingQuestion, q.questions.count > 1 {
-                ScrollView(.vertical, showsIndicators: true) {
+                Group {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(q.questions.indices, id: \.self) { idx in
                             Text("\(idx + 1). \(q.questions[idx].question)")
@@ -1265,7 +953,6 @@ private struct LiveOverviewCardFrame: View {
                     }
                     .padding(.trailing, 4)
                 }
-                .frame(minHeight: 40, maxHeight: 150)
 
                 Button(action: onTapOpen) {
                     HStack(spacing: 6) {
@@ -1279,7 +966,7 @@ private struct LiveOverviewCardFrame: View {
                 }
                 .buttonStyle(CodegButtonStyle())
             } else if let planText = planApprovalText {
-                ScrollView(.vertical, showsIndicators: true) {
+                Group {
                     Text(planText)
                         .font(.system(size: 13))
                         .foregroundStyle(.white)
@@ -1287,7 +974,6 @@ private struct LiveOverviewCardFrame: View {
                         .textSelection(.enabled)
                         .padding(.trailing, 4)
                 }
-                .frame(minHeight: 48, maxHeight: 200)
 
                 HStack(spacing: 8) {
                     Button(action: onPlanApprove) {
@@ -1309,7 +995,7 @@ private struct LiveOverviewCardFrame: View {
                     .buttonStyle(CodegButtonStyle())
                 }
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
+                Group {
                     Text(verbatim: pendingPermission?.toolCallTitle ?? displayState.displayText)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.white)
@@ -1317,7 +1003,6 @@ private struct LiveOverviewCardFrame: View {
                         .textSelection(.enabled)
                         .padding(.trailing, 4)
                 }
-                .frame(minHeight: 28, maxHeight: 130)
 
                 if !actions.isEmpty, let reqId = displayState.pendingRequestId {
                     let split = actions.count > 3 || (actions.count == 3 && displayState.compactPhase == "提问")
@@ -1397,7 +1082,7 @@ private struct LiveOverviewCardFrame: View {
         return HStack(spacing: 6) {
             HStack(spacing: 6) {
                 TextField(
-                    isRecordingVoice ? "正在语音输入…" : "插话或补充指令…",
+                    isRecordingVoice ? "正在语音输入…" : (node.ended ? "发送新指令…" : "插话或补充指令…"),
                     text: $draft,
                     axis: .vertical
                 )
@@ -1425,7 +1110,7 @@ private struct LiveOverviewCardFrame: View {
                     }
                     .buttonStyle(CodegButtonStyle())
                     .disabled(isSending)
-                    .accessibilityLabel("发送插话")
+                    .accessibilityLabel(node.ended ? "发送新指令" : "发送插话")
                 }
             }
             .padding(.horizontal, 10)
@@ -1456,50 +1141,33 @@ private struct LiveOverviewCardFrame: View {
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel(isRecordingVoice ? "停止语音输入" : "语音输入")
 
-            Button(action: onStop) {
-                Group {
-                    if isStopping {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(palette.destructive)
-                    } else {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(palette.destructive)
+            if !node.ended {
+                Button(action: onStop) {
+                    Group {
+                        if isStopping {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.destructive)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(palette.destructive)
+                        }
                     }
+                    .frame(width: 36, height: 36)
+                    .background(palette.destructive.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(palette.destructive.opacity(0.28), lineWidth: 0.6)
+                    )
                 }
-                .frame(width: 36, height: 36)
-                .background(palette.destructive.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(palette.destructive.opacity(0.28), lineWidth: 0.6)
-                )
+                .buttonStyle(CodegButtonStyle())
+                .disabled(isStopping)
+                .accessibilityLabel("停止当前会话")
             }
-            .buttonStyle(CodegButtonStyle())
-            .disabled(isStopping)
-            .accessibilityLabel("停止当前会话")
         }
     }
 
-    private func subagentDotColor(_ sub: SubagentItem) -> Color {
-        if sub.isRunning { return .orange }
-        if sub.status == "failed" || sub.status == "error" { return palette.destructive }
-        if sub.status == "cancelled" || sub.status == "canceled" { return palette.textTertiary }
-        return palette.success
-    }
-
-    private func subagentStatusText(_ sub: SubagentItem) -> String {
-        if sub.isRunning { return "运行中" }
-        if sub.status == "failed" || sub.status == "error" { return "失败" }
-        if sub.status == "cancelled" || sub.status == "canceled" { return "已停" }
-        return "完成"
-    }
-
-    private func subagentExcerpt(_ sub: SubagentItem) -> String? {
-        let raw = !sub.outputText.isEmpty ? sub.outputText : sub.thinkingText
-        let line = ActivityPreview.latestLine(raw, limit: 48)
-        return line.isEmpty ? nil : line
-    }
 }
 
 private struct OverviewPhaseBadge: View {

@@ -167,8 +167,16 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingUserText: String?
     @Published private(set) var pendingUserKeysmithSpans: [[KsRewriteSpan]]?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
-    private(set) var promptMessageId: String?
-    private(set) var inFlightUserTurnId: String?
+    @Published private(set) var promptMessageId: String?
+    @Published private(set) var inFlightUserTurnId: String?
+
+    // History may already contain the prompt, partial steps and steering shown by the live turn.
+    func historyPrefixCount(_ history: [MessageTurn], inFlight: String?) -> Int {
+        guard let id = promptMessageId, !id.isEmpty, id == inFlight,
+              pendingUserText?.isEmpty == false || !pendingUserImages.isEmpty else { return history.count }
+        return history.lastIndex { $0.role == "user" && $0.id == id } ?? history.count
+    }
+
     private(set) var historyRevision = 0
     private var historyRequest = 0
     private var historyHash: String?
@@ -733,6 +741,8 @@ final class ChatSession: ObservableObject {
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
         let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
+        let clientMessageId = UUID().uuidString
+        promptMessageId = clientMessageId
         pendingUserText = optimistic
         pendingUserKeysmithSpans = ksOptimisticSpans
         pendingUserImages = optimisticImages
@@ -756,6 +766,7 @@ final class ChatSession: ObservableObject {
                              turnId: nil, phaseLabel: cancelled ? "已取消" : "发送失败", summaryText: "", forceRefresh: true)
             }
             isPrompting = false
+            promptMessageId = nil
             pendingUserText = nil
             pendingUserKeysmithSpans = nil
             pendingUserImages = []
@@ -828,7 +839,7 @@ final class ChatSession: ObservableObject {
                 blocks: blocks,
                 folderId: folderId,
                 conversationId: conversationId,
-                clientMessageId: UUID().uuidString
+                clientMessageId: clientMessageId
             )
         } catch is CancellationError {
             finishUnsentTurn(cancelled: true)
@@ -1914,13 +1925,13 @@ final class ChatSession: ObservableObject {
         ownerRetries = ChatRetryBudget()
         phase = .connected
         let seq = intValue(frame["event_seq"]) ?? 0
+        // An older snapshot must not rewind the cursor and replay already displayed steps.
+        guard seq >= lastAppliedSeq else { return }
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
         ClientLog.shared.record("snapshot", "seq=\(seq) active=\(snapshot.hasActiveTurn) blocks=\(snapshot.liveBlocks.count)")
-        if seq >= lastAppliedSeq {
-            contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
-            let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            promptSuggestion = suggested?.isEmpty == false ? suggested : nil
-        }
+        contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
+        let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        promptSuggestion = suggested?.isEmpty == false ? suggested : nil
         if reconcileTerminalSnapshot && !snapshot.hasActiveTurn { clearTurnState() }
         reconcileTerminalSnapshot = false
         consumedFeedbackIds.removeAll()
@@ -1935,7 +1946,8 @@ final class ChatSession: ObservableObject {
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
-        promptMessageId = snapshot.pendingUserMessage?.messageId
+        if let message = snapshot.pendingUserMessage { promptMessageId = message.messageId }
+        else if optimisticUserText == nil && pendingUserImages.isEmpty { promptMessageId = nil }
         if let snapText = joinedUserText(snapshot.pendingUserMessage) {
             pendingUserText = snapText
         } else if optimisticUserText == nil && pendingUserImages.isEmpty {
@@ -2350,19 +2362,36 @@ final class ChatSession: ObservableObject {
             showTransientNotice("插话失败：\(message)")
         case .userMessage(let message):
             let text = joinedUserText(message)
-            if message.isInterjection(promptId: promptMessageId, hasLiveOutput: !liveBlocks.isEmpty, isPrompting: isPrompting) {
-                liveBlocks.adoptFeedback(LiveFeedbackBubble(id: message.messageId, text: text ?? "",
-                                                           images: extractedUserImages(message), status: "delivered"))
-                return
+            let imgs = extractedUserImages(message)
+            // Match only ambiguous user_message echoes by payload. Explicit feedback
+            // operations with identical content still own distinct server IDs.
+            if message.messageId != promptMessageId {
+                let existing = liveBlocks.contains { $0.id == "steering-\(message.messageId)" }
+                if !existing, text != nil || !imgs.isEmpty {
+                    let data = imgs.map(\.data)
+                    if promptMessageId != nil, text == pendingUserText,
+                       data == pendingUserImages.map(\.data) { return }
+                    if liveBlocks.contains(where: { block in
+                        guard case .steering(let note) = block.kind else { return false }
+                        return note.text == (text ?? "") && note.images.map(\.data) == data
+                    }) { return }
+                }
+                // Streamed steps alone do not prove that the first prompt has arrived.
+                if existing || (promptMessageId != nil && message.isInterjection(
+                    promptId: promptMessageId, hasLiveOutput: !liveBlocks.isEmpty, isPrompting: isPrompting
+                )) {
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(id: message.messageId, text: text ?? "",
+                                                               images: imgs, status: "delivered"))
+                    return
+                }
+                consumedFeedbackIds.removeAll()
             }
-            consumedFeedbackIds.removeAll()
             promptMessageId = message.messageId
             promptSuggestion = nil
             completedSummary = nil
             if let text, text != optimisticUserText {
                 pendingUserText = text
             }
-            let imgs = extractedUserImages(message)
             if !imgs.isEmpty {
                 pendingUserImages = imgs
             }

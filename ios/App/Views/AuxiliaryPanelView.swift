@@ -647,7 +647,8 @@ struct AuxiliaryPanelView: View {
     private func rebuildNavCache() async {
         navGeneration += 1
         let generation = navGeneration
-        let loaded = session.turns
+        let prefix = session.historyPrefixCount(session.turns, inFlight: session.inFlightUserTurnId)
+        let loaded = Array(session.turns.prefix(prefix))
         let earlier = session.navOutlineTurns
         let live = session.liveNavMessages
         let inFlight = session.inFlightUserTurnId
