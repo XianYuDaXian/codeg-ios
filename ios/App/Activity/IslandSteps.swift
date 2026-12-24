@@ -19,7 +19,10 @@ extension ActivityPreview {
                 label = "回复"
                 text = latestLine(value, limit: 96)
             case .toolCall(let tool):
-                if let detail = detail(for: [block]), let name = detail.tool {
+                if ContextCompaction.matches(tool.title) {
+                    label = "压缩"
+                    text = ContextCompaction.statusText(status: tool.status, isError: tool.isError)
+                } else if let detail = detail(for: [block]), let name = detail.tool {
                     label = detail.phase ?? "工具"
                     if let plus = detail.additions, let minus = detail.deletions, plus + minus > 0 {
                         additions = plus

@@ -166,6 +166,12 @@ enum ActivityPreview {
 
     static func detail(for blocks: [LiveBlock]) -> IslandDetail? {
         guard let last = blocks.last, case .toolCall(let info) = last.kind else { return nil }
+        if ContextCompaction.matches(info.title) {
+            return IslandDetail(
+                phase: "压缩",
+                tool: ContextCompaction.statusText(status: info.status, isError: info.isError)
+            )
+        }
         let tool = ToolPieceData(id: info.id, name: info.title, kind: info.kind, status: info.status,
                                  input: info.rawInput, output: info.rawOutput ?? info.content, isError: info.isError)
         let desc = ToolStepClassifier.describe(tool)
@@ -199,6 +205,7 @@ enum ActivityPreview {
     static func command(in blocks: [LiveBlock]) -> String? {
         for block in blocks.reversed() {
             guard case .toolCall(let tool) = block.kind,
+                  !ContextCompaction.matches(tool.title),
                   !["completed", "failed", "cancelled", "canceled", "done", "success", "stopped"].contains(tool.status),
                   let input = tool.rawInput, let description = description(in: input) else { continue }
             return description

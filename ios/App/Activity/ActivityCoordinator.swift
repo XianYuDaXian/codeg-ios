@@ -104,6 +104,28 @@ struct ActivityNotificationDeduplicator {
     }
 }
 
+struct RemoteActivityEntry: Equatable {
+    let sessionId: String
+    let conversationId: Int?
+    let connectionId: String?
+    let state: String
+}
+
+struct LiveActivitySnapshot: Identifiable, Equatable {
+    let key: String
+    let serverId: UUID
+    let serverName: String
+    let sessionId: String
+    let conversationId: Int?
+    let sessionTitle: String
+    let state: CodegActivityAttributes.ContentState
+    let relevanceScore: Double
+
+    var id: String { key }
+    var isWaiting: Bool { state.activityState == CodegActivityState.waiting }
+    var isRunning: Bool { state.activityState == CodegActivityState.running }
+}
+
 /// Local Live Activities and local notifications for Codeg.
 ///
 /// Works in real time in the background when paired with `BackgroundKeepAlive`,
@@ -128,10 +150,14 @@ final class ActivityCoordinator {
     private var inventory: [String: Set<String>] = [:]
     private var polling: Task<Void, Never>?
     private var requests: [String: Task<Void, Never>] = [:]
-    var onInventory: ((UUID, Set<Int>) -> Void)?
+    var onInventory: ((UUID, [RemoteActivityEntry]) -> Void)?
+    var onSnapshotsChanged: (([LiveActivitySnapshot]) -> Void)?
+    var onBecomeActive: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
-    private var chain: Task<Void, Never>?
-    private var chainToken: UInt64 = 0
+    private var chains: [String: Task<Void, Never>] = [:]
+    private var chainTokens: [String: UInt64] = [:]
+    private var lastLocalUpdatedAt: [String: Int64] = [:]
+    private var liveSnapshots: [String: LiveActivitySnapshot] = [:]
     private var generation = 0
     private var askedNotificationAuth = false
     private let activityLog = Logger(subsystem: "app.codeg.mobile", category: "LiveActivity")
@@ -188,6 +214,8 @@ final class ActivityCoordinator {
     }
 
     private func retire(_ key: String) {
+        chains.removeValue(forKey: key)?.cancel()
+        chainTokens[key] = nil
         observation.removeValue(forKey: key)?.cancel()
         deferredEndTasks.removeValue(forKey: key)?.cancel()
         summaryTasks.removeValue(forKey: key)?.cancel()
@@ -197,6 +225,9 @@ final class ActivityCoordinator {
         deliveries.removeValue(forKey: key)?.cancel()
         submitted[key] = nil
         ranker.remove(key)
+        if liveSnapshots.removeValue(forKey: key) != nil {
+            publishSnapshots()
+        }
         if let old = activities.removeValue(forKey: key) {
             Task { await old.end(nil, dismissalPolicy: .immediate) }
         }
@@ -305,25 +336,33 @@ final class ActivityCoordinator {
         case "activity.sync":
             Task { [weak self] in await self?.syncFromServer() }
         case "activity.suspend":
-            enqueue { [weak self] in
-                await self?.markStale()
+            for key in Array(activities.keys) {
+                enqueue(for: key) { [weak self] in
+                    await self?.markStale(key: key)
+                }
             }
         default:
             break
         }
     }
 
-    var hasPendingUpdates: Bool { chain != nil }
+    var hasPendingUpdates: Bool { !chains.isEmpty }
 
     func flushPendingUpdates() async {
-        await chain?.value
+        while !chains.isEmpty {
+            let pending = Array(chains.values)
+            for task in pending {
+                await task.value
+            }
+        }
     }
 
     func reset() {
         generation += 1
-        chainToken &+= 1
-        chain?.cancel()
-        chain = nil
+        for task in chains.values { task.cancel() }
+        chains.removeAll()
+        chainTokens.removeAll()
+        lastLocalUpdatedAt.removeAll()
         polling?.cancel()
         polling = nil
         for task in requests.values { task.cancel() }
@@ -332,6 +371,7 @@ final class ActivityCoordinator {
         inventory.removeAll()
         visibleKey = nil
         known.removeAll()
+        liveSnapshots.removeAll()
         deduplicator.reset()
         focus = ActivityFocus()
         ranker.reset()
@@ -351,6 +391,7 @@ final class ActivityCoordinator {
         let live = activities
         activities.removeAll()
         onActiveCountChanged?(0)
+        publishSnapshots()
         for activity in live.values {
             Task { await activity.end(nil, dismissalPolicy: .immediate) }
         }
@@ -405,26 +446,47 @@ final class ActivityCoordinator {
         lastPhase[key] = update.phase
         activityLog.info("Queued state=\(update.state, privacy: .public) revision=\(update.updatedAt) command=\(update.commandDescription != nil)")
         let queuedAt = ProcessInfo.processInfo.systemUptime
-        enqueue { [weak self] in
+        enqueue(for: key) { [weak self] in
             ClientLog.shared.record("activity", "apply revision=\(update.updatedAt) queueMs=\(Int((ProcessInfo.processInfo.systemUptime - queuedAt) * 1000))")
             await self?.apply(update, source: .live)
         }
     }
 
-    private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
-        let previous = chain
+    private func enqueue(for key: String, _ operation: @escaping @MainActor () async -> Void) {
+        let previous = chains[key]
         let captured = generation
-        chainToken &+= 1
-        let myToken = chainToken
+        let myToken = (chainTokens[key] ?? 0) &+ 1
+        chainTokens[key] = myToken
         let next = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, self.generation == captured, !Task.isCancelled else { return }
             await operation()
-            if self.chainToken == myToken {
-                self.chain = nil
+            if self.chainTokens[key] == myToken {
+                self.chains[key] = nil
             }
         }
-        chain = next
+        chains[key] = next
+    }
+
+    private func nextLocalUpdatedAt(for key: String, candidate: Int64? = nil) -> Int64 {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let base = candidate.map { max($0, now) } ?? now
+        let prev = lastLocalUpdatedAt[key] ?? 0
+        let next = max(base, prev + 1)
+        lastLocalUpdatedAt[key] = next
+        return next
+    }
+
+    private func publishSnapshots() {
+        let ordered = liveSnapshots.values
+            .filter { !CodegActivityState.isTerminal($0.state.activityState) }
+            .sorted { lhs, rhs in
+                if lhs.isWaiting != rhs.isWaiting { return lhs.isWaiting }
+                if lhs.relevanceScore != rhs.relevanceScore { return lhs.relevanceScore > rhs.relevanceScore }
+                if lhs.state.startedAt != rhs.state.startedAt { return lhs.state.startedAt > rhs.state.startedAt }
+                return lhs.key < rhs.key
+            }
+        onSnapshotsChanged?(ordered)
     }
 
     private func observeLifecycle() {
@@ -439,10 +501,15 @@ final class ActivityCoordinator {
             Task { @MainActor in
                 self?.isDeviceLocked = false
                 guard let self else { return }
-                self.enqueue { [weak self] in
-                    guard let self, self.isLiveActivityEnabled else { return }
-                    for delivery in Array(self.deliveries.values) { await delivery.resume() }
+                if self.isLiveActivityEnabled {
+                    for key in Array(self.deliveries.keys) {
+                        self.enqueue(for: key) { [weak self] in
+                            guard let self, self.isLiveActivityEnabled else { return }
+                            await self.deliveries[key]?.resume()
+                        }
+                    }
                 }
+                self.onBecomeActive?()
                 await IslandLab.shared.resumeDelivery()
                 await self.syncFromServer()
             }
@@ -491,10 +558,15 @@ final class ActivityCoordinator {
             ranker.remove(key)
             ClientLog.shared.record("activity", "detached expired instance")
         }
-        if source == .reconcile, let previous, (update.updatedAt < previous.updatedAt ||
-            (previous.state == update.state && previous.serverTurnId == update.turnId &&
-             (activities[key] != nil || !isLiveActivityEnabled || CodegActivityState.isTerminal(update.state)))) {
-            return
+        if source == .reconcile, let previous {
+            if let prevServerUpdated = previous.serverUpdatedAt, update.updatedAt < prevServerUpdated {
+                return
+            }
+            if previous.state == update.state && previous.serverTurnId == update.turnId &&
+                (activities[key] != nil || !isLiveActivityEnabled || CodegActivityState.isTerminal(update.state)) &&
+                (CodegActivityState.isTerminal(update.state) || liveSnapshots[key] != nil) {
+                return
+            }
         }
         if update.state == CodegActivityState.running {
             deduplicator.noteRunning(sessionKey: key, newTurn: update.newTurn)
@@ -503,7 +575,7 @@ final class ActivityCoordinator {
             || previous?.state != update.state
             || previous?.pendingRequestId != update.pendingRequestId
         // ActivityKit's observed state may still be one or more updates behind the stream.
-        let current = submitted[key] ?? activities[key]?.content.state
+        let current = submitted[key] ?? activities[key]?.content.state ?? liveSnapshots[key]?.state
         if source == .live, !stateChanged, !update.forceRefresh, !update.newTurn,
            current?.phaseLabel == update.phaseLabel, current?.summaryText == update.summaryText,
            current?.detail == update.detail,
@@ -511,20 +583,37 @@ final class ActivityCoordinator {
             return
         }
 
-        var resolvedTitle = update.sessionTitle.isEmpty ? (previous?.sessionTitle ?? "Codeg") : update.sessionTitle
+        let serverName = servers[Self.serverKey(update.serverId)]?.name ?? ""
+        let rawIncomingTitle = update.sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedIncoming: String = {
+            if !serverName.isEmpty, rawIncomingTitle.hasPrefix(serverName + " · ") {
+                return String(rawIncomingTitle.dropFirst((serverName + " · ").count))
+            }
+            return rawIncomingTitle
+        }()
+        let cleanTitle = strippedIncoming.isEmpty ? (previous?.cleanTitle.isEmpty == false ? previous!.cleanTitle : "Codeg") : strippedIncoming
+        var resolvedTitle = cleanTitle
         let resolvedAgent = update.agentName.isEmpty ? (previous?.agentName ?? "") : update.agentName
         let resolvedConnId = (update.connectionId?.isEmpty == false) ? update.connectionId : previous?.connectionId
 
-        let serverName = servers[Self.serverKey(update.serverId)]?.name ?? ""
         if servers.count > 1 && !serverName.isEmpty && !resolvedTitle.hasPrefix(serverName + " · ") {
             resolvedTitle = serverName + " · " + resolvedTitle
         }
 
+        let localUpdatedAt = nextLocalUpdatedAt(for: key, candidate: source == .live ? update.updatedAt : nil)
         let activeStart = previous.flatMap { CodegActivityState.isTerminal($0.state) ? nil : $0.startedAt }
         let changedServerTurn = source == .reconcile && previous?.serverTurnId != nil
-            && previous?.serverTurnId != update.turnId && update.startedAt > (previous?.updatedAt ?? 0)
-        let resolvedStartedAt = TurnClock.resolve(previous: activeStart, incoming: update.startedAt,
-                                                 now: update.updatedAt, newTurn: update.newTurn || changedServerTurn)
+            && previous?.serverTurnId != update.turnId
+            && (previous?.serverUpdatedAt == nil || update.startedAt >= (previous?.serverUpdatedAt ?? 0))
+        let normalizedIncomingStart: Int64 = {
+            if source == .reconcile, update.startedAt > 0, update.updatedAt >= update.startedAt {
+                let elapsedMs = min(12 * 3600 * 1000, max(0, update.updatedAt - update.startedAt))
+                return localUpdatedAt - elapsedMs
+            }
+            return update.startedAt
+        }()
+        let resolvedStartedAt = TurnClock.resolve(previous: activeStart, incoming: normalizedIncomingStart,
+                                                 now: localUpdatedAt, newTurn: update.newTurn || changedServerTurn)
         if !CodegActivityState.isTerminal(update.state) {
             onTurnClock?(update.serverId, update.sessionId, resolvedStartedAt)
         }
@@ -533,6 +622,7 @@ final class ActivityCoordinator {
         // The server activity index carries timestamps and status only.
         if source == .reconcile, let current, !changedServerTurn, current.activityState == update.state,
            update.pendingRequestId == nil || update.pendingRequestId == current.pendingRequestId {
+            enriched.turnId = current.turnId
             enriched.detail = current.detail
             enriched.agentType = current.agentType
             enriched.summaryText = current.summaryText
@@ -548,13 +638,16 @@ final class ActivityCoordinator {
         enriched.agentName = resolvedAgent
         enriched.connectionId = resolvedConnId
         enriched.startedAt = resolvedStartedAt
+        enriched.updatedAt = localUpdatedAt
 
         known[key] = KnownActivity(
             turnId: enriched.turnId,
             state: enriched.state,
             startedAt: resolvedStartedAt,
-            updatedAt: enriched.updatedAt,
+            updatedAt: localUpdatedAt,
+            serverUpdatedAt: source == .reconcile ? update.updatedAt : previous?.serverUpdatedAt,
             sessionTitle: resolvedTitle,
+            cleanTitle: cleanTitle,
             agentName: resolvedAgent,
             connectionId: resolvedConnId,
             serverTurnId: source == .reconcile ? update.turnId : (update.newTurn ? nil : previous?.serverTurnId),
@@ -567,6 +660,26 @@ final class ActivityCoordinator {
             state: contentState,
             newTurn: enriched.newTurn || changedServerTurn
         )
+        if CodegActivityState.isTerminal(enriched.state) {
+            if liveSnapshots.removeValue(forKey: key) != nil {
+                publishSnapshots()
+            }
+        } else if let serverUUID = UUID(uuidString: enriched.serverId) {
+            let nextSnapshot = LiveActivitySnapshot(
+                key: key,
+                serverId: serverUUID,
+                serverName: serverName,
+                sessionId: enriched.sessionId,
+                conversationId: Int(enriched.sessionId),
+                sessionTitle: cleanTitle,
+                state: contentState,
+                relevanceScore: relevanceScore
+            )
+            if liveSnapshots[key] != nextSnapshot {
+                liveSnapshots[key] = nextSnapshot
+                publishSnapshots()
+            }
+        }
         let content = ActivityContent(
             state: contentState,
             staleDate: Self.freshStaleDate(enriched.updatedAt),
@@ -650,10 +763,11 @@ final class ActivityCoordinator {
                     deliveries[key] = ActivityDelivery(activity, category: "activity")
                     submitted[key] = content.state
                     ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
-                    observation[key] = Task { @MainActor in
+                    observation[key] = Task { @MainActor [weak self] in
                         for await observed in activity.contentUpdates {
                             guard !Task.isCancelled else { break }
                             ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
+                            await self?.deliveries[key]?.observeConfirmed(observed)
                         }
                     }
                     deliveredViaLiveActivity = true
@@ -759,14 +873,11 @@ final class ActivityCoordinator {
         onActiveCountChanged?(active)
     }
 
-    private func markStale() async {
-        guard isLiveActivityEnabled else { return }
-        let now = Date()
-        for (key, activity) in activities {
-            let state = submitted[key] ?? activity.content.state
-            let score = ranker.currentScore(for: key) ?? activity.content.relevanceScore
-            await activity.update(ActivityContent(state: state, staleDate: now, relevanceScore: score))
-        }
+    private func markStale(key: String) async {
+        guard isLiveActivityEnabled, let activity = activities[key] else { return }
+        let state = submitted[key] ?? activity.content.state
+        let score = ranker.currentScore(for: key) ?? activity.content.relevanceScore
+        await activity.update(ActivityContent(state: state, staleDate: Date(), relevanceScore: score))
     }
 
     func configureServers(_ payloads: [[String: Any]]) {
@@ -779,7 +890,7 @@ final class ActivityCoordinator {
             requests.removeValue(forKey: id)?.cancel()
             inventory[id] = nil
             if let uuid = UUID(uuidString: id) { onInventory?(uuid, []) }
-            for key in Set(known.keys).union(activities.keys) where key.hasPrefix(id + "|") {
+            for key in Set(known.keys).union(activities.keys).union(liveSnapshots.keys) where key.hasPrefix(id + "|") {
                 known[key] = nil
                 retire(key)
             }
@@ -824,13 +935,11 @@ final class ActivityCoordinator {
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
             return
         }
-        enqueue { [weak self] in
-            guard let self, self.servers[Self.serverKey(credentials.serverId)] == credentials else { return }
-            await self.reconcile(rows: rows, credentials: credentials, gen: gen)
-        }
+        guard servers[Self.serverKey(credentials.serverId)] == credentials else { return }
+        reconcile(rows: rows, credentials: credentials, gen: gen)
     }
 
-    private func reconcile(rows: [Any], credentials: ServerCredentials, gen: Int) async {
+    private func reconcile(rows: [Any], credentials: ServerCredentials, gen: Int) {
         let serverKey = Self.serverKey(credentials.serverId)
         let updates = rows.compactMap { row -> ActivityUpdate? in
             guard var payload = row as? [String: Any] else { return nil }
@@ -845,7 +954,15 @@ final class ActivityCoordinator {
         let seen = Set(updates.map { Self.activityKey(serverId: $0.serverId, sessionId: $0.sessionId) })
         inventory[serverKey] = Set(live.map { Self.activityKey(serverId: $0.serverId, sessionId: $0.sessionId) })
         if let id = UUID(uuidString: serverKey) {
-            onInventory?(id, Set(live.compactMap { Int($0.sessionId) }))
+            let entries = live.map {
+                RemoteActivityEntry(
+                    sessionId: $0.sessionId,
+                    conversationId: Int($0.sessionId),
+                    connectionId: $0.connectionId,
+                    state: $0.state
+                )
+            }
+            onInventory?(id, entries)
         }
         let orderedUpdates = updates.sorted { lhs, rhs in
             if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt < rhs.updatedAt }
@@ -855,9 +972,12 @@ final class ActivityCoordinator {
             guard generation == gen, servers[serverKey] == credentials else { return }
             let key = Self.activityKey(serverId: update.serverId, sessionId: update.sessionId)
             if CodegActivityState.isTerminal(update.state), known[key] == nil { continue }
-            await apply(update, source: .reconcile)
+            enqueue(for: key) { [weak self] in
+                guard let self, self.generation == gen, self.servers[serverKey] == credentials else { return }
+                await self.apply(update, source: .reconcile)
+            }
         }
-        let staleKeys = activities.keys.filter { key in
+        let staleKeys = Set(activities.keys).union(liveSnapshots.keys).filter { key in
             key.hasPrefix(serverKey + "|") && !seen.contains(key)
         }
         for key in staleKeys {
@@ -865,7 +985,10 @@ final class ActivityCoordinator {
             // The server publishes running activities lazily and omits expired terminal rows.
             if let current = known[key], deferredEndTasks[key] != nil ||
                 (!CodegActivityState.isTerminal(current.state) && Date().timeIntervalSince1970 * 1000 - Double(current.updatedAt) < 60_000) { continue }
-            await endMissing(key)
+            enqueue(for: key) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                await self.endMissing(key)
+            }
         }
         notifyActiveCount()
     }
@@ -876,8 +999,12 @@ final class ActivityCoordinator {
         submitted[key] = nil
         ranker.remove(key)
         lastSummaryPushAt[key] = nil
+        if liveSnapshots.removeValue(forKey: key) != nil {
+            publishSnapshots()
+        }
         guard let activity = activities.removeValue(forKey: key) else { return }
         await activity.end(nil, dismissalPolicy: .immediate)
+        notifyActiveCount()
     }
 
     private func notify(_ update: ActivityUpdate) async {
@@ -1016,7 +1143,9 @@ private struct KnownActivity {
     var state: String
     var startedAt: Int64
     var updatedAt: Int64
+    var serverUpdatedAt: Int64? = nil
     var sessionTitle: String
+    var cleanTitle: String = ""
     var agentName: String
     var connectionId: String? = nil
     var serverTurnId: String? = nil

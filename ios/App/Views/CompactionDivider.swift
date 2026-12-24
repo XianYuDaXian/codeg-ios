@@ -17,17 +17,22 @@ enum ContextCompaction {
     static func active(_ status: String) -> Bool {
         ["", "in_progress", "pending", "running", "started"].contains(status.lowercased())
     }
+
+    static func statusText(status: String, isError: Bool = false) -> String {
+        if isError { return "上下文压缩失败" }
+        switch status.lowercased() {
+        case "failed", "error": return "上下文压缩失败"
+        case "cancelled", "canceled": return "上下文压缩已停止"
+        default: return active(status) ? "正在压缩上下文…" : "上下文已压缩"
+        }
+    }
 }
 
 struct CompactionDivider: View {
     let status: String
     @Environment(\.codegPalette) private var palette
     private var title: String {
-        switch status {
-        case "failed", "error": return "上下文压缩失败"
-        case "cancelled", "canceled": return "上下文压缩已停止"
-        default: return ContextCompaction.active(status) ? "正在压缩上下文…" : "上下文已压缩"
-        }
+        ContextCompaction.statusText(status: status)
     }
     var body: some View {
         HStack(spacing: 12) {

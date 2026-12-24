@@ -95,4 +95,35 @@ final class ActivityPreviewTests: XCTestCase {
         state.promptSuggestion = nil
         XCTAssertNil(state.usableSuggestion)
     }
+
+    func testContextCompactionSurfacesInDetailPhaseAndSteps() throws {
+        let activeTool = ToolCallInfo(id: "cmp-1", title: "context_compaction", status: "in_progress")
+        let activeBlock = LiveBlock(id: "cmp-1", kind: .toolCall(activeTool))
+        let activeDetail = try XCTUnwrap(ActivityPreview.detail(for: [activeBlock]))
+        XCTAssertEqual(activeDetail.phase, "压缩")
+        XCTAssertEqual(activeDetail.tool, "正在压缩上下文…")
+
+        let activeStep = try XCTUnwrap(ActivityPreview.steps(in: [activeBlock]).last)
+        XCTAssertEqual(activeStep.label, "压缩")
+        XCTAssertEqual(activeStep.text, "正在压缩上下文…")
+
+        var runningState = CodegActivityAttributes.ContentState(
+            turnId: "t1",
+            activityState: CodegActivityState.running,
+            updatedAt: 1,
+            phaseLabel: "正在压缩上下文"
+        )
+        runningState.detail = activeDetail
+        XCTAssertEqual(runningState.compactPhase, "压缩")
+
+        let doneTool = ToolCallInfo(id: "cmp-1", title: "context_compaction", status: "completed")
+        let doneStep = try XCTUnwrap(ActivityPreview.steps(in: [.init(id: "cmp-1", kind: .toolCall(doneTool))]).last)
+        XCTAssertEqual(doneStep.label, "压缩")
+        XCTAssertEqual(doneStep.text, "上下文已压缩")
+
+        let failedTool = ToolCallInfo(id: "cmp-2", title: "context_compaction", status: "failed", isError: true)
+        let failedStep = try XCTUnwrap(ActivityPreview.steps(in: [.init(id: "cmp-2", kind: .toolCall(failedTool))]).last)
+        XCTAssertEqual(failedStep.label, "压缩")
+        XCTAssertEqual(failedStep.text, "上下文压缩失败")
+    }
 }

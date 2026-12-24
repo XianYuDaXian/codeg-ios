@@ -64,6 +64,7 @@ struct CodegActivityAttributes: ActivityAttributes {
                 return "权限"
             }
             guard activityState == CodegActivityState.running else { return CodegActivityState.compact(for: activityState) }
+            if phaseLabel.contains("压缩") { return "压缩" }
             if commandDescription != nil { return "命令" }
             if phaseLabel.contains("思考") { return "思考" }
             if phaseLabel.contains("回复") { return "回复" }

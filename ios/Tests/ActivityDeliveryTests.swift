@@ -121,4 +121,47 @@ final class ActivityDeliveryTests: XCTestCase {
         XCTAssertEqual(observedScore, 14)
         delivery.cancel()
     }
+
+    func testObserveConfirmedClearsBackoffAndFlushesNewerPendingFrame() async {
+        var observed = frame(0).state
+        var sends: [Double] = []
+        let delivery = ActivityDelivery(category: "test", delays: [10], read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+        }
+        await delivery.submit(frame(1), alert: nil)
+        await delivery.submit(frame(2), alert: nil)
+        XCTAssertEqual(sends, [1001])
+
+        // Simulate ActivityKit asynchronously committing frame(1) via contentUpdates.
+        observed = frame(1).state
+        await delivery.observeConfirmed(frame(1))
+        XCTAssertEqual(sends, [1001, 1002])
+
+        // Confirming frame(2) clears pending cleanly.
+        observed = frame(2).state
+        await delivery.observeConfirmed(frame(2))
+        await delivery.resume()
+        XCTAssertEqual(sends, [1001, 1002])
+        delivery.cancel()
+    }
+
+    func testFreshFrameGetsNewRetryBudgetAfterQuietRetriesExhaust() async throws {
+        var observed = frame(0).state
+        var sends: [Double] = []
+        let delivery = ActivityDelivery(category: "test", delays: [0.01], read: { observed }) { content, _ in
+            sends.append(content.state.updatedAt)
+            if sends.count >= 4 { observed = content.state }
+        }
+        await delivery.submit(frame(1), alert: nil)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(sends, [1001, 1001])
+
+        // Retry budget is now exhausted (retry == nil, failures == delays.count).
+        // Submitting a fresh frame must get a fresh bounded retry budget and confirm.
+        await delivery.submit(frame(2), alert: nil)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(sends, [1001, 1001, 1002, 1002])
+        XCTAssertEqual(observed, frame(2).state)
+        delivery.cancel()
+    }
 }

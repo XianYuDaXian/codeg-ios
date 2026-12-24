@@ -76,7 +76,7 @@ struct ChatView: View {
             Task { await ensureSession() }
         }
         .onChange(of: model.activeServerId) { _, _ in
-            session?.stop()
+            model.leaveChat(session)
             session = nil
             Task { await ensureSession() }
         }
@@ -261,8 +261,12 @@ struct ChatView: View {
         }
         unavailable = false
         if let id = route.conversationId {
-            if let conversation = model.conversations.first(where: { $0.id == id }) {
-                await boot(conversation)
+            if let conversation = model.warmConversationSummary(id: id) {
+                await boot(conversation, existingConversationId: id)
+                return
+            }
+            if model.hasWarmLiveSession(id: id) {
+                await boot(nil, existingConversationId: id)
                 return
             }
             if model.isLoadingList || model.phase == .connecting || model.phase == .idle || model.phase == .recovering || model.listError != nil {
@@ -271,22 +275,23 @@ struct ChatView: View {
             // Fetch directly from server before concluding the conversation is missing
             // (handles brand-new Grok/Codex sessions opened via Dynamic Island or notification).
             if let fetched = await model.resolveConversationSummary(id: id) {
-                await boot(fetched)
+                await boot(fetched, existingConversationId: id)
                 return
             }
             missing = true
             return
         }
-        await boot(nil)
+        await boot(nil, existingConversationId: nil)
     }
 
-    private func boot(_ conversation: DbConversationSummary?) async {
+    private func boot(_ conversation: DbConversationSummary?, existingConversationId: Int? = nil) async {
         guard session == nil, !booting else { return }
         booting = true
         guard let created = model.makeSession(
             conversation: conversation,
             agentType: route.agentType,
-            folderId: route.folderId
+            folderId: route.folderId,
+            existingConversationId: existingConversationId
         ) else {
             booting = false
             unavailable = true

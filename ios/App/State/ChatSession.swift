@@ -131,8 +131,8 @@ final class ChatSession: ObservableObject {
         case idle, connecting, connected, failed(String), closed
     }
 
-    let agentType: String
-    let agentDisplayName: String
+    private(set) var agentType: String
+    private(set) var agentDisplayName: String
     @Published private(set) var conversationId: Int? {
         didSet {
             if oldValue == nil, conversationId != nil, !draftClosedBtw.isEmpty {
@@ -146,6 +146,7 @@ final class ChatSession: ObservableObject {
     private(set) var folderName: String?
     private(set) var folderPath: String?
     private(set) var title: String?
+    private(set) var parentConversationId: Int?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isLoadingHistory: Bool = false
@@ -371,7 +372,8 @@ final class ChatSession: ObservableObject {
         initialConfigOptions: [SessionConfigOptionInfo] = [],
         initialKeysmithInject: Bool? = nil,
         initialKeysmithRewrite: Bool? = nil,
-        initialTurnStartedAtMs: Int64? = nil
+        initialTurnStartedAtMs: Int64? = nil,
+        initialConversationId: Int? = nil
     ) {
         self.client = client
         self.serverId = serverId
@@ -382,10 +384,11 @@ final class ChatSession: ObservableObject {
         self.folderName = folder?.alias?.isEmpty == false ? folder?.alias : folder?.name
         self.resumeSessionId = conversation?.externalId
         self.agentSessionId = conversation?.externalId
-        self.conversationId = conversation?.id
+        self.conversationId = conversation?.id ?? initialConversationId
         self.isLoadingHistory = conversation != nil
         self.folderId = conversation?.folderId ?? folder?.id
         self.title = conversation?.title
+        self.parentConversationId = conversation?.parentId
         self.preferredModeId = preferredModeId
         self.turnStartedAtMs = initialTurnStartedAtMs
         var merged = preferredConfigValues
@@ -414,6 +417,34 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    func promoteFromActivityObserver(folder: FolderDetail?, agentDisplayName: String?) {
+        activityObserver = false
+        keepAliveInBackground = false
+        stopped = false
+        socket?.limitRetries = true
+        if let folder {
+            if self.folderId == nil { self.folderId = folder.id }
+            if self.folderName == nil {
+                self.folderName = folder.alias?.isEmpty == false ? folder.alias : folder.name
+            }
+            if self.folderPath == nil { self.folderPath = Self.workingDirectory(folder.path) }
+            if self.workingDir == nil { self.workingDir = Self.workingDirectory(folder.path) }
+        }
+        if let agentDisplayName, !agentDisplayName.isEmpty {
+            self.agentDisplayName = agentDisplayName
+        }
+        if !turns.isEmpty || !liveBlocks.isEmpty || isPrompting {
+            isLoadingHistory = false
+        }
+    }
+
+    func prewarmHistoryIfNeeded() {
+        guard !stopped, conversationId != nil, turns.isEmpty, historyRequest == 0 else { return }
+        Task { [weak self] in
+            await self?.loadHistory()
+        }
+    }
+
     func start() async {
         ClientLog.shared.record("chat", "open id=\(conversationId ?? 0) agent=\(DesktopAgentIcon.type(for: agentType) ?? "custom")")
         stopped = false
@@ -425,12 +456,24 @@ final class ChatSession: ObservableObject {
             await reconnect()
             return
         }
-        if conversationId != nil {
-            await loadHistory()
-            Task { [weak self] in await self?.loadMessageChecks() }
-        }
         if connectionIdValue != nil {
-            resumeSocket()
+            // Keep an already-open live WebSocket warm without flickering back to `.connecting`.
+            if socket == nil || socket?.state != .open || phase != .connected {
+                resumeSocket()
+            }
+            if conversationId != nil {
+                Task { [weak self] in
+                    await self?.loadHistory()
+                    await self?.loadMessageChecks()
+                }
+            }
+            return
+        }
+        if conversationId != nil {
+            async let historyTask: Void = loadHistory()
+            async let connectTask: Void = connect()
+            _ = await (historyTask, connectTask)
+            Task { [weak self] in await self?.loadMessageChecks() }
             return
         }
         await connect()
@@ -466,7 +509,7 @@ final class ChatSession: ObservableObject {
         guard !stopped, let id = conversationId else { return }
         historyRequest += 1
         let request = historyRequest
-        isLoadingHistory = turns.isEmpty
+        isLoadingHistory = turns.isEmpty && liveBlocks.isEmpty && !isPrompting
         defer { if historyRequest == request { isLoadingHistory = false } }
         let key = cacheKey(id)
         do {
@@ -1662,6 +1705,100 @@ final class ChatSession: ObservableObject {
     }
 
     private var activityObserver = false
+    private var keepAliveInBackground = false
+
+    func setKeepAliveInBackground(_ enabled: Bool) {
+        keepAliveInBackground = enabled
+        socket?.limitRetries = !(activityObserver || keepAliveInBackground)
+        if enabled, !stopped, connectionIdValue != nil,
+           socket == nil || socket?.state == .closed || socket?.state == .exhausted {
+            resumeSocket()
+        }
+    }
+
+    func ensureObserverAlive() {
+        guard !stopped, connectionIdValue != nil else { return }
+        if socket == nil || socket?.state == .closed || socket?.state == .exhausted {
+            resumeSocket()
+        }
+    }
+
+    func applyRemoteMetadata(
+        title: String?,
+        agentType: String?,
+        agentDisplayName: String?,
+        externalId: String?,
+        folderId: Int?,
+        parentId: Int? = nil
+    ) {
+        var changed = false
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, self.title != title {
+            self.title = title
+            changed = true
+        }
+        if let agentType = agentType?.trimmingCharacters(in: .whitespacesAndNewlines), !agentType.isEmpty,
+           self.agentType != agentType {
+            self.agentType = agentType
+            changed = true
+        }
+        if let agentDisplayName = agentDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !agentDisplayName.isEmpty, self.agentDisplayName != agentDisplayName {
+            self.agentDisplayName = agentDisplayName
+            changed = true
+        }
+        if let externalId, !externalId.isEmpty {
+            if self.resumeSessionId == nil { self.resumeSessionId = externalId }
+            if self.agentSessionId == nil { self.agentSessionId = externalId }
+        }
+        if self.folderId == nil, let folderId { self.folderId = folderId }
+        if self.parentConversationId == nil, let parentId { self.parentConversationId = parentId }
+        guard changed, !stopped, isPrompting else { return }
+        if let perm = pendingPermission {
+            let allowOpt = perm.options.first(where: { !isRejectOption($0.kind) })?.optionId
+            let denyOpt = perm.options.first(where: { isRejectOption($0.kind) })?.optionId
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: perm.requestId,
+                phaseLabel: "等待权限审批",
+                summaryText: perm.toolCallTitle ?? "需要你的确认才能继续",
+                pendingActionTitle: perm.toolCallTitle,
+                pendingRequestId: perm.requestId,
+                pendingAllowOptionId: allowOpt,
+                pendingDenyOptionId: denyOpt,
+                forceRefresh: true
+            )
+        } else if let q = pendingQuestion {
+            let firstQ = q.questions.first?.question ?? "智能体提出了一个问题"
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: q.questionId,
+                phaseLabel: "智能体询问",
+                summaryText: firstQ,
+                pendingActionTitle: firstQ,
+                pendingRequestId: q.questionId,
+                forceRefresh: true
+            )
+        } else if let plan = pendingPlanApproval {
+            let preview = String(plan.planMarkdown.prefix(120))
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: plan.approvalId,
+                phaseLabel: "计划待批准",
+                summaryText: preview,
+                pendingActionTitle: preview.isEmpty ? "请确认执行计划" : preview,
+                pendingRequestId: plan.approvalId,
+                forceRefresh: true
+            )
+        } else {
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: currentPhaseLabel(),
+                summaryText: currentSummaryExcerpt(),
+                forceRefresh: true
+            )
+        }
+    }
 
     // Subscribe only to an existing owner. A passive activity must never start a turn or create a connection.
     func observeActivity(connection: String) {
@@ -1693,7 +1830,7 @@ final class ChatSession: ObservableObject {
     private func openSocket() {
         if socket != nil { return }
         let created = CodegEventSocket(baseURL: client.baseURL, token: client.token)
-        created.limitRetries = true
+        created.limitRetries = !(activityObserver || keepAliveInBackground)
         created.enableHeartbeat = true
         created.onState = { [weak self] state in
             self?.socketStateChanged(state)
@@ -2054,7 +2191,7 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
-            refreshActivityCommand(inputChanged: rawInput != nil)
+            refreshActivityCommand(inputChanged: rawInput != nil, statusChanged: status != nil)
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
@@ -2116,7 +2253,15 @@ final class ChatSession: ObservableObject {
                              summaryText: summary, forceRefresh: true)
             }
         case .turnComplete(_, let stopReason):
-            let finalSummary = ActivityPreview.finalReply(liveBlocks)
+            let hadCompaction = liveBlocks.contains { block in
+                if case .toolCall(let tool) = block.kind {
+                    return ContextCompaction.matches(tool.title)
+                }
+                return false
+            }
+            let rawFinalSummary = ActivityPreview.finalReply(liveBlocks)
+            let finalSummary = (stopReason == "end_turn" && rawFinalSummary.isEmpty && hadCompaction)
+                ? "上下文已压缩" : rawFinalSummary
             let endingEpoch = turnEpoch
             let historyBeforeEnd = turns.last
             completedSummary = stopReason == "end_turn" ? finalSummary : nil
@@ -2134,7 +2279,7 @@ final class ChatSession: ObservableObject {
                 label = "已停止生成"
             } else if stopReason == "end_turn" {
                 state = CodegActivityState.completed
-                label = "回复已完成"
+                label = (rawFinalSummary.isEmpty && hadCompaction) ? "上下文已压缩" : "回复已完成"
             } else {
                 state = CodegActivityState.failed
                 label = "执行异常结束"
@@ -2237,7 +2382,19 @@ final class ChatSession: ObservableObject {
             }
         case .statusChanged(let status):
             let endedCompaction = isCompacting && ["error", "idle", "closed", "ready"].contains(status)
-            if endedCompaction { isPrompting = false }
+            if endedCompaction {
+                if status == "idle" || status == "ready" {
+                    for index in liveBlocks.indices {
+                        if case .toolCall(var tool) = liveBlocks[index].kind,
+                           ContextCompaction.matches(tool.title),
+                           ContextCompaction.active(tool.status) {
+                            tool.status = "completed"
+                            liveBlocks[index].kind = .toolCall(tool)
+                        }
+                    }
+                }
+                isPrompting = false
+            }
             if status == "prompting" {
                 if !isPrompting { promptSuggestion = nil; completedSummary = nil }
                 isPrompting = true
@@ -2255,6 +2412,15 @@ final class ChatSession: ObservableObject {
                     }
                 }
             } else if endedCompaction || status == "closed", turnStartedAtMs != nil {
+                if endedCompaction && (status == "idle" || status == "ready") {
+                    emitActivity(
+                        state: CodegActivityState.completed,
+                        turnId: nil,
+                        phaseLabel: "上下文已压缩",
+                        summaryText: "上下文已压缩",
+                        forceRefresh: true
+                    )
+                }
                 turnStartedAtMs = nil
                 onTurnStartedChanged?(conversationId, nil)
                 if status == "closed", let id = conversationId {
@@ -2314,10 +2480,14 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live Activity Excerpt Helpers
 
-    private func refreshActivityCommand(inputChanged: Bool = false) {
+    private func refreshActivityCommand(inputChanged: Bool = false, statusChanged: Bool = false) {
         let next = ActivityPreview.command(in: liveBlocks)
         let detail = ActivityPreview.detail(for: liveBlocks)
-        guard inputChanged || next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
+        let compactionStatusChanged = statusChanged && liveBlocks.contains { block in
+            if case .toolCall(let tool) = block.kind { return ContextCompaction.matches(tool.title) }
+            return false
+        }
+        guard inputChanged || compactionStatusChanged || next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
         activityBlockID = liveBlocks.last?.id
         activityDetail = detail
         activityCommand = next
@@ -2329,7 +2499,10 @@ final class ChatSession: ObservableObject {
     private func currentPhaseLabel() -> String {
         for block in liveBlocks.reversed() {
             switch block.kind {
-            case .toolCall:
+            case .toolCall(let tool):
+                if ContextCompaction.matches(tool.title) {
+                    return ContextCompaction.active(tool.status) ? "正在压缩上下文" : "上下文已压缩"
+                }
                 return "正在执行工具"
             case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 return "正在回复"

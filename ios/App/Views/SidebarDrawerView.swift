@@ -26,6 +26,7 @@ struct SidebarDrawerView: View {
     var onCreatePersonalBot: () -> Void
     var onClose: () -> Void
     var onOpenServers: () -> Void
+    var onOpenLiveOverview: () -> Void
     var onOpenSettings: () -> Void
 
     @State private var query = ""
@@ -1173,11 +1174,44 @@ struct SidebarDrawerView: View {
             }
             .buttonStyle(CodegButtonStyle())
 
+            Button {
+                showServerMenu = false
+                onOpenLiveOverview()
+            } label: {
+                let liveCount = model.liveSessions.count
+                let hasWaiting = model.liveSessions.contains(where: \.isWaiting)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: liveCount > 0 ? "rectangle.stack.fill" : "rectangle.stack")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(hasWaiting ? palette.warning : (liveCount > 0 ? palette.accent : palette.text))
+                        .frame(width: 40, height: 44)
+                        .background(
+                            hasWaiting ? palette.warning.opacity(0.14) : (liveCount > 0 ? palette.accentSoft : palette.surface),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(hasWaiting ? palette.warning.opacity(0.45) : (liveCount > 0 ? palette.accent.opacity(0.35) : palette.border), lineWidth: 0.55)
+                        )
+                    if liveCount > 0 {
+                        Text(liveCount > 9 ? "9+" : "\(liveCount)")
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(hasWaiting ? palette.warning : palette.accent, in: Capsule())
+                            .offset(x: 3, y: -3)
+                    }
+                }
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("会话全览")
+
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(palette.text)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 44)
                     .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1189,9 +1223,9 @@ struct SidebarDrawerView: View {
 
             Button(action: onNewChat) {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(palette.accentForeground)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 44)
                     .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(CodegButtonStyle())

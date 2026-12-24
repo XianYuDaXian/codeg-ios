@@ -277,4 +277,48 @@ final class IslandStreamTests: XCTestCase {
         XCTAssertGreaterThan(delStats.redPixels, 10)
     }
 
+    @MainActor
+    func testCompactionLifecycleEmitsLiveAndCompletedActivitySignals() throws {
+        let chat = ChatSession(
+            client: CodegClient(baseURL: "https://example.invalid", token: ""),
+            serverId: UUID(),
+            agentType: "grok",
+            agentDisplayName: "Grok",
+            conversation: nil,
+            folder: nil
+        )
+        var frames: [ActivitySignal] = []
+        chat.onActivity = { frames.append($0) }
+
+        chat.apply([
+            "type": "tool_call",
+            "tool_call_id": "cmp-1",
+            "title": "Compacting",
+            "status": "in_progress",
+            "meta": ["contextCompaction": true]
+        ])
+        XCTAssertEqual(frames.last?.state, CodegActivityState.running)
+        XCTAssertEqual(frames.last?.phaseLabel, "正在压缩上下文")
+        XCTAssertEqual(frames.last?.detail?.phase, "压缩")
+        XCTAssertEqual(frames.last?.detail?.steps?.last?.label, "压缩")
+        XCTAssertEqual(frames.last?.detail?.steps?.last?.text, "正在压缩上下文…")
+
+        chat.apply([
+            "type": "tool_call_update",
+            "tool_call_id": "cmp-1",
+            "status": "completed"
+        ])
+        XCTAssertEqual(frames.last?.phaseLabel, "上下文已压缩")
+        XCTAssertEqual(frames.last?.detail?.steps?.last?.text, "上下文已压缩")
+
+        chat.apply([
+            "type": "turn_complete",
+            "stop_reason": "end_turn"
+        ])
+        XCTAssertEqual(frames.last?.state, CodegActivityState.completed)
+        XCTAssertEqual(frames.last?.phaseLabel, "上下文已压缩")
+        XCTAssertEqual(frames.last?.summaryText, "上下文已压缩")
+        chat.stop()
+    }
+
 }

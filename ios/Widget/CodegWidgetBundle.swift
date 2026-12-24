@@ -204,6 +204,7 @@ private struct PhaseBadge: View {
         case "读取": return ("doc.text", .blue)
         case "编辑": return ("pencil", .purple)
         case "搜索": return ("magnifyingglass", .cyan)
+        case "压缩": return ("archivebox", .teal)
         case "提问", "计划": return ("questionmark.circle", .purple)
         case "权限": return ("checkmark.shield", .orange)
         case "思考": return ("sun.max", .yellow)

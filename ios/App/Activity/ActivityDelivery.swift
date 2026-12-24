@@ -55,7 +55,11 @@ final class ActivityDelivery {
         pendingAlert = alert
         // A late acknowledgement belongs to the sent frame, even if pending has moved on.
         let sentScoreMatches = lastSentScore.map { sent in readScore().map { $0 == sent } ?? true } ?? true
-        if urgent || (lastSent != nil && observed == lastSent && sentScoreMatches) { failures = 0 }
+        let budgetExhaustedForFreshFrame = retry == nil && failures >= delays.count
+            && (lastSent != next || scoreChanged)
+        if urgent || budgetExhaustedForFreshFrame || (lastSent != nil && observed == lastSent && sentScoreMatches) {
+            failures = 0
+        }
         if !urgent, retry != nil, failures > 0 {
             let remaining = retryAt - ProcessInfo.processInfo.systemUptime
             // Only quiet retries may back off for tens of seconds. Never postpone a scheduled flush.
@@ -64,6 +68,26 @@ final class ActivityDelivery {
             return
         }
         await flush(reason: "submit")
+    }
+
+    /// ActivityKit updates `contentUpdates` asynchronously after `update()` returns.
+    /// Feed confirmed frames back so backoff clears immediately and newer pending frames flush without waiting.
+    func observeConfirmed(_ observed: Frame) async {
+        guard !cancelled else { return }
+        if let sent = lastSent, observed.state == sent,
+           (lastSentScore == nil || observed.relevanceScore == lastSentScore) {
+            failures = 0
+        }
+        guard let pending else { return }
+        if (observed.state == pending.state && observed.relevanceScore == pending.relevanceScore)
+            || observed.state.updatedAt > pending.state.updatedAt {
+            clear()
+            return
+        }
+        if retry != nil && !sending {
+            failures = 0
+            await flush(reason: "ack")
+        }
     }
 
     func resume() async {
