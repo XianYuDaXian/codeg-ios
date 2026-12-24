@@ -22,19 +22,19 @@ struct OverviewPlacement: Equatable {
 }
 
 enum OverviewCollision {
-    static func appendMissing(_ keys: [String], to layout: inout [String: OverviewPlacement]) {
+    static func appendMissing(_ keys: [String], to layout: inout [String: OverviewPlacement], scale: CGFloat = 1) {
         let gap = OverviewPlacement.gap
-        let half = OverviewPlacement.card.height / 2
+        let half = OverviewPlacement.card.height * scale / 2
         var y: CGFloat = 0
         let occupied = layout.values.map(\.bounds).sorted { $0.minY < $1.minY }
         for key in keys where layout[key] == nil {
             for rect in occupied {
-                let candidate = OverviewPlacement(center: CGPoint(x: 0, y: y))
+                let candidate = OverviewPlacement(center: CGPoint(x: 0, y: y), scale: scale)
                 if candidate.bounds.insetBy(dx: -gap + 0.001, dy: -gap + 0.001).intersects(rect) {
                     y = rect.maxY + gap + half
                 }
             }
-            layout[key] = OverviewPlacement(center: CGPoint(x: 0, y: y))
+            layout[key] = OverviewPlacement(center: CGPoint(x: 0, y: y), scale: scale)
             y += 2 * half + gap
         }
     }

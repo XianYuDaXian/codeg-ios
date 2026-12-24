@@ -3,18 +3,20 @@ import SwiftUI
 struct OverviewCanvas<Card: View>: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.overviewPreferences) private var settings
     @ObservedObject var board: OverviewBoard
     let nodes: [OverviewNode]
-    @Binding var preview: String?
+    let layoutRevision: Int
+    let openPreview: (OverviewNode, CGRect) -> Void
     let focused: String?
     let close: (OverviewNode) -> Void
-    @ViewBuilder let card: (OverviewNode, Bool, @escaping () -> Void) -> Card
+    @ViewBuilder let card: (OverviewNode, @escaping () -> Void) -> Card
     @State private var layout: [String: OverviewPlacement] = [:]
     @State private var pan: CGSize = .zero
     @State private var zoom: CGFloat = 1
     @State private var front: String?
-    @GestureState private var scroll: CGSize = .zero
-    @GestureState private var pinch: CGFloat = 1
+    @State private var scroll: CGSize = .zero
+    @State private var pinch: CGFloat = 1
     @State private var dragOrigin: OverviewPlacement?
     @State private var scaleOrigin: CGFloat?
 
@@ -27,9 +29,9 @@ struct OverviewCanvas<Card: View>: View {
         if reset {
             layout = [:]
             zoom = max(0.25, min(1, (size.width - 56) / cardSize.width))
-            pan = CGSize(width: 0, height: min(0, (cardSize.height * zoom - size.height) / 2 + 16))
+            pan = CGSize(width: 0, height: min(0, (cardSize.height * settings.scale * zoom - size.height) / 2 + 54))
         }
-        OverviewCollision.appendMissing(board.nodes.map(\.id), to: &layout)
+        OverviewCollision.appendMissing(board.nodes.map(\.id), to: &layout, scale: settings.scale)
     }
 
     private func rect(_ key: String, size: CGSize) -> CGRect {
@@ -46,24 +48,29 @@ struct OverviewCanvas<Card: View>: View {
         return colors[key.utf8.reduce(0) { ($0 * 31 + Int($1)) % colors.count }]
     }
 
-    private func backdrop(_ frames: [String: CGRect]) -> some View {
+    private func backdrop(_ frames: [String: CGRect], size: CGSize) -> some View {
         let edges = nodes.compactMap { node -> (CGRect, CGRect, Color)? in
             guard let key = node.parent, let parent = frames[key], let child = frames[node.id],
                   !parent.isNull, !child.isNull else { return nil }
             return (parent, child, tint(key))
         }
         let strideSize = max(14, 24 * factor)
-        let dx = (pan.width + scroll.width).truncatingRemainder(dividingBy: strideSize)
-        let dy = (pan.height + scroll.height).truncatingRemainder(dividingBy: strideSize)
+        let margin = OverviewPan.overscan
+        let dx = (margin + pan.width + scroll.width).truncatingRemainder(dividingBy: strideSize)
+        let dy = (margin + pan.height + scroll.height).truncatingRemainder(dividingBy: strideSize)
         let ink = palette.textTertiary.opacity(0.32)
+        let grid = settings.showGrid
         return Canvas { ctx, size in
-            var dots = Path()
-            for x in stride(from: dx, to: size.width, by: strideSize) {
-                for y in stride(from: dy, to: size.height, by: strideSize) {
-                    dots.addEllipse(in: CGRect(x: x, y: y, width: 1.6, height: 1.6))
+            if grid {
+                var dots = Path()
+                for x in stride(from: dx, to: size.width, by: strideSize) {
+                    for y in stride(from: dy, to: size.height, by: strideSize) {
+                        dots.addEllipse(in: CGRect(x: x, y: y, width: 1.6, height: 1.6))
+                    }
                 }
+                ctx.fill(dots, with: .color(ink))
             }
-            ctx.fill(dots, with: .color(ink))
+            ctx.translateBy(x: margin, y: margin)
             for (a, b, color) in edges {
                 if abs(a.midX - b.midX) < (a.width + b.width) / 2 {
                     let rail = max(a.maxX, b.maxX) + 14
@@ -86,14 +93,9 @@ struct OverviewCanvas<Card: View>: View {
                 ctx.stroke(line, with: .color(color), lineWidth: 2.5)
             }
         }
-        .contentShape(Rectangle())
-        .gesture(DragGesture().updating($scroll) { value, state, _ in state = value.translation }
-            .onEnded { value in
-                pan.width += value.translation.width
-                pan.height += value.translation.height
-            })
-        .simultaneousGesture(MagnifyGesture().updating($pinch) { value, state, _ in state = value.magnification }
-            .onEnded { value in zoom = min(2, max(0.25, zoom * value.magnification)) })
+        .frame(width: size.width + 2 * margin, height: size.height + 2 * margin)
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
     }
 
     private func resize(_ node: OverviewNode, _ amount: CGFloat) {
@@ -106,7 +108,9 @@ struct OverviewCanvas<Card: View>: View {
     private func grip(_ node: OverviewNode, x: CGFloat, y: CGFloat) -> some View {
         let corner = x != 0 && y != 0
         let w = cardSize.width, h = cardSize.height
-        return Color.clear
+        return OverviewGrip(x: x, y: y)
+            .foregroundStyle(palette.appearance == .paper ? Color.gray : Color.white)
+            .opacity(Double(settings.gripOpacity) / 100)
             .frame(width: x == 0 ? w - 44 : (corner ? 32 : 18),
                    height: y == 0 ? h - 44 : (corner ? 32 : 18))
             .contentShape(Rectangle())
@@ -125,19 +129,19 @@ struct OverviewCanvas<Card: View>: View {
                     OverviewCollision.move(node.id, to: target, in: &layout)
                     front = node.id
                 }.onEnded { _ in dragOrigin = nil })
-            .position(x: w / 2 + x * (w / 2 - 1), y: h / 2 + y * (h / 2 - 1))
+            .position(x: w / 2 + x * (w / 2 - (corner ? 16 : 1)), y: h / 2 + y * (h / 2 - (corner ? 16 : 1)))
             .accessibilityHidden(true)
     }
 
-    private func tile(_ node: OverviewNode, frame: CGRect) -> some View {
+    private func tile(_ node: OverviewNode, frame: CGRect, origin: CGPoint) -> some View {
         let open: () -> Void = {
-            withAnimation(motion) { preview = node.id; front = node.id }
+            openPreview(node, frame.offsetBy(dx: origin.x, dy: origin.y))
         }
-        return card(node, false, open)
+        return card(node, open)
         .frame(width: cardSize.width, height: cardSize.height)
-        .environment(\.codegPalette, palette.appearance == .paper ? .warm : palette)
-        .background(Color(red: 0.08, green: 0.08, blue: 0.095))
+        .background(palette.appearance == .paper ? palette.surface : palette.userBubble)
         .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous).strokeBorder(palette.borderStrong, lineWidth: 0.8))
         .contextMenu {
             Button("打开会话", systemImage: "arrow.up.left.and.arrow.down.right", action: open)
             Button("移除卡片", systemImage: "xmark", role: .destructive) { close(node) }
@@ -166,27 +170,24 @@ struct OverviewCanvas<Card: View>: View {
         .zIndex(front == node.id ? 2 : 1)
     }
 
-    private func detail(_ node: OverviewNode, from frame: CGRect, size: CGSize) -> some View {
-        let dismiss: () -> Void = { withAnimation(motion) { preview = nil } }
-        return card(node, true, dismiss)
-        .frame(width: size.width, height: size.height)
-        .background(palette.surface)
-        .transition(.scale(scale: frame.width / max(size.width, 1)).combined(with: .offset(
-            x: frame.midX - size.width / 2, y: frame.midY - size.height / 2)).combined(with: .opacity))
-        .zIndex(10)
-    }
-
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
             let frames = Dictionary(uniqueKeysWithValues: ids.map { ($0, rect($0, size: size)) })
-            let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -32, dy: -32)
+            let margin = OverviewPan.overscan
+            let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -margin, dy: -margin)
+            let origin = geo.frame(in: .named("overview-page")).origin
             ZStack {
-                backdrop(frames).allowsHitTesting(preview == nil)
-                ForEach(nodes) { node in
-                    if let frame = frames[node.id], !frame.isNull, frame.intersects(viewport) || focused == node.id || front == node.id && dragOrigin != nil {
-                        tile(node, frame: frame).allowsHitTesting(preview == nil).accessibilityHidden(preview != nil)
-                    }
+                OverviewPanLayer(bucket: $scroll, pan: $pan, zoom: $zoom, pinch: $pinch) {
+                    ZStack {
+                        backdrop(frames, size: size)
+                        ForEach(nodes) { node in
+                            if let frame = frames[node.id], !frame.isNull,
+                               frame.intersects(viewport) || focused == node.id || front == node.id && dragOrigin != nil {
+                                tile(node, frame: frame, origin: origin)
+                            }
+                        }
+                    }.frame(width: size.width, height: size.height)
                 }
                 VStack {
                     Spacer()
@@ -197,9 +198,6 @@ struct OverviewCanvas<Card: View>: View {
                         }.accessibilityLabel("重排并回到中心")
                     }
                 }.padding(6).zIndex(4)
-                if let preview, let node = nodes.first(where: { $0.id == preview }), let frame = frames[preview], !frame.isNull {
-                    detail(node, from: frame, size: size)
-                }
             }
             .onAppear {
                 layout = board.placements
@@ -207,10 +205,10 @@ struct OverviewCanvas<Card: View>: View {
                 zoom = board.zoom
                 arrange(size, reset: layout.isEmpty)
             }
+            .onChange(of: layoutRevision) { _, _ in arrange(size, reset: true) }
             .onChange(of: board.nodes.map(\.id)) { _, keys in
                 let retained = Set(keys)
                 layout = layout.filter { retained.contains($0.key) }
-                if let preview, !retained.contains(preview) { self.preview = nil }
                 arrange(size)
             }
             .onChange(of: nodes.first?.item.serverId) { _, _ in
@@ -219,11 +217,91 @@ struct OverviewCanvas<Card: View>: View {
                 }
             }
             .onChange(of: focused) { _, key in
-                guard preview == nil, let key, let p = layout[key] else { return }
+                guard let key, let p = layout[key] else { return }
                 front = key
                 withAnimation(motion) { pan = CGSize(width: -p.center.x * zoom, height: -p.center.y * zoom) }
             }
             .onDisappear { board.placements = layout; board.pan = pan; board.zoom = zoom }
         }.clipped()
+    }
+}
+
+// Gesture state lives below the card builder. Between bucket crossings SwiftUI
+// translates the existing layer, including the dots and parent/child links.
+private struct OverviewPanLayer<Content: View>: View {
+    @Binding var bucket: CGSize
+    @Binding var pan: CGSize
+    @Binding var zoom: CGFloat
+    @Binding var pinch: CGFloat
+    let content: Content
+    @GestureState private var translation: CGSize = .zero
+    @GestureState private var magnification: CGFloat = 1
+
+    init(bucket: Binding<CGSize>, pan: Binding<CGSize>, zoom: Binding<CGFloat>, pinch: Binding<CGFloat>,
+         @ViewBuilder content: () -> Content) {
+        _bucket = bucket
+        _pan = pan
+        _zoom = zoom
+        _pinch = pinch
+        self.content = content()
+    }
+
+    var body: some View {
+        let scale = OverviewPan.scale(zoom, magnification) / OverviewPan.scale(zoom, pinch)
+        ZStack {
+            Color.clear.contentShape(Rectangle())
+                .gesture(DragGesture(coordinateSpace: .global)
+                    .updating($translation) { value, delta, _ in delta = value.translation }
+                    .onChanged { value in
+                        let next = OverviewPan.bucket(value.translation)
+                        if next != bucket { bucket = next }
+                    }
+                    .onEnded { value in
+                        pan.width += value.translation.width
+                        pan.height += value.translation.height
+                        bucket = .zero
+                    })
+                .simultaneousGesture(MagnifyGesture()
+                    .updating($magnification) { value, amount, _ in amount = value.magnification }
+                    .onChanged { value in
+                        let next = OverviewPan.zoomBucket(zoom, value.magnification)
+                        if next != pinch { pinch = next }
+                    }
+                    .onEnded { value in
+                        zoom = OverviewPan.scale(zoom, value.magnification)
+                        pinch = 1
+                    })
+            content.scaleEffect(scale)
+                .offset(x: translation.width - bucket.width + (1 - scale) * (pan.width + bucket.width),
+                        y: translation.height - bucket.height + (1 - scale) * (pan.height + bucket.height))
+        }
+        .onChange(of: magnification) { _, amount in
+            if amount == 1 && pinch != 1 { pinch = 1 }
+        }
+        .onChange(of: translation) { _, delta in
+            if delta == .zero && bucket != .zero { bucket = .zero }
+        }
+    }
+}
+
+private struct OverviewGrip: View {
+    let x: CGFloat
+    let y: CGFloat
+
+    var body: some View {
+        if x == 0 || y == 0 {
+            Capsule().frame(width: x == 0 ? 36 : 3, height: y == 0 ? 36 : 3)
+                .offset(x: -x * 4, y: -y * 4)
+        } else {
+            Path { path in
+                path.move(to: CGPoint(x: 30, y: 5))
+                path.addLine(to: CGPoint(x: 23, y: 5))
+                path.addArc(tangent1End: CGPoint(x: 5, y: 5), tangent2End: CGPoint(x: 5, y: 23), radius: 18)
+                path.addLine(to: CGPoint(x: 5, y: 30))
+            }
+            .stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            .frame(width: 32, height: 32)
+            .scaleEffect(x: -x, y: -y)
+        }
     }
 }

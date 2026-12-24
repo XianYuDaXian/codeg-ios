@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct OverviewHeading: View {
+    @Environment(\.codegPalette) private var palette
     let item: LiveActivitySnapshot
     var agent: SubagentItem? = nil
     let open: () -> Void
@@ -32,7 +33,7 @@ struct OverviewHeading: View {
                         .multilineTextAlignment(.trailing).frame(width: 44).opacity(0.8)
                 }
                 OverviewPhaseBadge(state: state).fixedSize()
-            }.foregroundStyle(.white).contentShape(Rectangle())
+            }.foregroundStyle(palette.text).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }
@@ -65,6 +66,7 @@ struct OverviewOutput<Interaction: View>: View {
     @ObservedObject var node: OverviewNode
     let expanded: Bool
     let prompt: String?
+    @Environment(\.overviewPreferences) private var settings
     let blocks: [LiveBlock]
     let open: () -> Void
     @ViewBuilder let interaction: () -> Interaction
@@ -97,8 +99,9 @@ struct OverviewOutput<Interaction: View>: View {
                                 if note.isVisible { userLine(note.text.isEmpty ? "[附件]" : note.text, interjection: true) }
                             } else if node.ended, block.id == blocks.last?.id, case .text(let text) = block.kind {
                                 summary(text)
-                            } else if let step = ActivityPreview.steps(in: [block]).first {
-                                stepLine(step, age: age(of: block.id))
+                            } else {
+                                OverviewStepRow(block: block, age: age(of: block.id), state: node.item.state)
+                                    .equatable().onTapGesture(perform: open)
                             }
                         }
                         if node.ended, !endsInReply { summary(node.item.state.displayText) }
@@ -108,7 +111,7 @@ struct OverviewOutput<Interaction: View>: View {
                     Color.clear.frame(height: 1).id("tail")
                         .onAppear { follow = true }.onDisappear { follow = false }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.text)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -130,13 +133,8 @@ struct OverviewOutput<Interaction: View>: View {
     }
 
     private func stepLine(_ step: IslandStep, age: Int) -> some View {
-        GeometryReader { geometry in
-            IslandProgressLayout(state: node.item.state, reduceMotion: true)
-                .row(step, width: max(1, geometry.size.width), size: 13, height: 20, rows: 1,
-                     current: age == 0 && !node.ended)
-        }
-        .frame(height: 20).opacity(IslandStep.opacity(age: age))
-        .contentShape(Rectangle()).onTapGesture(perform: open)
+        OverviewStepLabel(step: step, age: age, state: node.item.state)
+            .equatable().onTapGesture(perform: open)
     }
 
     @ViewBuilder private func line(_ label: String, _ text: String) -> some View {
@@ -150,7 +148,7 @@ struct OverviewOutput<Interaction: View>: View {
 
     private func summary(_ text: String) -> some View {
         Text(verbatim: String(text.prefix(512)).split(whereSeparator: \.isWhitespace).joined(separator: " "))
-            .font(.system(size: 14)).lineLimit(5).lineSpacing(3)
+            .font(.system(size: settings.font + 1)).lineLimit(settings.summaryLines).lineSpacing(3)
             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture(perform: open)
     }
 
@@ -160,18 +158,61 @@ struct OverviewOutput<Interaction: View>: View {
             HStack(alignment: .bottom, spacing: 4) {
                 Spacer(minLength: 24)
                 ViewThatFits(in: .horizontal) {
-                    let compact = String(text.prefix(180)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                    Text(verbatim: compact).fixedSize()
-                    Color.clear.frame(height: 19).overlay(alignment: .leading) {
-                        Text(verbatim: compact).fixedSize()
-                    }.clipped().mask(LinearGradient(stops: [.init(color: .white, location: 0.85),
+                    let normalized = String(text.prefix(180)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    let compact = settings.limited(normalized)
+                    if compact == normalized { Text(verbatim: compact).fixedSize() }
+                    Text(verbatim: compact).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
+                        .clipped().mask(LinearGradient(stops: [.init(color: .white, location: 0.85),
                                                               .init(color: .clear, location: 1)],
                                                      startPoint: .leading, endPoint: .trailing))
                 }
                 if interjection { Text("插话").font(.system(size: 9)).opacity(0.8).fixedSize() }
             }
-            .font(.system(size: 13, weight: .medium)).foregroundStyle(palette.accent)
-            .frame(height: 21).contentShape(Rectangle()).onTapGesture(perform: open)
+            .font(.system(size: settings.font, weight: .medium)).foregroundStyle(palette.appearance == .paper ? Color(hex: 0xAA4520) : palette.accent)
+            .frame(height: settings.rowHeight + 1).contentShape(Rectangle()).onTapGesture(perform: open)
         }
+    }
+}
+
+// The tap closure stays outside these equatable boundaries: scrolling or moving a
+// tile should not re-parse settled tool JSON or remeasure its CoreText fragments.
+private struct OverviewStepRow: View, Equatable {
+    let block: LiveBlock
+    let age: Int
+    let state: CodegActivityAttributes.ContentState
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.age == rhs.age && lhs.block == rhs.block && lhs.state.activityState == rhs.state.activityState
+            && lhs.state.labStyle == rhs.state.labStyle
+    }
+
+    var body: some View {
+        if let step = ActivityPreview.steps(in: [block]).first {
+            OverviewStepLabel(step: step, age: age, state: state).equatable()
+        }
+    }
+}
+
+private struct OverviewStepLabel: View, Equatable {
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.overviewPreferences) private var settings
+    let step: IslandStep
+    let age: Int
+    let state: CodegActivityAttributes.ContentState
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.step == rhs.step && lhs.age == rhs.age && lhs.state.activityState == rhs.state.activityState
+            && lhs.state.labStyle == rhs.state.labStyle
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            IslandProgressLayout(state: state, reduceMotion: true, characterLimit: settings.characterLimit)
+                .row(step, width: max(1, geometry.size.width), size: settings.font, height: settings.rowHeight,
+                     rows: 1, current: age == 0 && !CodegActivityState.isTerminal(state.activityState), ink: palette.text,
+                     highlight: palette.appearance == .paper ? Color(hex: 0xA94312) : .orange)
+        }
+        .frame(height: settings.rowHeight).opacity(max(0.70, IslandStep.opacity(age: age)))
+        .contentShape(Rectangle())
     }
 }

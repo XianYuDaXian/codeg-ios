@@ -16,6 +16,7 @@ struct IslandProgressLayout: View {
     let state: CodegActivityAttributes.ContentState
     var expanded = false
     let reduceMotion: Bool
+    var characterLimit: Int? = nil
 
     private static let diffAddedColor = Color(red: 0.20, green: 0.78, blue: 0.35)
     private static let diffRemovedColor = Color(red: 1.0, green: 0.27, blue: 0.23)
@@ -57,7 +58,7 @@ struct IslandProgressLayout: View {
     }
 
     func row(_ step: IslandStep, width: CGFloat, size: CGFloat, height: CGFloat,
-                     rows: Int, current: Bool) -> some View {
+                     rows: Int, current: Bool, ink: Color = .white, highlight: Color = .orange) -> some View {
         let labelWidth = 2 * size + 2
         let contentWidth = max(1, width - 28 - labelWidth)
         let tail = step.label == "回复" || step.label == "思考"
@@ -66,13 +67,13 @@ struct IslandProgressLayout: View {
         return HStack(alignment: .top, spacing: 6) {
             Image(systemName: symbol(step.label))
                 .font(.system(size: 10, weight: .medium))
-                .frame(width: 15, height: 15).background(Circle().strokeBorder(.white.opacity(0.36), lineWidth: 0.6))
-                .foregroundStyle(current ? Color.orange : Color.white)
+                .frame(width: 15, height: 15).background(Circle().strokeBorder(ink.opacity(0.36), lineWidth: 0.6))
+                .foregroundStyle(current ? highlight : ink)
                 .frame(width: 16, height: height)
                 .accessibilityHidden(true)
             Text(verbatim: step.label)
                 .font(.system(size: size - 1, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                .foregroundStyle(current ? Color.orange : Color.white)
+                .foregroundStyle(current ? highlight : ink)
                 .frame(width: labelWidth, height: height, alignment: .leading)
             if step.hasDiff {
                 diffRow(path: displayText, additions: step.additions ?? 0, deletions: step.deletions ?? 0,
@@ -128,8 +129,10 @@ struct IslandProgressLayout: View {
     }
 
     private func text(_ value: String, width: CGFloat, size: CGFloat, rows: Int, height: CGFloat, tail: Bool) -> some View {
-        let normalized = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let full = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let normalized = characterLimit.map { String(tail ? full.suffix($0) : full.prefix($0)) } ?? full
         let lines = IslandTextFlow.lines(normalized, width: width, fontSize: size, fullRows: rows, followTail: tail)
+        let limited = normalized != full
         let fadeStart = state.labStyle?.fade ?? 0.84
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(lines.indices, id: \.self) { index in
@@ -151,7 +154,7 @@ struct IslandProgressLayout: View {
                         .font(.system(size: size)).lineLimit(1).minimumScaleFactor(0.94)
                         .frame(width: width, height: height, alignment: .leading)
                         .mask {
-                            if line.fade {
+                            if line.fade || limited {
                                 LinearGradient(stops: [.init(color: .white, location: fadeStart),
                                                        .init(color: .clear, location: 1)],
                                                startPoint: tail ? .trailing : .leading, endPoint: tail ? .leading : .trailing)

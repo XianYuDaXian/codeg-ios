@@ -66,9 +66,12 @@ struct LiveOverviewView: View {
     var onClose: () -> Void
     var onNewChat: () -> Void
     var onOpenPersonalAgent: (Int?) -> Void
-    @State private var previewBridge = AuxPanelBridge()
-
-    @State private var preview: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var settings = OverviewPreferences.load(UserDefaults.standard.data(forKey: OverviewPreferences.storageKey) ?? Data())
+    @State private var showSettings = false
+    @State private var layoutRevision = 0
+    @State private var preview = OverviewPreviewState()
+    @State private var sourceFrame: CGRect = .zero
     @State private var selectedServerId: UUID? = nil
     @State private var drafts: [String: String] = [:]
     @State private var voiceTargetKey: String? = nil
@@ -100,21 +103,34 @@ struct LiveOverviewView: View {
         return board.nodes.filter { $0.item.serverId == selectedServerId }
     }
 
-    private var waitingCount: Int {
-        filteredNodes.filter { $0.agent == nil && $0.item.isWaiting }.count
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            if preview == nil {
-                topHeader
-                if serverBuckets.count > 1 { serverFilterBar }
-            }
-            contentArea
-        }
+        contentArea
+        .overlay(alignment: .top) { topHeader }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.background.ignoresSafeArea())
-        .onChange(of: preview) { _, _ in focusedCardKey = nil }
+        .environment(\.overviewPreferences, settings)
+        .coordinateSpace(name: "overview-page")
+        .allowsHitTesting(preview.selected == nil)
+        .accessibilityHidden(preview.selected != nil)
+        .overlay { previewLayer }
+        .task(id: preview.selected) {
+            let key = preview.selected
+            guard key != preview.mounted else { return }
+            // Keep exactly one warm detail for quick round trips, then release it off the transition.
+            let delay = key == nil ? 8000 : (reduceMotion ? 20 : 230)
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            preview.settle(key)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if preview.selected == nil { preview.settle(nil) }
+        }
+        .sheet(isPresented: $showSettings) {
+            OverviewSettings(settings: $settings) { layoutRevision += 1 }
+        }
+        .onChange(of: settings) { _, value in
+            if let encoded = try? JSONEncoder().encode(value) { UserDefaults.standard.set(encoded, forKey: OverviewPreferences.storageKey) }
+        }
         .onAppear { drafts = board.drafts }
         .onDisappear {
             board.drafts = drafts
@@ -148,110 +164,53 @@ struct LiveOverviewView: View {
                 }
             }
         }
-        .onChange(of: board.nodes.map(\.id)) { _, _ in
-            if filteredNodes.isEmpty || serverBuckets.count < 2 { selectedServerId = nil }
+        .onChange(of: board.nodes.map(\.id)) { _, ids in
+            preview.retain(Set(ids))
+            if filteredNodes.isEmpty { selectedServerId = nil }
         }
     }
 
     private var topHeader: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("会话全览")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(palette.text)
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(filteredNodes.isEmpty ? palette.textTertiary : palette.success)
-                            .frame(width: 6, height: 6)
-                        Text("\(filteredNodes.count) 张卡片")
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(filteredNodes.isEmpty ? palette.textSecondary : palette.text)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(palette.surface, in: Capsule())
-                    .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
-
-                    if waitingCount > 0 {
-                        HStack(spacing: 3) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .font(.system(size: 10))
-                            Text("\(waitingCount) 待处理")
-                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(palette.warning.opacity(0.15), in: Capsule())
-                    }
-                }
-            }
-            Spacer(minLength: 6)
-            Button {
-                model.refreshLiveOverview()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(width: 34, height: 34)
-                    .background(palette.surface, in: Circle())
-                    .overlay(Circle().stroke(palette.border, lineWidth: 0.5))
-            }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("刷新进行中会话")
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.text)
-                    .frame(width: 34, height: 34)
-                    .background(palette.surface, in: Circle())
-                    .overlay(Circle().stroke(palette.border, lineWidth: 0.5))
-            }
-            .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("关闭全览")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
-        .background(palette.background)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(palette.border).frame(height: 0.5)
-        }
-    }
-
-    private var serverFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                filterPill(
-                    title: "全部",
-                    count: board.nodes.count,
-                    selected: selectedServerId == nil
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        selectedServerId = nil
-                    }
-                }
-                ForEach(serverBuckets, id: \.id) { bucket in
-                    filterPill(
-                        title: bucket.name,
-                        count: bucket.count,
-                        selected: selectedServerId == bucket.id
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+        HStack(spacing: 9) {
+            Text("全览")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(palette.text)
+                .padding(.horizontal, 10).frame(height: 32)
+                .background(palette.background.opacity(0.86), in: Capsule())
+                .fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(serverBuckets, id: \.id) { bucket in
+                        filterPill(title: bucket.name, count: bucket.count, selected: selectedServerId == bucket.id) {
                             selectedServerId = selectedServerId == bucket.id ? nil : bucket.id
                         }
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(height: 38)
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape").font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(palette.text).frame(width: 34, height: 34)
+                    .background(palette.surface.opacity(0.95), in: Circle())
+                    .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.5))
+                    .frame(width: 44, height: 44).contentShape(Circle())
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("全览设置")
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                    .frame(width: 34, height: 34)
+                    .background(palette.surface.opacity(0.95), in: Circle())
+                    .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.5))
+                    .frame(width: 44, height: 44).contentShape(Circle())
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("关闭全览")
         }
-        .background(palette.background)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(palette.border).frame(height: 0.5)
-        }
+        .padding(.horizontal, 10)
     }
 
     private func filterPill(title: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -283,27 +242,65 @@ struct LiveOverviewView: View {
         if filteredNodes.isEmpty {
             emptyState
         } else {
-            OverviewCanvas(board: board, nodes: filteredNodes, preview: $preview, focused: focusedCardKey, close: { node in
+            OverviewCanvas(board: board, nodes: filteredNodes, layoutRevision: layoutRevision, openPreview: openPreview, focused: focusedCardKey, close: { node in
                 if voiceTargetKey == node.id { model.cancelSpeech(); voiceTargetKey = nil }
                 drafts[node.id] = nil
                 board.close(node)
-            }) { node, expanded, open in
-                if expanded, let id = node.item.conversationId {
-                    ChatView(
-                        route: ChatRoute(conversationId: id, agentType: node.item.state.agentType ?? "grok", draftNonce: node.item.serverId),
-                        auxBridge: previewBridge, onOpenDrawer: open, onNewChat: onNewChat,
-                        onSwitchDraftConfig: { _, _ in onNewChat() }, onOpenPersonalAgent: onOpenPersonalAgent,
-                        onOpenConversation: { cid in
-                            model.queueOpen(sessionId: String(cid), serverId: node.item.serverId.uuidString)
-                        }, overviewItem: node.item
-                    ).id(node.id)
-                } else {
-                    OverviewNodeBody(node: node, expanded: expanded, open: open) { item in
-                        cardView(for: item, node: node, expanded: expanded, open: open)
-                    }
+            }) { node, open in
+                OverviewNodeBody(node: node, expanded: false, open: open) { item in
+                    cardView(for: item, node: node, expanded: false, open: open)
                 }
             }
         }
+    }
+
+    private func openPreview(_ node: OverviewNode, frame: CGRect) {
+        focusedCardKey = nil
+        sourceFrame = frame
+        preview.open(node.id)
+    }
+
+    private func dismissPreview() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        preview.close()
+    }
+
+    private var previewLayer: some View {
+        GeometryReader { geo in
+            let visible = preview.selected != nil
+            let ready = visible && preview.selected == preview.mounted
+            let size = geo.size
+            ZStack {
+                // Animate the cheap surface only. The board never changes size or identity.
+                RoundedRectangle(cornerRadius: visible ? 0 : 23, style: .continuous)
+                    .fill(palette.background)
+                    .scaleEffect(x: visible || reduceMotion ? 1 : sourceFrame.width / max(1, size.width),
+                                 y: visible || reduceMotion ? 1 : sourceFrame.height / max(1, size.height))
+                    .offset(x: visible || reduceMotion ? 0 : sourceFrame.midX - size.width / 2,
+                            y: visible || reduceMotion ? 0 : sourceFrame.midY - size.height / 2)
+                    .opacity(visible ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.20), value: visible)
+                if let key = preview.mounted, let node = board.nodes.first(where: { $0.id == key }) {
+                    OverviewDetail(node: node, dismiss: dismissPreview, onNewChat: onNewChat,
+                                   onOpenPersonalAgent: onOpenPersonalAgent)
+                        .id(key)
+                        .opacity(ready ? 1 : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: ready)
+                        .allowsHitTesting(ready)
+                        .accessibilityHidden(!ready)
+                }
+                if visible && !ready {
+                    ProgressView().tint(palette.accent)
+                    Button(action: dismissPreview) {
+                        Image(systemName: "xmark").frame(width: 44, height: 44)
+                    }.accessibilityLabel("返回全览")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.horizontal, 10)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .allowsHitTesting(visible)
+        }.allowsHitTesting(preview.selected != nil)
     }
 
     private var emptyState: some View {
@@ -344,7 +341,7 @@ struct LiveOverviewView: View {
         for item: LiveActivitySnapshot,
         node: OverviewNode, expanded: Bool, open: @escaping () -> Void
     ) -> some View {
-        let session = node.ended ? nil : model.liveChatSession(for: item)
+        let session = node.ended ? nil : node.session
         let draftBinding = Binding<String>(
             get: { drafts[item.key] ?? "" },
             set: { drafts[item.key] = $0 }
@@ -653,7 +650,7 @@ private struct LiveOverviewCardFrame: View {
     @State private var selectedMultiLabels: Set<String> = []
 
     private var telemetryViewportBackground: Color {
-        Color(red: 0.08, green: 0.08, blue: 0.095)
+        palette.elevated
     }
 
     var body: some View {
@@ -689,7 +686,7 @@ private struct LiveOverviewCardFrame: View {
                         }
                         Text(spec.question)
                             .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.text)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
@@ -717,18 +714,18 @@ private struct LiveOverviewCardFrame: View {
                                         if spec.multiSelect {
                                             Image(systemName: picked ? "checkmark.square.fill" : "square")
                                                 .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(picked ? palette.warning : Color.white.opacity(0.6))
+                                                .foregroundStyle(picked ? palette.warning : palette.text.opacity(0.6))
                                                 .padding(.top, 1)
                                         }
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(option.label)
                                                 .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(.white)
+                                                .foregroundStyle(palette.text)
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                             if let desc = option.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                                                 Text(desc)
                                                     .font(.system(size: 11.5))
-                                                    .foregroundStyle(Color.white.opacity(0.72))
+                                                    .foregroundStyle(palette.text.opacity(0.72))
                                                     .frame(maxWidth: .infinity, alignment: .leading)
                                             }
                                         }
@@ -736,12 +733,12 @@ private struct LiveOverviewCardFrame: View {
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 8)
                                     .background(
-                                        picked ? palette.warning.opacity(0.22) : Color.white.opacity(0.12),
+                                        picked ? palette.warning.opacity(0.22) : palette.text.opacity(0.12),
                                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(picked ? palette.warning.opacity(0.7) : Color.white.opacity(0.1), lineWidth: 0.6)
+                                            .stroke(picked ? palette.warning.opacity(0.7) : palette.text.opacity(0.1), lineWidth: 0.6)
                                     )
                                 }
                                 .buttonStyle(CodegButtonStyle())
@@ -758,10 +755,10 @@ private struct LiveOverviewCardFrame: View {
                         } label: {
                             Text(ordered.isEmpty ? "请至少选择一项" : "提交所选 (\(ordered.count))")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(ordered.isEmpty ? Color.white.opacity(0.55) : .black)
+                                .foregroundStyle(ordered.isEmpty ? palette.text.opacity(0.55) : .black)
                                 .frame(maxWidth: .infinity, minHeight: 34)
                                 .background(
-                                    ordered.isEmpty ? Color.white.opacity(0.14) : palette.warning,
+                                    ordered.isEmpty ? palette.text.opacity(0.14) : palette.warning,
                                     in: Capsule()
                                 )
                         }
@@ -787,7 +784,7 @@ private struct LiveOverviewCardFrame: View {
                         ForEach(q.questions.indices, id: \.self) { idx in
                             Text("\(idx + 1). \(q.questions[idx].question)")
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(palette.text)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
@@ -810,7 +807,7 @@ private struct LiveOverviewCardFrame: View {
                 Group {
                     Text(planText)
                         .font(.system(size: 13))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                         .padding(.trailing, 4)
@@ -829,9 +826,9 @@ private struct LiveOverviewCardFrame: View {
                     Button(action: onTapOpen) {
                         Text("进入查看计划")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 34)
-                            .background(Color.white.opacity(0.16), in: Capsule())
+                            .background(palette.text.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(CodegButtonStyle())
                 }
@@ -839,7 +836,7 @@ private struct LiveOverviewCardFrame: View {
                 Group {
                     Text(verbatim: pendingPermission?.toolCallTitle ?? displayState.displayText)
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                         .padding(.trailing, 4)
@@ -885,7 +882,7 @@ private struct LiveOverviewCardFrame: View {
                 switch actions[index] {
                 case .permission(let title, let optionId):
                     let tint: Color = optionId == displayState.pendingDenyOptionId ? .red :
-                        (optionId == displayState.pendingAllowOptionId ? .orange : .white)
+                        (optionId == displayState.pendingAllowOptionId ? palette.warning : palette.text)
                     Button {
                         onPermission(requestId, optionId)
                     } label: {
@@ -907,10 +904,10 @@ private struct LiveOverviewCardFrame: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.text)
                             .frame(maxWidth: .infinity, minHeight: 34)
                             .padding(.horizontal, 6)
-                            .background(Color.white.opacity(0.16), in: Capsule())
+                            .background(palette.text.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(CodegButtonStyle())
                 }
@@ -923,8 +920,9 @@ private struct LiveOverviewCardFrame: View {
         return HStack(spacing: 6) {
             HStack(spacing: 6) {
                 TextField(
-                    isRecordingVoice ? "正在语音输入…" : (node.ended ? "发送新指令…" : "插话或补充指令…"),
-                    text: $draft,
+                    "", text: $draft,
+                    prompt: Text(isRecordingVoice ? "正在语音输入…" : (node.ended ? "发送新指令…" : "插话或补充指令…"))
+                        .foregroundColor(palette.textSecondary),
                     axis: .vertical
                 )
                 .lineLimit(1...2)
@@ -1012,6 +1010,7 @@ private struct LiveOverviewCardFrame: View {
 }
 
 struct OverviewPhaseBadge: View {
+    @Environment(\.codegPalette) private var palette
     let state: CodegActivityAttributes.ContentState
 
     private var style: (String, Color) {
@@ -1038,9 +1037,39 @@ struct OverviewPhaseBadge: View {
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(style.1)
+        .brightness(palette.appearance == .paper ? -0.24 : 0)
         .lineLimit(1)
         .padding(.horizontal, 6.5)
         .padding(.vertical, 2.5)
         .background(style.1.opacity(0.15), in: Capsule())
+    }
+}
+private struct OverviewDetail: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    let node: OverviewNode
+    let dismiss: () -> Void
+    let onNewChat: () -> Void
+    let onOpenPersonalAgent: (Int?) -> Void
+    @State private var bridge = AuxPanelBridge()
+
+    var body: some View {
+        if let id = node.item.conversationId {
+            ChatView(
+                route: ChatRoute(conversationId: id, agentType: node.item.state.agentType ?? "grok", draftNonce: node.item.serverId),
+                auxBridge: bridge, onOpenDrawer: dismiss, onNewChat: onNewChat,
+                onSwitchDraftConfig: { _, _ in onNewChat() }, onOpenPersonalAgent: onOpenPersonalAgent,
+                onOpenConversation: { cid in
+                    model.queueOpen(sessionId: String(cid), serverId: node.item.serverId.uuidString)
+                }, overviewItem: node.item
+            )
+        } else {
+            OverviewNodeBody(node: node, expanded: true, open: dismiss) { item in
+                VStack {
+                    Button("返回全览", action: dismiss)
+                    Text(item.state.displayText)
+                }
+            }.background(palette.background)
+        }
     }
 }

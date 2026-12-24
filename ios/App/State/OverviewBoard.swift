@@ -79,6 +79,7 @@ final class OverviewBoard: ObservableObject {
         hidden.subtract(active.subtracting(keys))
         active = keys
         for item in items where !hidden.contains(item.key) {
+            let current = session(item)
             let node: OverviewNode
             if let existing = nodes.first(where: { $0.id == item.key }) {
                 node = existing
@@ -87,13 +88,21 @@ final class OverviewBoard: ObservableObject {
                     node.prompt = nil
                 }
                 if node.item != item { node.item = item }
-                if session(item)?.pendingUserText != nil { node.outgoing = nil }
+                if node.outgoing != nil, current?.pendingUserText != nil { node.outgoing = nil }
             } else {
                 guard visible else { continue }
                 node = OverviewNode(item)
                 nodes.append(node)
             }
-            guard let chat = session(item), chat !== node.session || node.subscriptions.isEmpty else { continue }
+            guard let chat = current else {
+                if node.session != nil {
+                    node.subscriptions.removeAll()
+                    node.session = nil
+                    node.objectWillChange.send()
+                }
+                continue
+            }
+            guard chat !== node.session || node.subscriptions.isEmpty else { continue }
             node.subscriptions.removeAll()
             node.session = chat
             node.objectWillChange.send()
