@@ -699,6 +699,19 @@ enum ToolStepClassifier {
 
         case .command:
             let cmd = extractCommand(from: dict, fallbackTitle: rawName)
+            if let description = extractCommandDescription(from: dict),
+               description != cmd.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return ToolStepDescriptor(
+                    kind: .command,
+                    verb: "命令",
+                    target: compactOneLine(description, limit: 68),
+                    lineRangeBadge: nil,
+                    metricText: nil,
+                    diff: nil,
+                    extraLinesBadge: nil,
+                    isMonospaceTarget: false
+                )
+            }
             let lines = cmd.replacingOccurrences(of: "\r\n", with: "\n")
                 .components(separatedBy: "\n")
                 .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -999,15 +1012,34 @@ enum ToolStepClassifier {
         return t.trimmingCharacters(in: CharacterSet(charactersIn: "'\"`"))
     }
 
-    private static func extractCommand(from dict: [String: Any]?, fallbackTitle: String) -> String {
-        if let cmd = firstString(dict, keys: ["CommandLine", "command_line", "command", "cmd", "script"]) {
-            return cmd
+    private static func extractCommandDescription(from dict: [String: Any]?) -> String? {
+        guard let dict else { return nil }
+        let sources: [[String: Any]?] = [
+            dict,
+            dict["arguments"] as? [String: Any],
+            dict["input"] as? [String: Any],
+        ]
+        for source in sources {
+            if let summary = firstString(source, keys: ["description", "toolSummary"]) {
+                return summary
+            }
         }
-        if let summary = firstString(dict, keys: ["toolSummary", "description"]) {
-            return summary
+        return nil
+    }
+
+    private static func extractCommand(from dict: [String: Any]?, fallbackTitle: String) -> String {
+        let sources: [[String: Any]?] = [
+            dict,
+            dict?["arguments"] as? [String: Any],
+            dict?["input"] as? [String: Any],
+        ]
+        for source in sources {
+            if let cmd = firstString(source, keys: ["CommandLine", "command_line", "command", "cmd", "script"]) {
+                return cmd
+            }
         }
         let lower = fallbackTitle.lowercased()
-        if lower == "run_command" || lower == "bash" || lower == "exec_command" || lower == "shell" {
+        if lower == "run_command" || lower == "run_terminal_command" || lower == "bash" || lower == "exec_command" || lower == "shell" {
             return ""
         }
         return fallbackTitle

@@ -78,4 +78,36 @@ final class GrokChildSessionTests: XCTestCase {
         XCTAssertTrue(settled.background.isEmpty)
         XCTAssertEqual(settled.items.first?.status, "stopped")
     }
+
+    func testCommandStepPrefersDescriptionOverRawCommand() {
+        let described = ToolPieceData(
+            id: "cmd-1",
+            name: "run_terminal_command",
+            kind: "execute",
+            status: "completed",
+            input: #"{"command":"Get-Process codeg-server\nWrite-Host done","description":"升级本机前记录服务进程和语音接口状态。"}"#,
+            output: nil,
+            isError: false
+        )
+        let describedDesc = ToolStepClassifier.describe(described)
+        XCTAssertEqual(describedDesc.kind, .command)
+        XCTAssertEqual(describedDesc.target, "升级本机前记录服务进程和语音接口状态。")
+        XCTAssertFalse(describedDesc.isMonospaceTarget)
+        XCTAssertNil(describedDesc.extraLinesBadge)
+
+        let rawOnly = ToolPieceData(
+            id: "cmd-2",
+            name: "run_terminal_command",
+            kind: "execute",
+            status: "completed",
+            input: #"{"command":"git status\ngit diff"}"#,
+            output: nil,
+            isError: false
+        )
+        let rawDesc = ToolStepClassifier.describe(rawOnly)
+        XCTAssertEqual(rawDesc.kind, .command)
+        XCTAssertEqual(rawDesc.target, "git status")
+        XCTAssertTrue(rawDesc.isMonospaceTarget)
+        XCTAssertEqual(rawDesc.extraLinesBadge, "+1 行")
+    }
 }
