@@ -72,7 +72,11 @@ final class UpstreamVoiceTests: XCTestCase {
             terms: terms,
             polished: false
         )
-        XCTAssertEqual(cleaned, "帮我检查 router.rs 和 worktree 的 TypeScript 代码， 版本 3.14.")
+        XCTAssertEqual(cleaned, "那个帮我检查 router.rs 和 worktree 的 TypeScript 代码， 版本 3.14.")
+        for phrase in ["嗯", "嗯？", "那个，先保留", "就是说，先保留", "打呃", "呃逆", "额度", "啊！"] {
+            XCTAssertEqual(VoiceTextCleaner.stripFillers(phrase, language: "zh"), phrase)
+        }
+        XCTAssertEqual(VoiceTextCleaner.stripFillers("请呃检查", language: "zh"), "请检查")
 
         // Polished pass skips filler/punctuation rewriting and only re-applies glossary terms.
         let postPolish = VoiceTextCleaner.clean(

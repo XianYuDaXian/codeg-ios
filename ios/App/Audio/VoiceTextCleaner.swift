@@ -225,30 +225,34 @@ enum VoiceTextCleaner {
     }
 
     static func stripFillers(_ text: String, language: String?) -> String {
-        var out = text
-        let cjkFillers = [
-            #"(?:^|(?<=[，。！？、；：\s]))(?:嗯+|呃+|啊+|那个|就是说)(?=[，。！？、；：\s]|$)[，、\s]*"#,
+        // Match src/lib/voice/text/fillers.ts: preserve meaningful words and standalone answers.
+        let latin = [
+            "en": "u+m+|u+h+m*|er|e+r+m+|h+m+|m{3,}", "de": "ä+h+m*|ö+h+m*|e+h+m+|h+m+|m{3,}",
+            "es": "e+h{2,}|e+h+m+|e+m+|h+m+|m{3,}", "fr": "e+u+h+|h+e+u+|h+u+m+|h+m+|m{3,}",
+            "it": "e+h{2,}|e+h+m+|u+h+m+|h+m+|m{3,}", "pt": "h+ã+|ã+h+|h+u+m+|h+m+|m{3,}",
+            "nl": "e+h+m*|u+h+m*|h+m+|m{3,}"
         ]
-        let englishFillers = [
-            #"(?i)(?:^|(?<=[\s,.;:!?]))(?:um+|uh+|er+)(?:[\s,]+|$)"#,
-        ]
-        let patterns: [String]
-        if language == "en" {
-            patterns = englishFillers
-        } else if language == "zh" || language == "yue" || containsCJK(out) {
-            patterns = cjkFillers + englishFillers
-        } else {
-            patterns = englishFillers
+        let neutral = "u+h+m*|u+m{2,}|e+r+m+|h+m+|m{3,}"
+        var spaced = latin[language ?? ""] ?? (containsCJK(text) ? "u+m+|" + neutral : neutral)
+        if language == "ru" { spaced += "|э+м*|х+м+|м{3,}" }
+        let word = #"[\p{L}\p{N}\p{M}_/'’\-&&[^\p{Han}\p{Hiragana}\p{Katakana}]]"#
+        var sounds = #"(?<!\#(word))(?<!\#(word)\.)(?:\#(spaced))(?!\#(word)|\.\#(word))"#
+        if containsCJK(text), language != "ja", language != "ko" {
+            let cantonese = language == "yue" || text.rangeOfCharacter(from: CharacterSet(charactersIn: "嘅咗喺哋嘢冇嗰嚟啲")) != nil
+            sounds += cantonese ? #"|(?<![\p{L}\p{N}\p{M}])呃+(?![\p{L}\p{N}\p{M}])"# : #"|(?<![打嗯呃])嗯*呃[嗯呃]*(?![逆嗯呃])"#
+            sounds += #"|嗯+(?=[^\S\r\n]*[，,、…])|(?<![\p{L}\p{N}\p{M}])[额額]+(?![\p{L}\p{N}\p{M}])"#
         }
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(out.startIndex..<out.endIndex, in: out)
-            out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+        let pattern = #"(?i)(\#(sounds))(?!\s*[?？؟!！])(?:\s*(?:[,，、،]|…+|\.{3}))?\s*"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let source = text as NSString
+        var out = text as NSString
+        let caseless = text == text.uppercased()
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)).reversed() {
+            let sound = source.substring(with: match.range(at: 1))
+            if !caseless && sound.count > 1 && sound == sound.uppercased() && sound != sound.lowercased() { continue }
+            out = out.replacingCharacters(in: match.range, with: "") as NSString
         }
-        while out.contains("  ") {
-            out = out.replacingOccurrences(of: "  ", with: " ")
-        }
-        return out.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，、,")))
+        return (out as String).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func applyTerms(_ text: String, terms: [VoiceTerm]) -> String {
