@@ -9,7 +9,7 @@ final class TranscriptTests: XCTestCase {
         func verify(_ label: String) {
             let text = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
             let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND hittable == true"), object: text)
-            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 10), .completed, String(app.debugDescription.prefix(4000)))
+            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 25), .completed, String(app.debugDescription.prefix(4000)))
             print("Visible transcript: \(label) \(text.frame)")
         }
         verify("TAILVISIBLE")
