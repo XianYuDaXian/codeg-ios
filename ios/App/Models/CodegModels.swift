@@ -125,6 +125,18 @@ struct TurnUsage: Decodable, Equatable {
     let cacheCreationInputTokens: Int
     let cacheReadInputTokens: Int
 
+    init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheCreationInputTokens: Int = 0,
+        cacheReadInputTokens: Int = 0
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
+        self.cacheReadInputTokens = cacheReadInputTokens
+    }
+
     private enum CodingKeys: String, CodingKey {
         case inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens
     }
@@ -140,6 +152,15 @@ struct TurnUsage: Decodable, Equatable {
     var hasCounts: Bool {
         inputTokens + outputTokens + cacheCreationInputTokens + cacheReadInputTokens > 0
     }
+
+    func adding(_ other: TurnUsage) -> TurnUsage {
+        TurnUsage(
+            inputTokens: inputTokens + other.inputTokens,
+            outputTokens: outputTokens + other.outputTokens,
+            cacheCreationInputTokens: cacheCreationInputTokens + other.cacheCreationInputTokens,
+            cacheReadInputTokens: cacheReadInputTokens + other.cacheReadInputTokens
+        )
+    }
 }
 
 struct MessageTurn: Decodable, Identifiable, Equatable {
@@ -153,6 +174,30 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     let sourceTurnId: String?
     let usage: TurnUsage?
     let keysmithSpans: [[KsRewriteSpan]]?
+
+    init(
+        id: String,
+        role: String,
+        blocks: [ContentBlock],
+        timestamp: String? = nil,
+        model: String? = nil,
+        durationMs: Int? = nil,
+        completedAt: String? = nil,
+        sourceTurnId: String? = nil,
+        usage: TurnUsage? = nil,
+        keysmithSpans: [[KsRewriteSpan]]? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.blocks = blocks
+        self.timestamp = timestamp
+        self.model = model
+        self.durationMs = durationMs
+        self.completedAt = completedAt
+        self.sourceTurnId = sourceTurnId
+        self.usage = usage
+        self.keysmithSpans = keysmithSpans
+    }
 
     var actionTurnId: String {
         if let s = sourceTurnId, !s.isEmpty { return s }

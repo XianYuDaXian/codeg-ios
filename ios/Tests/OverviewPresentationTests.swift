@@ -78,4 +78,47 @@ final class OverviewPresentationTests: XCTestCase {
         state.settle(nil)
         XCTAssertNil(state.mounted)
     }
+
+    func testViewportFitPreservesCardLayoutAndShowsAllCardsInsideViewport() throws {
+        let viewport = CGSize(width: 390, height: 760)
+        let placements = [
+            OverviewPlacement(center: CGPoint(x: -520, y: -320), scale: 1.4),
+            OverviewPlacement(center: CGPoint(x: 460, y: 120), scale: 0.7),
+            OverviewPlacement(center: CGPoint(x: 40, y: 980), scale: 1.0),
+        ]
+        let fit = try XCTUnwrap(OverviewViewportFit.compute(placements: placements, viewport: viewport))
+        XCTAssertGreaterThanOrEqual(fit.zoom, OverviewPan.fitMinZoom)
+        XCTAssertLessThanOrEqual(fit.zoom, 1)
+
+        let topInset: CGFloat = 58
+        let horizontalInset: CGFloat = 14
+        let bottomInset: CGFloat = 20
+        let safeRect = CGRect(
+            x: horizontalInset,
+            y: topInset,
+            width: viewport.width - horizontalInset * 2,
+            height: viewport.height - topInset - bottomInset
+        )
+
+        for place in placements {
+            let w = OverviewPlacement.card.width * place.scale * fit.zoom
+            let h = OverviewPlacement.card.height * place.scale * fit.zoom
+            let cx = viewport.width / 2 + place.center.x * fit.zoom + fit.pan.width
+            let cy = viewport.height / 2 + place.center.y * fit.zoom + fit.pan.height
+            let projected = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+            XCTAssertGreaterThanOrEqual(projected.minX, safeRect.minX - 0.5)
+            XCTAssertLessThanOrEqual(projected.maxX, safeRect.maxX + 0.5)
+            XCTAssertGreaterThanOrEqual(projected.minY, safeRect.minY - 0.5)
+            XCTAssertLessThanOrEqual(projected.maxY, safeRect.maxY + 0.5)
+        }
+
+        // Far-spread cards can zoom below the default 0.25 pinch floor and still pan/pinch smoothly.
+        let spread = [
+            OverviewPlacement(center: CGPoint(x: -1800, y: 0), scale: 1),
+            OverviewPlacement(center: CGPoint(x: 1800, y: 0), scale: 1),
+        ]
+        let spreadFit = try XCTUnwrap(OverviewViewportFit.compute(placements: spread, viewport: viewport))
+        XCTAssertLessThan(spreadFit.zoom, OverviewPan.minZoom)
+        XCTAssertEqual(OverviewPan.scale(spreadFit.zoom, 1), spreadFit.zoom, accuracy: 0.0001)
+    }
 }

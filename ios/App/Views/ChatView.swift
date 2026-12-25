@@ -1445,8 +1445,12 @@ struct ChatContent: View {
         session.historyPrefixCount(session.turns, inFlight: session.inFlightUserTurnId)
     }
 
+    private var displayHistoryCount: Int {
+        session.displayHistoryTurns(prefixCount: historyCount).count
+    }
+
     private var hiddenEarlierCount: Int {
-        session.historyOffset + max(0, historyCount - visibleTurnLimit)
+        session.historyOffset + max(0, displayHistoryCount - visibleTurnLimit)
     }
 
     var body: some View {
@@ -1494,12 +1498,12 @@ struct ChatContent: View {
                                 } else {
                                     if hiddenEarlierCount > 0 {
                                         Button {
-                                            if historyCount > visibleTurnLimit {
+                                            if displayHistoryCount > visibleTurnLimit {
                                                 visibleTurnLimit += HistoryWindow.initial
                                             } else {
                                                 Task {
                                                     await session.loadEarlier()
-                                                    visibleTurnLimit = max(visibleTurnLimit, session.turns.count)
+                                                    visibleTurnLimit = max(visibleTurnLimit, displayHistoryCount)
                                                 }
                                             }
                                         } label: {
@@ -1697,10 +1701,13 @@ struct ChatContent: View {
                             guard let target else { return }
                             scrollController.configureSession(scrollSessionKey)
                             let token = scrollController.beginTurnJump()
-                            scrollController.trace("jump targetIndex=\(session.turns.firstIndex { $0.id == target } ?? -1) anchor=top")
+                            let displayTurns = session.displayHistoryTurns(prefixCount: historyCount)
+                            let resolvedTarget = session.displayTurnId(forRawTurnId: target) ?? target
+                            let targetIdx = displayTurns.firstIndex(where: { $0.id == resolvedTarget })
+                            scrollController.trace("jump targetIndex=\(targetIdx ?? -1) anchor=top")
                             // If jumping to a turn older than the current window, expand window first
-                            if let idx = session.turns.firstIndex(where: { $0.id == target }) {
-                                let needed = session.turns.count - idx + 4
+                            if let idx = targetIdx {
+                                let needed = displayTurns.count - idx + 4
                                 if needed > visibleTurnLimit {
                                     visibleTurnLimit = needed
                                 }
@@ -1711,10 +1718,10 @@ struct ChatContent: View {
                                     generation: token.generation
                                 ) else { return }
                                 if reduceMotion {
-                                    proxy.scrollTo(target, anchor: .top)
+                                    proxy.scrollTo(resolvedTarget, anchor: .top)
                                 } else {
                                     withAnimation(.easeOut(duration: 0.25)) {
-                                        proxy.scrollTo(target, anchor: .top)
+                                        proxy.scrollTo(resolvedTarget, anchor: .top)
                                     }
                                 }
                                 scrollController.finishTurnJump(
@@ -2218,7 +2225,7 @@ struct ChatContent: View {
         if hasLiveTurn {
             return LiveTurnView.outerAnchorId
         }
-        return session.turns.last?.id
+        return session.displayHistoryTurns(prefixCount: historyCount).last?.id
     }
 
     private var scrollSessionKey: String {
@@ -2548,22 +2555,32 @@ private struct HistoryRows: View, Equatable {
     }
 
     var body: some View {
-        let recent = visibleTurns.suffix(2)
-        let earlier = visibleTurns.dropLast(recent.count)
+        let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
+        let visible = visibleDisplayTurns(from: allDisplay)
+        let lastDisplayId = allDisplay.last?.id
+        let recent = visible.suffix(2)
+        let earlier = visible.dropLast(recent.count)
         // Never virtualize the bottom anchor's neighbors: their async placeholders can
         // grow by several screens while iOS 17 is resolving the bottom inset.
         VStack(alignment: .leading, spacing: 18) {
             if !earlier.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 18) { rows(earlier) }
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    rows(earlier, allDisplay: allDisplay, lastDisplayId: lastDisplayId)
+                }
             }
-            rows(recent)
+            rows(recent, allDisplay: allDisplay, lastDisplayId: lastDisplayId)
         }
     }
 
-    private func rows(_ turns: ArraySlice<MessageTurn>) -> some View {
-        ForEach(turns) { turn in
-            let prevUser = turn.role == "assistant" ? precedingUserContext(for: turn.id) : nil
-            let resolved = resolvedChecksForTurn(turn)
+    private func rows(
+        _ items: ArraySlice<DisplayTurn>,
+        allDisplay: [DisplayTurn],
+        lastDisplayId: String?
+    ) -> some View {
+        ForEach(items) { item in
+            let turn = item.turn
+            let prevUser = turn.role == "assistant" ? precedingUserContext(for: item.id, in: allDisplay) : nil
+            let resolved = resolvedChecksForTurn(item)
             TurnView(
                 turn: turn,
                 previousUserTurnId: prevUser?.id,
@@ -2571,22 +2588,22 @@ private struct HistoryRows: View, Equatable {
                 canonicalCheckText: resolved.canonicalText,
                 messageChecks: resolved.checks
             )
-            .id(turn.id)
+            .id(item.id)
             .onAppear {
-                ClientLog.shared.record("history", "row_appear id=\(session.conversationId ?? 0) last=\(turn.id == session.turns.last?.id) blocks=\(turn.blocks.count)")
+                ClientLog.shared.record("history", "row_appear id=\(session.conversationId ?? 0) last=\(item.id == lastDisplayId) blocks=\(turn.blocks.count) members=\(item.memberIds.count)")
             }
             .onDisappear {
-                if turn.id == session.turns.last?.id {
+                if item.id == lastDisplayId {
                     ClientLog.shared.record("history", "last_disappear id=\(session.conversationId ?? 0)")
                 }
             }
         }
     }
 
-    private func precedingUserContext(for turnId: String) -> (id: String, text: String)? {
-        guard let idx = session.turns.firstIndex(where: { $0.id == turnId }), idx > 0 else { return nil }
+    private func precedingUserContext(for displayId: String, in allDisplay: [DisplayTurn]) -> (id: String, text: String)? {
+        guard let idx = allDisplay.firstIndex(where: { $0.id == displayId }), idx > 0 else { return nil }
         for i in stride(from: idx - 1, through: 0, by: -1) {
-            let candidate = session.turns[i]
+            let candidate = allDisplay[i].turn
             if candidate.role == "user" {
                 let raw = assistantPlainText(candidate.blocks)
                 let cleaned = UserMessageSanitizer.clean(raw)
@@ -2596,72 +2613,26 @@ private struct HistoryRows: View, Equatable {
         return nil
     }
 
-    /// Mirrors Web `mergeConsecutiveAssistantTurns` + `extractTextFromParts` so `messageFingerprint`
-    /// matches checks created on Web/Desktop even when an assistant reply spans multiple sub-turns.
-    private func mergedAssistantRunText(for turnId: String) -> (isLastInRun: Bool, mergedText: String) {
-        let turns = session.turns
-        guard let idx = turns.firstIndex(where: { $0.id == turnId }),
-              turns[idx].role == "assistant" else {
-            return (false, "")
-        }
-        // Check if any subsequent non-empty turn before a non-assistant turn is also assistant
-        var nextIdx = idx + 1
-        while nextIdx < turns.count {
-            let candidate = turns[nextIdx]
-            if candidate.role == "assistant" {
-                let hasContent = !candidate.blocks.isEmpty
-                if hasContent {
-                    return (false, assistantPlainText(turns[idx].blocks))
-                }
-                nextIdx += 1
-            } else {
-                break
-            }
-        }
-        // Walk backwards to the start of this consecutive assistant run
-        var startIdx = idx
-        while startIdx > 0 {
-            let prev = turns[startIdx - 1]
-            if prev.role == "assistant" {
-                startIdx -= 1
-            } else {
-                break
-            }
-        }
-        var parts: [String] = []
-        for i in startIdx...idx {
-            for block in turns[i].blocks {
-                if case .text(let text) = block, !text.isEmpty {
-                    parts.append(text)
-                }
-            }
-        }
-        return (true, parts.joined(separator: "\n"))
-    }
-
-    private func resolvedChecksForTurn(_ turn: MessageTurn) -> (checks: [MessageCheckView], canonicalText: String) {
-        guard turn.role == "assistant" else { return ([], "") }
-        let singleText = assistantPlainText(turn.blocks)
-        let run = mergedAssistantRunText(for: turn.id)
-        let canonical = run.isLastInRun && !run.mergedText.isEmpty ? run.mergedText : singleText
+    private func resolvedChecksForTurn(_ item: DisplayTurn) -> (checks: [MessageCheckView], canonicalText: String) {
+        guard item.turn.role == "assistant" else { return ([], "") }
+        let mergedText = assistantPlainText(item.turn.blocks)
         var combined: [MessageCheckView] = []
         var seen = Set<Int>()
-        if run.isLastInRun && !run.mergedText.isEmpty {
-            for c in session.checksForMessage(run.mergedText) where seen.insert(c.id).inserted {
+        if !mergedText.isEmpty {
+            for c in session.checksForMessage(mergedText) where seen.insert(c.id).inserted {
                 combined.append(c)
             }
         }
-        if !singleText.isEmpty && singleText != run.mergedText {
-            for c in session.checksForMessage(singleText) where seen.insert(c.id).inserted {
+        if let fallback = item.lastMemberPlainText, !fallback.isEmpty, fallback != mergedText {
+            for c in session.checksForMessage(fallback) where seen.insert(c.id).inserted {
                 combined.append(c)
             }
         }
-        return (combined, canonical)
+        return (combined, mergedText)
     }
 
-    private var visibleTurns: ArraySlice<MessageTurn> {
-        let total = min(historyCount, session.turns.count)
-        let start = max(0, total - visibleTurnLimit)
-        return session.turns[start..<total]
+    private func visibleDisplayTurns(from allDisplay: [DisplayTurn]) -> ArraySlice<DisplayTurn> {
+        let start = max(0, allDisplay.count - visibleTurnLimit)
+        return allDisplay[start..<allDisplay.count]
     }
 }

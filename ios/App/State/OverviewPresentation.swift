@@ -4,9 +4,12 @@ struct OverviewPan {
     // Re-cull only after crossing a tile boundary. The rest is a layer translation.
     static let stride: CGFloat = 144
     static let overscan: CGFloat = stride + 48
+    static let minZoom: CGFloat = 0.25
+    static let fitMinZoom: CGFloat = 0.05
+    static let maxZoom: CGFloat = 2
 
     static func scale(_ zoom: CGFloat, _ amount: CGFloat) -> CGFloat {
-        min(2, max(0.25, zoom * amount))
+        min(maxZoom, max(min(zoom, minZoom), zoom * amount))
     }
 
     // Rebase at eighth-octaves so the preloaded border covers pinch-out, even on iPad.
@@ -18,6 +21,37 @@ struct OverviewPan {
     static func bucket(_ delta: CGSize) -> CGSize {
         CGSize(width: (delta.width / stride).rounded(.towardZero) * stride,
                height: (delta.height / stride).rounded(.towardZero) * stride)
+    }
+}
+
+struct OverviewViewportFit: Equatable {
+    let zoom: CGFloat
+    let pan: CGSize
+
+    /// Computes canvas `zoom` and `pan` so every card fits completely inside `viewport`
+    /// while preserving each card's original center and relative scale.
+    static func compute(
+        placements: [OverviewPlacement],
+        viewport: CGSize,
+        topInset: CGFloat = 58,
+        horizontalInset: CGFloat = 14,
+        bottomInset: CGFloat = 20,
+        maxZoom: CGFloat = 1
+    ) -> Self? {
+        guard !placements.isEmpty, viewport.width > 1, viewport.height > 1 else { return nil }
+        var union = placements[0].bounds
+        for place in placements.dropFirst() {
+            union = union.union(place.bounds)
+        }
+        guard union.width > 0, union.height > 0 else { return nil }
+        let availW = max(1, viewport.width - horizontalInset * 2)
+        let availH = max(1, viewport.height - topInset - bottomInset)
+        let rawFit = min(availW / union.width, availH / union.height)
+        let targetZoom = min(maxZoom, max(OverviewPan.fitMinZoom, rawFit))
+        let targetMidY = topInset + availH / 2
+        let panX = -union.midX * targetZoom
+        let panY = (targetMidY - viewport.height / 2) - union.midY * targetZoom
+        return Self(zoom: targetZoom, pan: CGSize(width: panX, height: panY))
     }
 }
 

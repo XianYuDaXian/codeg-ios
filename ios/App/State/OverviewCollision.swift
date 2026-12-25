@@ -2,7 +2,7 @@ import Foundation
 
 struct OverviewPlacement: Equatable {
     static let card = CGSize(width: 348, height: 260)
-    static let gap: CGFloat = 18
+    static let gap: CGFloat = 10
     var center: CGPoint
     var scale: CGFloat = 1
 

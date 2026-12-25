@@ -154,6 +154,33 @@ final class ChatSession: ObservableObject {
     @Published private(set) var turns: [MessageTurn] = [] {
         didSet { transcriptRevision += 1 }
     }
+    private var cachedDisplayKey: (revision: Int, prefixCount: Int) = (-1, -1)
+    private var cachedDisplayTurns: [DisplayTurn] = []
+    private var cachedDisplayIdByRawId: [String: String] = [:]
+
+    func displayHistoryTurns(prefixCount: Int? = nil) -> [DisplayTurn] {
+        let count = min(prefixCount ?? historyPrefixCount(turns, inFlight: inFlightUserTurnId), turns.count)
+        if cachedDisplayKey.revision == transcriptRevision && cachedDisplayKey.prefixCount == count {
+            return cachedDisplayTurns
+        }
+        let grouped = TurnDisplayGrouper.group(turns.prefix(count))
+        var map: [String: String] = [:]
+        map.reserveCapacity(count)
+        for item in grouped {
+            for rawId in item.memberIds {
+                map[rawId] = item.id
+            }
+        }
+        cachedDisplayKey = (transcriptRevision, count)
+        cachedDisplayTurns = grouped
+        cachedDisplayIdByRawId = map
+        return grouped
+    }
+
+    func displayTurnId(forRawTurnId rawId: String) -> String? {
+        _ = displayHistoryTurns()
+        return cachedDisplayIdByRawId[rawId]
+    }
     /// Streamed blocks live in their own observable store so token updates only
     /// invalidate the live turn view, never the whole transcript.
     let liveStore = LiveBlocksStore()

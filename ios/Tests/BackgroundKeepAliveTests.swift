@@ -44,6 +44,8 @@ private final class FakeBackgroundTaskRuntime: BackgroundTaskRuntime {
 private final class FakeBackgroundAudioDriver: BackgroundAudioDriver {
     private(set) var startCount = 0
     private(set) var stopCount = 0
+    private(set) var deactivateCount = 0
+    private(set) var lastDeactivateSession: Bool?
     private(set) var isActive = false
 
     func start(onFailure: @escaping @MainActor () -> Void) {
@@ -52,8 +54,10 @@ private final class FakeBackgroundAudioDriver: BackgroundAudioDriver {
         isActive = true
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool) {
         stopCount += 1
+        lastDeactivateSession = deactivateSession
+        if deactivateSession { deactivateCount += 1 }
         isActive = false
     }
 }
@@ -64,6 +68,8 @@ final class BackgroundKeepAliveTests: XCTestCase {
         runtime: FakeBackgroundTaskRuntime? = nil,
         audio: FakeBackgroundAudioDriver? = nil,
         graceNs: UInt64 = 200_000_000,
+        audioKeepAliveEnabled: Bool = false,
+        inBackground: Bool = false,
         log: ((String, String) -> Void)? = nil
     ) throws -> (keepAlive: BackgroundKeepAlive, runtime: FakeBackgroundTaskRuntime, audio: FakeBackgroundAudioDriver, cleanup: () -> Void) {
         let resolvedRuntime = runtime ?? FakeBackgroundTaskRuntime()
@@ -75,8 +81,13 @@ final class BackgroundKeepAliveTests: XCTestCase {
             runtime: resolvedRuntime,
             audio: resolvedAudio,
             terminalGraceNanoseconds: graceNs,
+            initialInBackground: inBackground,
+            observeAppLifecycle: false,
             log: log ?? { _, _ in }
         )
+        if audioKeepAliveEnabled {
+            keepAlive.isAudioKeepAliveEnabled = true
+        }
         return (keepAlive, resolvedRuntime, resolvedAudio, { defaults.removePersistentDomain(forName: suite) })
     }
 
@@ -94,8 +105,53 @@ final class BackgroundKeepAliveTests: XCTestCase {
     }
 
     @MainActor
+    func testDefaultKeepAliveNeverAcquiresAudioFocus() throws {
+        let (keepAlive, runtime, audio, cleanup) = try makeSubject(inBackground: false)
+        defer { cleanup() }
+
+        XCTAssertFalse(keepAlive.isAudioKeepAliveEnabled)
+        keepAlive.beginTurn(key: "chat:default:1")
+        XCTAssertEqual(runtime.begins.count, 1)
+        XCTAssertTrue(keepAlive.hasActiveBackgroundTask)
+        XCTAssertFalse(audio.isActive)
+        XCTAssertEqual(audio.startCount, 0)
+
+        keepAlive.setAppInBackground(true)
+        XCTAssertFalse(audio.isActive)
+        XCTAssertEqual(audio.startCount, 0)
+
+        keepAlive.endTurn(reason: "turn_end")
+        XCTAssertFalse(keepAlive.hasActiveBackgroundTask)
+        XCTAssertEqual(runtime.endedIds, [runtime.begins[0].id])
+    }
+
+    @MainActor
+    func testOptInAudioKeepAliveRunsOnlyInBackgroundAndDeactivatesOnForeground() throws {
+        let (keepAlive, runtime, audio, cleanup) = try makeSubject(audioKeepAliveEnabled: true, inBackground: false)
+        defer { cleanup() }
+
+        // Foreground active work must never acquire audio focus.
+        keepAlive.beginTurn(key: "chat:fg:1")
+        XCTAssertEqual(runtime.begins.count, 1)
+        XCTAssertFalse(audio.isActive)
+        XCTAssertEqual(audio.startCount, 0)
+
+        // Entering background with active work activates mixed silent audio.
+        keepAlive.setAppInBackground(true)
+        XCTAssertTrue(audio.isActive)
+        XCTAssertEqual(audio.startCount, 1)
+
+        // Returning to foreground immediately stops AND deactivates AVAudioSession.
+        keepAlive.setAppInBackground(false)
+        XCTAssertFalse(audio.isActive)
+        XCTAssertEqual(audio.stopCount, 1)
+        XCTAssertEqual(audio.deactivateCount, 1)
+        XCTAssertEqual(audio.lastDeactivateSession, true)
+    }
+
+    @MainActor
     func testTurnStartAcquiresImmediatelyWithoutActivityAndDeduplicatesFrames() throws {
-        let (keepAlive, runtime, audio, cleanup) = try makeSubject()
+        let (keepAlive, runtime, audio, cleanup) = try makeSubject(audioKeepAliveEnabled: true, inBackground: true)
         defer { cleanup() }
 
         // Draft send triggers immediately before network await or ActivityKit creation (activity count == 0).
@@ -121,12 +177,13 @@ final class BackgroundKeepAliveTests: XCTestCase {
         keepAlive.setActivityCount(0)
         XCTAssertFalse(keepAlive.hasActiveBackgroundTask)
         XCTAssertFalse(audio.isActive)
+        XCTAssertEqual(audio.lastDeactivateSession, true)
         XCTAssertEqual(runtime.endedIds, [runtime.begins[0].id])
     }
 
     @MainActor
     func testAudioSuspensionDoesNotEndOrRerequestBackgroundTask() throws {
-        let (keepAlive, runtime, audio, cleanup) = try makeSubject()
+        let (keepAlive, runtime, audio, cleanup) = try makeSubject(audioKeepAliveEnabled: true, inBackground: true)
         defer { cleanup() }
 
         keepAlive.beginTurn(key: "chat:10:1")
@@ -134,10 +191,11 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(audio.startCount, 1)
         XCTAssertTrue(audio.isActive)
 
-        // Voice recording / TTS suspends silent audio ONLY; UIKit background task stays intact.
+        // Voice recording / TTS suspends silent audio ONLY without deactivating the session AudioGraph is taking over.
         keepAlive.setAudioSuspended(true)
         XCTAssertFalse(audio.isActive)
         XCTAssertEqual(audio.stopCount, 1)
+        XCTAssertEqual(audio.lastDeactivateSession, false)
         XCTAssertTrue(keepAlive.hasActiveBackgroundTask)
         XCTAssertTrue(runtime.endedIds.isEmpty)
 

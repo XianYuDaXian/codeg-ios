@@ -332,9 +332,15 @@ func assistantPlainText(_ blocks: [ContentBlock]) -> String {
     }.joined(separator: "\n")
 }
 
+struct TurnStepSegment {
+    let steps: [TurnPiece]
+    let finalOutputs: [TurnPiece]
+}
+
 struct PreparedAssistant {
     let blocks: [ContentBlock]
     let sections: [CompactionSection]
+    let sectionSegments: [[TurnStepSegment]]
     let groups: [(steps: [TurnPiece], finalOutputs: [TurnPiece])]
     let changedFiles: [ToolFileDiff]
     let plain: String
@@ -342,7 +348,9 @@ struct PreparedAssistant {
     init(_ blocks: [ContentBlock]) {
         self.blocks = blocks
         sections = CompactionSection.split(blocks)
-        groups = sections.map { TurnView.splitTurnPieces(turnPieces($0.blocks)) }
+        let segmented = sections.map { TurnView.splitTurnSegments(turnPieces($0.blocks)) }
+        sectionSegments = segmented
+        groups = segmented.flatMap { $0.map { ($0.steps, $0.finalOutputs) } }
         changedFiles = ToolDiffParser.aggregateTurnDiffs(from: blocks)
         plain = assistantPlainText(blocks)
     }
@@ -373,17 +381,20 @@ struct TurnView: View {
             } else if role == "system" {
                 systemBody
             } else if turn.blocks.count > 16 || turn.blocks.contains(where: { if case .toolUse = $0 { return true }; return false }) {
-                if let prepared, prepared.blocks == turn.blocks {
-                    assistantBody(prepared)
-                } else {
-                    ProgressView().controlSize(.small)
-                        .task(id: turn.blocks) {
-                            let start = ProcessInfo.processInfo.systemUptime
-                            let result = await PreparedAssistant.load(turn.blocks)
-                            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                            ClientLog.shared.record("history", "prepared blocks=\(turn.blocks.count) sections=\(result.sections.count) outputs=\(result.groups.reduce(0) { $0 + $1.finalOutputs.count }) ms=\(elapsed) cancelled=\(Task.isCancelled)")
-                            if !Task.isCancelled { prepared = result }
-                        }
+                Group {
+                    if let prepared {
+                        assistantBody(prepared)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .task(id: turn.blocks) {
+                    if let prepared, prepared.blocks == turn.blocks { return }
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let result = await PreparedAssistant.load(turn.blocks)
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    ClientLog.shared.record("history", "prepared blocks=\(turn.blocks.count) sections=\(result.sections.count) outputs=\(result.groups.reduce(0) { $0 + $1.finalOutputs.count }) ms=\(elapsed) cancelled=\(Task.isCancelled)")
+                    if !Task.isCancelled { prepared = result }
                 }
             } else {
                 assistantBody(PreparedAssistant(turn.blocks))
@@ -454,21 +465,25 @@ struct TurnView: View {
     private func assistantBody(_ content: PreparedAssistant) -> some View {
         let sections = content.sections
         let hasContent = sections.contains { !$0.blocks.isEmpty }
-        let groups = content.groups
+        let totalStepGroups = content.groups.reduce(0) { $0 + ($1.steps.isEmpty ? 0 : 1) }
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                let split = groups[index]
-                if !split.steps.isEmpty {
-                    TurnStepsCollapseGroup(
-                        steps: split.steps,
-                        turnId: turn.id,
-                        groupId: "\(turn.id)-steps-\(section.id)",
-                        isLive: false,
-                        latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
-                        durationMs: sections.count == 1 ? turn.durationMs : nil
-                    )
+                let segments = content.sectionSegments[index]
+                ForEach(Array(segments.enumerated()), id: \.offset) { segIndex, segment in
+                    if !segment.steps.isEmpty {
+                        TurnStepsCollapseGroup(
+                            steps: segment.steps,
+                            turnId: turn.id,
+                            groupId: segments.count == 1
+                                ? "\(turn.id)-steps-\(section.id)"
+                                : "\(turn.id)-steps-\(section.id)-\(segIndex)",
+                            isLive: false,
+                            latestActionText: Self.latestActionSummary(from: segment.steps, isLive: false),
+                            durationMs: totalStepGroups == 1 ? turn.durationMs : nil
+                        )
+                    }
+                    ForEach(segment.finalOutputs) { piece in pieceView(piece) }
                 }
-                ForEach(split.finalOutputs) { piece in pieceView(piece) }
                 if let status = section.status { CompactionDivider(status: status) }
             }
             let changedFiles = content.changedFiles
@@ -481,7 +496,7 @@ struct TurnView: View {
                 }
             }
             if hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
-                assistantFooterRow(stepsEmpty: groups.allSatisfy { $0.steps.isEmpty })
+                assistantFooterRow(showDurationInFooter: totalStepGroups != 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -500,7 +515,7 @@ struct TurnView: View {
         return df.string(from: date)
     }
 
-    private func assistantFooterRow(stepsEmpty: Bool) -> some View {
+    private func assistantFooterRow(showDurationInFooter: Bool) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 if !plain.isEmpty {
@@ -719,7 +734,7 @@ struct TurnView: View {
                     .accessibilityLabel("跳转到上一条用户消息")
                 }
 
-                if stepsEmpty, let dur = turn.durationMs, dur > 0 {
+                if showDurationInFooter, let dur = turn.durationMs, dur > 0 {
                     HStack(spacing: 3) {
                         Image(systemName: "timer")
                             .font(.system(size: 10.5))
@@ -919,6 +934,69 @@ struct TurnView: View {
         return text.isEmpty ? nil : text
     }
 
+    /// Splits a compaction section into chronological step-group segments.
+    /// Tools/thinking stay in a single continuous group unless separated by a user question,
+    /// an error, or an interrupted/cancelled tool call.
+    nonisolated static func splitTurnSegments(_ pieces: [TurnPiece]) -> [TurnStepSegment] {
+        guard !pieces.isEmpty else { return [TurnStepSegment(steps: [], finalOutputs: [])] }
+
+        var normalized: [TurnPiece] = []
+        normalized.reserveCapacity(pieces.count)
+        for piece in pieces {
+            if case .toolGroup(let tools) = piece.body,
+               tools.count > 1,
+               tools.contains(where: \.isCancelled) {
+                var bucket: [ToolPieceData] = []
+                var partIdx = 0
+                for tool in tools {
+                    bucket.append(tool)
+                    if tool.isCancelled {
+                        normalized.append(TurnPiece(id: "\(piece.id)-seg\(partIdx)", body: .toolGroup(bucket)))
+                        bucket.removeAll(keepingCapacity: true)
+                        partIdx += 1
+                    }
+                }
+                if !bucket.isEmpty {
+                    normalized.append(TurnPiece(id: "\(piece.id)-seg\(partIdx)", body: .toolGroup(bucket)))
+                }
+            } else {
+                normalized.append(piece)
+            }
+        }
+
+        var segments: [TurnStepSegment] = []
+        var current: [TurnPiece] = []
+
+        func flushCurrent() {
+            guard !current.isEmpty else { return }
+            let split = splitTurnPieces(current)
+            segments.append(TurnStepSegment(steps: split.steps, finalOutputs: split.finalOutputs))
+            current.removeAll(keepingCapacity: true)
+        }
+
+        for (index, piece) in normalized.enumerated() {
+            current.append(piece)
+            switch piece.body {
+            case .question, .error:
+                flushCurrent()
+            case .toolGroup(let tools) where tools.last?.isCancelled == true:
+                let nextIsError: Bool
+                if index + 1 < normalized.count, case .error = normalized[index + 1].body {
+                    nextIsError = true
+                } else {
+                    nextIsError = false
+                }
+                if !nextIsError {
+                    flushCurrent()
+                }
+            default:
+                break
+            }
+        }
+        flushCurrent()
+        return segments.isEmpty ? [TurnStepSegment(steps: [], finalOutputs: [])] : segments
+    }
+
     nonisolated static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
         // Find the last non-step anchor (trailing text/image/error after the last thinking/tool/plan)
         var lastStepIdx = -1
@@ -1087,16 +1165,14 @@ struct TurnStepsCollapseGroup: View {
         }
     }
 
-    private var hasCancelledOnly: Bool {
+    private var hasInterruptedTail: Bool {
         guard !isLive else { return false }
-        var sawTool = false
-        for piece in steps {
-            if case .toolGroup(let tools) = piece.body {
-                sawTool = true
-                if !tools.allSatisfy(\.isCancelled) { return false }
+        for piece in steps.reversed() {
+            if case .toolGroup(let tools) = piece.body, let last = tools.last {
+                return last.isCancelled
             }
         }
-        return sawTool
+        return false
     }
 
     private var hasError: Bool {
@@ -1110,7 +1186,7 @@ struct TurnStepsCollapseGroup: View {
 
     private var pillLabel: String {
         if isLive { return "进行中 \(stepCount) 步" }
-        let base = hasCancelledOnly ? "已停止 \(stepCount) 步" : "已完成 \(stepCount) 步"
+        let base = hasInterruptedTail ? "已停止 \(stepCount) 步" : "已完成 \(stepCount) 步"
         if let dur = durationMs, dur >= 1000 {
             return "\(base) · \(CodegDurationFormatter.format(ms: dur))"
         }
@@ -1144,7 +1220,7 @@ struct TurnStepsCollapseGroup: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 10.5))
                             .foregroundStyle(palette.destructive)
-                    } else if hasCancelledOnly {
+                    } else if hasInterruptedTail {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.textTertiary)

@@ -160,6 +160,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published var bgAudioKeepAliveEnabled: Bool {
+        didSet {
+            keepAlive.isAudioKeepAliveEnabled = bgAudioKeepAliveEnabled
+        }
+    }
+
     @Published var liveActivityEnabled: Bool {
         didSet {
             activity.isLiveActivityEnabled = liveActivityEnabled
@@ -461,6 +467,7 @@ final class AppModel: ObservableObject {
         CodegTheme.apply(savedTheme)
 
         self.bgKeepAliveEnabled = keepAlive.isEnabled
+        self.bgAudioKeepAliveEnabled = keepAlive.isAudioKeepAliveEnabled
         self.draftAgentType = UserDefaults.standard.string(forKey: Self.draftAgentKey) ?? "grok"
         let savedFolder = UserDefaults.standard.object(forKey: Self.draftFolderKey) as? Int
         self.draftFolderId = savedFolder

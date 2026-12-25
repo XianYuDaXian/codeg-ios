@@ -20,7 +20,7 @@ struct OverviewCanvas<Card: View>: View {
     @State private var dragOrigin: OverviewPlacement?
     @State private var scaleOrigin: CGFloat?
 
-    private var factor: CGFloat { min(2, max(0.25, zoom * pinch)) }
+    private var factor: CGFloat { OverviewPan.scale(zoom, pinch) }
     private var motion: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.21) }
     private let cardSize = OverviewPlacement.card
     private var ids: [String] { nodes.map(\.id) }
@@ -28,10 +28,23 @@ struct OverviewCanvas<Card: View>: View {
     private func arrange(_ size: CGSize, reset: Bool = false) {
         if reset {
             layout = [:]
-            zoom = max(0.25, min(1, (size.width - 56) / cardSize.width))
+            zoom = max(OverviewPan.minZoom, min(1, (size.width - 56) / cardSize.width))
             pan = CGSize(width: 0, height: min(0, (cardSize.height * settings.scale * zoom - size.height) / 2 + 54))
         }
         OverviewCollision.appendMissing(board.nodes.map(\.id), to: &layout, scale: settings.scale)
+    }
+
+    private func fitAll(_ size: CGSize) {
+        let visiblePlacements = ids.compactMap { layout[$0] }
+        let targets = visiblePlacements.isEmpty ? Array(layout.values) : visiblePlacements
+        guard let fit = OverviewViewportFit.compute(placements: targets, viewport: size) else {
+            arrange(size, reset: true)
+            return
+        }
+        scroll = .zero
+        pinch = 1
+        zoom = fit.zoom
+        pan = fit.pan
     }
 
     private func rect(_ key: String, size: CGSize) -> CGRect {
@@ -111,8 +124,8 @@ struct OverviewCanvas<Card: View>: View {
         return OverviewGrip(x: x, y: y)
             .foregroundStyle(palette.appearance == .paper ? Color.gray : Color.white)
             .opacity(Double(settings.gripOpacity) / 100)
-            .frame(width: x == 0 ? w - 44 : (corner ? 32 : 18),
-                   height: y == 0 ? h - 44 : (corner ? 32 : 18))
+            .frame(width: x == 0 ? w - 44 : (corner ? 32 : 14),
+                   height: y == 0 ? h - 44 : (corner ? 32 : 14))
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
                 .onChanged { value in
@@ -129,7 +142,7 @@ struct OverviewCanvas<Card: View>: View {
                     OverviewCollision.move(node.id, to: target, in: &layout)
                     front = node.id
                 }.onEnded { _ in dragOrigin = nil })
-            .position(x: w / 2 + x * (w / 2 - (corner ? 16 : 1)), y: h / 2 + y * (h / 2 - (corner ? 16 : 1)))
+            .position(x: w / 2 + x * (w / 2 - (corner ? 16 : 3)), y: h / 2 + y * (h / 2 - (corner ? 16 : 3)))
             .accessibilityHidden(true)
     }
 
@@ -193,9 +206,9 @@ struct OverviewCanvas<Card: View>: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        Button { withAnimation(motion) { arrange(size, reset: true) } } label: {
+                        Button { withAnimation(motion) { fitAll(size) } } label: {
                             Image(systemName: "scope").frame(width: 40, height: 40).background(.regularMaterial, in: Circle())
-                        }.accessibilityLabel("重排并回到中心")
+                        }.accessibilityLabel("缩放以显示全部卡片")
                     }
                 }.padding(6).zIndex(4)
             }

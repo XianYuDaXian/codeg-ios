@@ -8,9 +8,10 @@ final class OverviewCollisionTests: XCTestCase {
     }
 
     private func check(_ layout: [String: OverviewPlacement]) {
+        let inset = -(OverviewPlacement.gap - 0.01)
         for (id, a) in layout {
             for (other, b) in layout where id < other {
-                XCTAssertFalse(a.bounds.insetBy(dx: -17.99, dy: -17.99).intersects(b.bounds), "\(id) overlaps \(other)")
+                XCTAssertFalse(a.bounds.insetBy(dx: inset, dy: inset).intersects(b.bounds), "\(id) overlaps \(other)")
             }
         }
     }
