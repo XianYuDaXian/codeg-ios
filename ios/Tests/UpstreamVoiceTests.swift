@@ -59,6 +59,26 @@ final class UpstreamVoiceTests: XCTestCase {
         XCTAssertFalse(unconsented.isPolishReady)
     }
 
+    func testDecodesNumericCloudProviderIdFromLiveServers() throws {
+        let settingsJSON = Data("""
+        {
+          "enabled": true,
+          "engine": "cloud",
+          "cloud": { "providerId": 1, "model": "doubao" },
+          "polish": {
+            "enabled": true,
+            "agent": { "agent_type": "grok" },
+            "instructions": "",
+            "consentedAgent": "grok"
+          }
+        }
+        """.utf8)
+        let settings = try JSONDecoder().decode(VoiceServerSettings.self, from: settingsJSON)
+        XCTAssertEqual(settings.cloud.providerId, "1")
+        XCTAssertEqual(settings.cloud.model, "doubao")
+        XCTAssertTrue(settings.isPolishReady)
+    }
+
     func testVoiceTextCleanerWidensPunctuationStripsFillersAndAppliesTerms() {
         let terms = [
             VoiceTerm(word: "worktree", heard: ["work tree", "word tree"]),

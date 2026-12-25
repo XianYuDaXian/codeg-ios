@@ -35,7 +35,13 @@ struct VoiceCloudSettings: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        providerId = try c.decodeIfPresent(String.self, forKey: .providerId)
+        if let stringId = try? c.decodeIfPresent(String.self, forKey: .providerId) {
+            providerId = stringId
+        } else if let intId = try? c.decodeIfPresent(Int.self, forKey: .providerId) {
+            providerId = String(intId)
+        } else {
+            providerId = nil
+        }
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
     }
 }
