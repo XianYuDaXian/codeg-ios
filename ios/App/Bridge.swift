@@ -10,6 +10,7 @@ enum Bridge {
     static let speechStop = "speech.stop"
     static let speechCancel = "speech.cancel"
     static let speechDelta = "speech.delta"
+    static let speechPreview = "speech.preview"
     static let speechFinal = "speech.final"
     static let ttsPlay = "tts.play"
     static let ttsPause = "tts.pause"

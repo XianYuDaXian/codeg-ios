@@ -1309,7 +1309,7 @@ struct ComposerBar: View {
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true
-            model.startSpeech(sessionId: session.conversationId.map(String.init))
+            model.startSpeech(sessionId: session.conversationId.map(String.init), before: speechBase)
         }
     }
 

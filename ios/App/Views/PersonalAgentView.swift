@@ -2939,7 +2939,7 @@ private struct PersonalAgentComposerBar: View {
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true
-            model.startSpeech(sessionId: nil)
+            model.startSpeech(sessionId: nil, before: speechBase)
         }
     }
 

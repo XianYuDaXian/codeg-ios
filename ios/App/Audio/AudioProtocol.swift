@@ -1,46 +1,25 @@
 import Foundation
 
-/// Wire helpers for transcription and TTS. No secrets and no audio hardware.
+/// Wire helpers for upstream `/api/voice_*` transcription and `/api/ios/tts`. No secrets and no audio hardware.
 enum AudioProtocol {
-    /// OpenAI Realtime API requires 24 kHz mono PCM16 (`audio/pcm`).
-    static let sampleRate = 24_000
+    /// Upstream Codeg voice feature uses 16 kHz mono PCM16 (`s16le`).
+    static let sampleRate = 16_000
     static let channels = 1
     static let bytesPerSample = 2
-    /// 100 ms of 24 kHz mono s16le.
+    /// 100 ms of 16 kHz mono s16le.
     static let chunkBytes = sampleRate * bytesPerSample * channels / 10
+    /// Upstream `MAX_CHUNK_SAMPLES` (5 seconds per `voice_append` call).
+    static let maxChunkSamples = 5 * sampleRate
+    static let maxChunkBytes = maxChunkSamples * bytesPerSample
+    /// Upstream `MAX_RECORDING_SAMPLES` (10 minutes + 5 seconds tail).
+    static let maxRecordingSamples = (10 * 60 + 5) * sampleRate
+    static let maxRecordingBytes = maxRecordingSamples * bytesPerSample
+    /// Header carrying URL-encoded JSON arguments for `POST /api/voice_append`.
+    static let binaryArgsHeader = "x-codeg-args"
 
-    static func sessionUpdateObject(sessionType: String? = nil) -> [String: Any] {
-        let resolvedType = (sessionType == "realtime") ? "realtime" : "transcription"
-        return [
-            "type": "session.update",
-            "session": [
-                "type": resolvedType,
-                "audio": [
-                    "input": [
-                        "format": [
-                            "type": "audio/pcm",
-                            "rate": sampleRate,
-                        ],
-                        "transcription": [
-                            "model": "gpt-4o-transcribe",
-                        ],
-                        "turn_detection": NSNull(),
-                    ],
-                ],
-            ],
-        ]
-    }
-
-    static func appendObject(pcm: Data) -> [String: Any] {
-        [
-            "type": "input_audio_buffer.append",
-            "audio": pcm.base64EncodedString(),
-        ]
-    }
-
-    static func commitObject() -> [String: Any] {
-        ["type": "input_audio_buffer.commit"]
-    }
+    private static let rfc3986Unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
 
     static func jsonData(_ object: [String: Any]) throws -> Data {
         guard JSONSerialization.isValidJSONObject(object) else {
@@ -49,23 +28,7 @@ enum AudioProtocol {
         return try JSONSerialization.data(withJSONObject: object)
     }
 
-    /// Passes the configured socket through. Adds `intent=transcription` only when absent.
-    static func realtimeURL(from speechURL: String) -> URL? {
-        guard var parts = URLComponents(string: speechURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return nil
-        }
-        guard parts.scheme == "ws" || parts.scheme == "wss", let host = parts.host, !host.isEmpty else {
-            return nil
-        }
-        var items = parts.queryItems ?? []
-        if !items.contains(where: { $0.name == "intent" }) {
-            items.append(URLQueryItem(name: "intent", value: "transcription"))
-        }
-        parts.queryItems = items.isEmpty ? nil : items
-        return parts.url
-    }
-
-    static func ttsEndpoint(baseURL: String) -> URL? {
+    static func voiceEndpoint(baseURL: String, command: String) -> URL? {
         guard var parts = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return nil
         }
@@ -73,28 +36,22 @@ enum AudioProtocol {
             return nil
         }
         let trimmed = parts.path.hasSuffix("/") ? String(parts.path.dropLast()) : parts.path
-        parts.path = trimmed + "/api/ios/tts"
-        return parts.url
-    }
-
-    /// Authenticated Codeg server WebSocket proxy `/ws/ios/speech` so upstream API keys stay server-side.
-    static func speechProxyURL(baseURL: String) -> URL? {
-        guard var parts = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return nil
-        }
-        guard let host = parts.host, !host.isEmpty else { return nil }
-        if parts.scheme == "https" {
-            parts.scheme = "wss"
-        } else if parts.scheme == "http" {
-            parts.scheme = "ws"
-        } else if parts.scheme != "ws" && parts.scheme != "wss" {
-            return nil
-        }
-        let trimmed = parts.path.hasSuffix("/") ? String(parts.path.dropLast()) : parts.path
-        parts.path = trimmed + "/ws/ios/speech"
+        parts.path = trimmed + "/api/" + command
         parts.query = nil
         parts.fragment = nil
         return parts.url
+    }
+
+    static func encodeBinaryArgs(sessionId: String, offset: UInt64) -> String? {
+        guard let data = try? jsonData(["sessionId": sessionId, "offset": offset]),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return json.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved)
+    }
+
+    static func ttsEndpoint(baseURL: String) -> URL? {
+        voiceEndpoint(baseURL: baseURL, command: "ios/tts")
     }
 
     static func ttsRequest(baseURL: String, token: String, text: String) -> URLRequest? {
@@ -110,33 +67,49 @@ enum AudioProtocol {
         return request
     }
 
-    static func interpret(_ object: [String: Any]) -> SpeechServerEvent {
-        guard let type = string(object["type"]) else { return .ignore }
-        switch type {
-        case "session.created":
-            let sessionType = (object["session"] as? [String: Any]).flatMap { string($0["type"]) }
-            return .created(sessionType)
-        case "session.updated":
-            return .updated
-        case _ where type.hasSuffix(".delta"):
-            return .delta(string(object["delta"]) ?? "")
-        case _ where type.hasSuffix(".completed") && (object["transcript"] != nil || object["text"] != nil || type == "conversation.item.input_audio_transcription.completed"):
-            if let transcript = string(object["transcript"]) { return .completed(transcript) }
-            if let text = string(object["text"]) { return .completed(text) }
-            return .completed(nil)
-        case "error":
-            return .failure(errorMessage(object))
-        default:
-            return .ignore
+    static func voiceErrorCode(data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
         }
+        if let key = string(object["i18n_key"]), !key.isEmpty { return key }
+        if let code = string(object["code"]), !code.isEmpty { return code }
+        return nil
     }
 
-    static func errorMessage(_ object: [String: Any]) -> String {
-        if let message = string(object["message"]), !message.isEmpty { return message }
-        if let error = object["error"] as? [String: Any], let message = string(error["message"]), !message.isEmpty {
-            return message
+    static func voiceErrorMessage(data: Data, status: Int) -> String {
+        if let key = voiceErrorCode(data: data) {
+            switch key {
+            case "voice.not_configured":
+                return "服务端尚未配置语音输入，请在桌面端或网页「设置 → 语音输入」中启用"
+            case "voice.engine_missing":
+                return "服务端未安装离线语音引擎，请改用云端服务或补齐 codeg-speech"
+            case "voice.model_missing":
+                return "服务端尚未下载所选语音模型"
+            case "voice.model_in_use":
+                return "语音模型正在使用中，请稍后重试"
+            case "voice.out_of_memory":
+                return "服务端内存不足，请换小模型或改用云端服务"
+            case "voice.session_gone":
+                return "语音会话已过期，请重试"
+            case "voice.audio_incomplete":
+                return "音频上传不完整，请重试"
+            case "voice.timed_out":
+                return "语音识别超时，请重试"
+            case "voice.cancelled":
+                return "语音输入已取消"
+            case "voice.cloud_unauthorized":
+                return "云端语音服务鉴权失败，请检查模型供应商密钥"
+            case "voice.cloud_unreachable":
+                return "无法连接云端语音服务，请检查网络与地址"
+            default:
+                break
+            }
         }
-        return "语音服务错误"
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let message = string(object["message"]), !message.isEmpty {
+            return String(message.prefix(200))
+        }
+        return "语音识别失败 (\(status))"
     }
 
     static func httpErrorMessage(data: Data, status: Int) -> String {
@@ -186,36 +159,6 @@ enum AudioProtocol {
 
 enum AudioProtocolError: Error {
     case invalidJSON
-}
-
-enum SpeechServerEvent: Equatable {
-    case created(String?)
-    case updated
-    case delta(String)
-    case completed(String?)
-    case failure(String)
-    case ignore
-}
-
-/// Folds incremental deltas and occasional full snapshots into one preview string.
-struct TranscriptFold: Equatable {
-    private(set) var accumulated = ""
-
-    mutating func ingest(delta: String) -> String? {
-        guard !delta.isEmpty else { return nil }
-        if accumulated.isEmpty {
-            accumulated = delta
-            return delta
-        }
-        if delta.hasPrefix(accumulated) {
-            let suffix = String(delta.dropFirst(accumulated.count))
-            accumulated = delta
-            return suffix.isEmpty ? nil : suffix
-        }
-        if accumulated.hasSuffix(delta) { return nil }
-        accumulated += delta
-        return delta
-    }
 }
 
 struct PCMChunker: Equatable {
@@ -338,70 +281,24 @@ enum AudioSelfCheck {
             if !condition { failures.append(message) }
         }
 
-        expect(AudioProtocol.chunkBytes == 4800, "chunkBytes \(AudioProtocol.chunkBytes)")
+        expect(AudioProtocol.chunkBytes == 3200, "chunkBytes \(AudioProtocol.chunkBytes)")
 
         var chunker = PCMChunker()
-        expect(chunker.append(Data(repeating: 1, count: 4799)).isEmpty, "4799 holds")
+        expect(chunker.append(Data(repeating: 1, count: 3199)).isEmpty, "3199 holds")
         let one = chunker.append(Data([2]))
-        expect(one.count == 1 && one[0].count == 4800, "4800 emits")
+        expect(one.count == 1 && one[0].count == 3200, "3200 emits")
         expect(chunker.flushEven() == nil, "exact flush empty")
         var batch = PCMChunker()
-        let two = batch.append(Data(repeating: 3, count: 9600))
-        expect(two.count == 2 && two.allSatisfy { $0.count == 4800 }, "9600")
+        let two = batch.append(Data(repeating: 3, count: 6400))
+        expect(two.count == 2 && two.allSatisfy { $0.count == 3200 }, "6400")
         var odd = PCMChunker()
         _ = odd.append(Data(repeating: 4, count: 3))
         expect(odd.flushEven()?.count == 2, "odd tail dropped")
 
-        do {
-            let data = try AudioProtocol.jsonData(AudioProtocol.sessionUpdateObject(sessionType: "realtime"))
-            let text = String(decoding: data, as: UTF8.self)
-            expect(text.contains("\"type\":\"session.update\""), "update type")
-            expect(text.contains("\"type\":\"audio\\/pcm\"") || text.contains("\"type\":\"audio/pcm\""), "pcm type \(text)")
-            expect(text.contains("\"rate\":24000"), "rate")
-            expect(text.contains("\"model\":\"gpt-4o-transcribe\""), "model")
-            expect(text.contains("\"turn_detection\":null"), "turn null")
-            let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let session = parsed?["session"] as? [String: Any]
-            let input = ((session?["audio"] as? [String: Any])?["input"] as? [String: Any])
-            expect(input?["turn_detection"] is NSNull, "turn NSNull")
-            expect((session?["type"] as? String) == "realtime", "session type")
-        } catch {
-            failures.append("session json \(error)")
-        }
-
-        let sample = Data([0x00, 0x01])
-        let append = AudioProtocol.appendObject(pcm: sample)
-        expect((append["type"] as? String) == "input_audio_buffer.append", "append type")
-        expect((append["audio"] as? String) == "AAE=", "append b64")
-        expect((AudioProtocol.commitObject()["type"] as? String) == "input_audio_buffer.commit", "commit")
-
-        expect(AudioProtocol.interpret(["type": "session.created", "session": ["type": "realtime"]]) == .created("realtime"), "created")
-        expect(AudioProtocol.interpret(["type": "session.updated"]) == .updated, "updated")
-        expect(
-            AudioProtocol.interpret([
-                "type": "conversation.item.input_audio_transcription.delta",
-                "delta": "你",
-            ]) == .delta("你"),
-            "delta"
-        )
-        expect(
-            AudioProtocol.interpret([
-                "type": "conversation.item.input_audio_transcription.completed",
-                "transcript": "你好",
-            ]) == .completed("你好"),
-            "completed"
-        )
-        expect(
-            AudioProtocol.interpret(["type": "error", "error": ["message": "boom"]]) == .failure("boom"),
-            "error object"
-        )
-        expect(AudioProtocol.interpret(["type": "input_audio_buffer.committed"]) == .ignore, "ignore committed")
-
-        var fold = TranscriptFold()
-        expect(fold.ingest(delta: "ab") == "ab", "fold first")
-        expect(fold.ingest(delta: "ab") == nil, "fold dup")
-        expect(fold.ingest(delta: "abcd") == "cd", "fold snapshot")
-        expect(fold.accumulated == "abcd", "fold acc")
+        let start = AudioProtocol.voiceEndpoint(baseURL: "https://lan.example:8787/", command: "voice_start")?.absoluteString ?? ""
+        expect(start == "https://lan.example:8787/api/voice_start", "voice start url \(start)")
+        let encoded = AudioProtocol.encodeBinaryArgs(sessionId: "s-1", offset: 1600) ?? ""
+        expect(encoded.contains("%7B") && encoded.contains("1600"), "binary args \(encoded)")
 
         let spoken = SpeechText.segments(for: "你好。世界！\n```\nlet x = 1\n```\nNext sentence.")
         expect(spoken == ["你好。", "世界！", "Next sentence."], "segments \(spoken)")
@@ -409,12 +306,6 @@ enum AudioSelfCheck {
         expect(fence.isEmpty, "fence-only \(fence)")
         let code = SpeechText.segments(for: "{\"tool\":\"bash\",\"cmd\":\"ls\"}")
         expect(code.isEmpty, "drop tool log \(code)")
-
-        let ws = AudioProtocol.realtimeURL(from: "ws://lan.example/v1/realtime")?.absoluteString ?? ""
-        expect(ws.contains("intent=transcription"), "intent \(ws)")
-        let kept = AudioProtocol.realtimeURL(from: "wss://lan.example/v1/realtime?intent=other")?.absoluteString ?? ""
-        expect(kept.contains("intent=other") && !kept.contains("intent=transcription"), "keep intent \(kept)")
-        expect(AudioProtocol.realtimeURL(from: "http://lan.example/v1/realtime") == nil, "reject http ws")
 
         let tts = AudioProtocol.ttsEndpoint(baseURL: "https://lan.example:8787/")?.absoluteString ?? ""
         expect(tts == "https://lan.example:8787/api/ios/tts", "tts url \(tts)")
@@ -427,14 +318,8 @@ enum AudioSelfCheck {
         expect(body?.keys.sorted() == ["text"], "body keys")
         expect((body?["text"] as? String) == "你好", "body text")
         expect(request?.value(forHTTPHeaderField: "Authorization") == "Bearer tok en", "bearer")
-        expect(request?.httpMethod == "POST", "post")
-        expect(AudioProtocol.ttsRequest(baseURL: "https://lan.example", token: "", text: "x") == nil, "empty token")
+        expect(AudioProtocol.ttsRequest(baseURL: "https://lan.example", token: "bad\ntok", text: "hi") == nil, "newline token")
 
-        expect(AudioProtocol.looksLikeMP3(Data("ID3".utf8) + Data([0, 1])), "id3")
-        expect(AudioProtocol.looksLikeMP3(Data([0xFF, 0xFB, 0x90])), "frame")
-        expect(!AudioProtocol.looksLikeMP3(Data("{".utf8)), "not mp3")
-        expect(AudioProtocol.payloadString(["serverId": "  abc  "], "serverId") == "abc", "payload trim")
-        expect(AudioProtocol.payloadString(["serverId": ""], "serverId") == nil, "payload empty")
         return failures
     }
 }

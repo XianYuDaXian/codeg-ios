@@ -434,7 +434,7 @@ struct LiveOverviewView: View {
         }
         voiceTargetKey = item.key
         voiceBaseText = drafts[item.key] ?? ""
-        model.startSpeech(sessionId: item.sessionId)
+        model.startSpeech(sessionId: item.sessionId, before: voiceBaseText)
     }
 
     private func stopSession(for item: LiveActivitySnapshot) {

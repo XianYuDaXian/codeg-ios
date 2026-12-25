@@ -42,20 +42,8 @@ final class TurnExperienceTests: XCTestCase {
         XCTAssertNil(swap("手动编辑"))
     }
 
-    func testSpeechRetryKeepsOrderAndIsBounded() {
-        var replay = SpeechReplay()
-        replay.append(Data([1]))
-        XCTAssertTrue(replay.beginRetry())
-        replay.append(Data([2]))
-        XCTAssertEqual(replay.chunks, [Data([1]), Data([2])])
-        XCTAssertTrue(replay.beginRetry())
-        XCTAssertFalse(replay.beginRetry())
-        var long = SpeechReplay()
-        let chunk = Data(count: AudioProtocol.chunkBytes)
-        for _ in 0...3000 { long.append(chunk) }
-        XCTAssertFalse(long.canRetry)
-        XCTAssertTrue(long.chunks.isEmpty)
-        XCTAssertTrue(long.hasAudio)
+    func testAudioSelfCheckPassesForUpstream16kProtocol() {
+        XCTAssertEqual(AudioSelfCheck.failures(), [])
     }
 
     func testAgentSuggestionAndWithdrawal() {

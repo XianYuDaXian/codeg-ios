@@ -905,10 +905,39 @@ final class CodegClient {
         return (kind, LiveFeedbackBubble(raw: dict["item"] as? [String: Any] ?? dict))
     }
 
-    func polishSpeech(text: String, conversationId: Int? = nil) async throws -> SpeechPolishResponse {
-        var args: [String: Any] = ["text": text]
-        if let conversationId, conversationId > 0 { args["conversation_id"] = conversationId }
-        return try await call("ios/speech_polish", args: args)
+    func getVoiceStatus() async throws -> VoiceServerStatus {
+        try await call("voice_get_status", args: [:])
+    }
+
+    func getVoiceSettings() async throws -> VoiceServerSettings {
+        try await call("voice_get_settings", args: [:])
+    }
+
+    func prepareVoicePolish() async throws -> VoicePolishPrepareResponse {
+        try await call("voice_polish_prepare", args: [:])
+    }
+
+    func polishVoice(
+        polishId: String,
+        text: String,
+        before: String,
+        after: String = ""
+    ) async throws -> VoicePolishResponse {
+        let trimmedBefore = String(before.suffix(500))
+        let trimmedAfter = String(after.prefix(500))
+        return try await call("voice_polish", args: [
+            "request": [
+                "polishId": polishId,
+                "text": text,
+                "before": trimmedBefore,
+                "after": trimmedAfter,
+            ]
+        ])
+    }
+
+    func cancelVoice(id: String) async {
+        guard !id.isEmpty else { return }
+        try? await callVoid("voice_cancel", args: ["id": id])
     }
 
     // MARK: - Auxiliary Panel Git Endpoints

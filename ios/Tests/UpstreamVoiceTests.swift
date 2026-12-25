@@ -1,0 +1,106 @@
+import XCTest
+@testable import Codeg
+
+final class UpstreamVoiceTests: XCTestCase {
+    func testDecodesUpstreamVoiceStatusAndSettingsWithSnakeCaseDecoder() throws {
+        let statusJSON = Data("""
+        {
+          "engine": "cloud",
+          "ready": true,
+          "problem": null,
+          "engineInstalled": true
+        }
+        """.utf8)
+        let settingsJSON = Data("""
+        {
+          "enabled": true,
+          "engine": "cloud",
+          "local": { "modelId": "sensevoice", "gpu": true, "idleMinutes": 15 },
+          "cloud": { "providerId": "p1", "model": "doubao" },
+          "language": "zh",
+          "removeFillers": true,
+          "terms": [
+            { "word": "worktree", "heard": ["work tree", "word tree"] },
+            { "word": "Codeg", "heard": [] }
+          ],
+          "polish": {
+            "enabled": true,
+            "agent": { "agent_type": "grok" },
+            "instructions": "保持简洁",
+            "consentedAgent": "grok"
+          }
+        }
+        """.utf8)
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        let status = try decoder.decode(VoiceServerStatus.self, from: statusJSON)
+        XCTAssertEqual(status.engine, "cloud")
+        XCTAssertTrue(status.ready)
+        XCTAssertTrue(status.engineInstalled)
+
+        let settings = try decoder.decode(VoiceServerSettings.self, from: settingsJSON)
+        XCTAssertTrue(settings.enabled)
+        XCTAssertEqual(settings.engine, "cloud")
+        XCTAssertEqual(settings.language, "zh")
+        XCTAssertTrue(settings.removeFillers)
+        XCTAssertEqual(settings.terms.count, 2)
+        XCTAssertTrue(settings.isPolishReady)
+
+        // Polish without consentedAgent is not ready.
+        let unconsentedJSON = Data("""
+        {
+          "enabled": true,
+          "polish": { "enabled": true, "agent": { "agent_type": "grok" }, "instructions": "", "consentedAgent": null }
+        }
+        """.utf8)
+        let unconsented = try decoder.decode(VoiceServerSettings.self, from: unconsentedJSON)
+        XCTAssertFalse(unconsented.isPolishReady)
+    }
+
+    func testVoiceTextCleanerWidensPunctuationStripsFillersAndAppliesTerms() {
+        let terms = [
+            VoiceTerm(word: "worktree", heard: ["work tree", "word tree"]),
+            VoiceTerm(word: "TypeScript", heard: []),
+            VoiceTerm(word: "Codeg", heard: ["扣的格"]),
+        ]
+        let cleaned = VoiceTextCleaner.clean(
+            "嗯，那个帮我检查 router.rs 和 work tree 的 typescript 代码, 版本 3.14.",
+            language: "zh",
+            removeFillers: true,
+            terms: terms,
+            polished: false
+        )
+        XCTAssertEqual(cleaned, "帮我检查 router.rs 和 worktree 的 TypeScript 代码， 版本 3.14.")
+
+        // Polished pass skips filler/punctuation rewriting and only re-applies glossary terms.
+        let postPolish = VoiceTextCleaner.clean(
+            "请检查 word tree 与 扣的格 配置。",
+            language: "zh",
+            removeFillers: true,
+            terms: terms,
+            polished: true
+        )
+        XCTAssertEqual(postPolish, "请检查 worktree 与 Codeg 配置。")
+    }
+
+    func testUpstreamVoiceProtocolEncodingAndErrorMessages() throws {
+        XCTAssertEqual(AudioProtocol.sampleRate, 16_000)
+        XCTAssertEqual(AudioProtocol.chunkBytes, 3_200)
+        XCTAssertEqual(AudioProtocol.maxChunkBytes, 160_000)
+        XCTAssertEqual(AudioSelfCheck.failures(), [])
+
+        let encoded = try XCTUnwrap(AudioProtocol.encodeBinaryArgs(sessionId: "abc/1", offset: 3200))
+        let decoded = try XCTUnwrap(encoded.removingPercentEncoding)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(decoded.utf8)) as? [String: Any])
+        XCTAssertEqual(obj["sessionId"] as? String, "abc/1")
+        XCTAssertEqual((obj["offset"] as? NSNumber)?.uint64Value, 3200)
+
+        let errData = Data("""
+        {"i18n_key":"voice.not_configured","message":"raw"}
+        """.utf8)
+        XCTAssertEqual(AudioProtocol.voiceErrorCode(data: errData), "voice.not_configured")
+        XCTAssertTrue(AudioProtocol.voiceErrorMessage(data: errData, status: 422).contains("语音输入"))
+    }
+}
