@@ -432,6 +432,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     private var prependFallbackGeneration: UInt64?
     private var lastObservedOffsetY: CGFloat?
     private var lastObservedDistanceFromBottom: CGFloat?
+    private var dismissedKeyboardForCurrentDrag = false
     private weak var keyboardTapRecognizer: UITapGestureRecognizer?
     private var offsetObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
@@ -828,18 +829,22 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         let flags = interactionFlags(sv)
         if flags.tracking || flags.dragging {
             if activeWriter != .userDrag {
+                dismissedKeyboardForCurrentDrag = false
                 cancelPendingOperations(nextWriter: .userDrag, reason: "user_drag")
             }
-            if flags.dragging {
+            if flags.dragging && !dismissedKeyboardForCurrentDrag {
+                dismissedKeyboardForCurrentDrag = true
                 dismissKeyboardIfNeeded(in: sv)
             }
             stickToBottom = blocksAutoFollowForExpansion ? false : near
         } else if flags.decelerating {
+            dismissedKeyboardForCurrentDrag = false
             if activeWriter != .userInertia {
                 cancelPendingOperations(nextWriter: .userInertia, reason: "user_inertia")
             }
             stickToBottom = blocksAutoFollowForExpansion ? false : near
         } else {
+            dismissedKeyboardForCurrentDrag = false
             if activeWriter == .userDrag || activeWriter == .userInertia {
                 activeWriter = .none
                 // UIKit can report the unchanged offset before notifying us of content growth.
@@ -1779,7 +1784,6 @@ private struct ChatScrollViewFinder: UIViewRepresentable {
         DispatchQueue.main.async {
             if let sv = Self.findScrollView(from: uiView) {
                 controller.attach(to: sv)
-                controller.disableDescendantScrollsToTop(in: sv)
             }
         }
     }

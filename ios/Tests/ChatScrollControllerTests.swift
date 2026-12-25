@@ -663,15 +663,42 @@ final class ChatScrollControllerTests: XCTestCase {
             contentHeight: 3000,
             initialOffset: 2300
         )
+        var simulated = (tracking: false, dragging: false, decelerating: false)
+        controller.interactionStateProvider = { _ in simulated }
         XCTAssertTrue(controller.stickToBottom)
 
-        // Simulate rubber-band overscroll past bottom (y > maxOffset = 2300).
-        scrollView.contentOffset = CGPoint(x: 0, y: 2345)
+        // Verify bounce detection past both edges.
+        scrollView.contentOffset = CGPoint(x: 0, y: -24)
         XCTAssertTrue(controller.isBouncing(scrollView))
 
-        // Content growth during bounce must leave UIKit's bounce offset intact.
-        scrollView.contentSize = CGSize(width: 390, height: 3020)
+        // Simulate fast swipe decelerating into rubber-band overscroll past bottom (y > maxOffset = 2300).
+        simulated = (tracking: false, dragging: false, decelerating: true)
+        scrollView.contentOffset = CGPoint(x: 0, y: 2345)
+        XCTAssertTrue(controller.isBouncing(scrollView))
+        XCTAssertEqual(controller.activeWriter, .userInertia)
+
+        #if DEBUG
+        controller.clearDebugDiagnostics()
+        #endif
+        // Streaming content grows beyond the overscroll offset (maxOffset = 2500) during deceleration:
+        // controller must not jump to 2500 or emit autoFollow writes while UIKit is bouncing/decelerating.
+        scrollView.contentSize = CGSize(width: 390, height: 3200)
         XCTAssertEqual(scrollView.contentOffset.y, 2345, accuracy: 0.5)
+        #if DEBUG
+        XCTAssertFalse(controller.debugDiagnostics.contains { $0.writer == .autoFollow && $0.event == "auto_follow_size_change" })
+        #endif
+
+        // Even after deceleration ends, controller emits no autoFollow write while overscrolled past bottom.
+        simulated = (tracking: false, dragging: false, decelerating: false)
+        scrollView.contentOffset = CGPoint(x: 0, y: 2545)
+        XCTAssertTrue(controller.isBouncing(scrollView))
+        #if DEBUG
+        controller.clearDebugDiagnostics()
+        #endif
+        scrollView.contentSize = CGSize(width: 390, height: 3220)
+        #if DEBUG
+        XCTAssertFalse(controller.debugDiagnostics.contains { $0.writer == .autoFollow && $0.event == "auto_follow_size_change" })
+        #endif
     }
 
     func testStepExpansionCounteractsImmediateBottomShiftWithoutFlashingToBottom() {
