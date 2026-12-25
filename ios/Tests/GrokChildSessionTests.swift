@@ -79,6 +79,20 @@ final class GrokChildSessionTests: XCTestCase {
         XCTAssertEqual(settled.items.first?.status, "stopped")
     }
 
+    func testStepDescriptionKeepsScrollableTextSeparateFromCompactSummary() throws {
+        let prefix = String(repeating: "检查命令输出和状态，", count: 12)
+        for key in ["description", "toolSummary"] {
+            let payload = ["arguments": ["command": "git status", key: prefix + "\n 查看最后一项"]]
+            let input = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            let tool = ToolPieceData(id: "long", name: "run_terminal_command", kind: "execute",
+                                     status: "running", input: input, output: nil, isError: false)
+            let step = ToolStepClassifier.describe(tool)
+            XCTAssertEqual(step.fullDescription, prefix + " 查看最后一项")
+            XCTAssertLessThanOrEqual(step.target.count, 68)
+            XCTAssertFalse(step.compactSummary.contains("最后一项"))
+        }
+    }
+
     func testCommandStepPrefersDescriptionOverRawCommand() {
         let described = ToolPieceData(
             id: "cmd-1",
@@ -92,6 +106,7 @@ final class GrokChildSessionTests: XCTestCase {
         let describedDesc = ToolStepClassifier.describe(described)
         XCTAssertEqual(describedDesc.kind, .command)
         XCTAssertEqual(describedDesc.target, "升级本机前记录服务进程和语音接口状态。")
+        XCTAssertEqual(describedDesc.fullDescription, "升级本机前记录服务进程和语音接口状态。")
         XCTAssertFalse(describedDesc.isMonospaceTarget)
         XCTAssertNil(describedDesc.extraLinesBadge)
 
@@ -107,6 +122,7 @@ final class GrokChildSessionTests: XCTestCase {
         let rawDesc = ToolStepClassifier.describe(rawOnly)
         XCTAssertEqual(rawDesc.kind, .command)
         XCTAssertEqual(rawDesc.target, "git status")
+        XCTAssertNil(rawDesc.fullDescription)
         XCTAssertTrue(rawDesc.isMonospaceTarget)
         XCTAssertEqual(rawDesc.extraLinesBadge, "+1 行")
     }

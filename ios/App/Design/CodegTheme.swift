@@ -417,18 +417,21 @@ private struct CodeBlockCard<LabelView: View>: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                if !expanded, let preview = ReplyLayout.preview(content) {
-                    Text(verbatim: preview).font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(palette.text).textSelection(.enabled).padding(12)
-                } else {
-                    label.fixedSize(horizontal: false, vertical: true)
-                        .markdownTextStyle {
-                            FontFamilyVariant(.monospaced)
-                            FontSize(12.5)
-                            ForegroundColor(palette.text)
-                        }
-                        .padding(12)
+                Group {
+                    if !expanded, let preview = ReplyLayout.preview(content) {
+                        Text(verbatim: preview).font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(palette.text).textSelection(.enabled).padding(12)
+                    } else {
+                        label.fixedSize(horizontal: false, vertical: true)
+                            .markdownTextStyle {
+                                FontFamilyVariant(.monospaced)
+                                FontSize(12.5)
+                                ForegroundColor(palette.text)
+                            }
+                            .padding(12)
+                    }
                 }
+                .background(DisableScrollsToTop())
             }
             if ReplyLayout.preview(content) != nil {
                 Button(expanded ? "收起代码" : "展开完整代码") { expanded.toggle() }
@@ -508,8 +511,31 @@ private struct ReplySection: View, Equatable {
     }
 }
 
+/// Disables `scrollsToTop` on the nearest enclosing `UIScrollView` so only the primary vertical
+/// transcript scroll view responds to iOS status-bar taps.
+struct DisableScrollsToTop: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            var current: UIView? = uiView.superview
+            while let node = current {
+                if let sv = node as? UIScrollView {
+                    if sv.scrollsToTop { sv.scrollsToTop = false }
+                    break
+                }
+                current = node.superview
+            }
+        }
+    }
+}
+
 struct MarkdownText: View {
-    @State private var chunks = StreamingChunks()
     @Environment(\.codegPalette) private var palette
     let text: String
     let isStreaming: Bool
@@ -521,17 +547,62 @@ struct MarkdownText: View {
 
     var body: some View {
         if isStreaming {
-            let fragments = chunks.parts(text)
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(fragments.indices, id: \.self) { index in
-                    let part = fragments[index]
-                    let endsLine = index + 1 < fragments.count && part.last?.isNewline == true
-                    StreamFragment(text: endsLine ? String(part.dropLast()) : part).equatable()
-                }
-            }
-            .foregroundStyle(palette.text)
+            streamingBody
         } else {
             markdownBody
+        }
+    }
+
+    @ViewBuilder
+    private var streamingBody: some View {
+        let chunks = StreamingMarkdownLayout.splitSpecAware(text, isStreaming: true)
+        if chunks.count == 1, case .markdown(let raw, _) = chunks[0] {
+            streamingMarkdownBlocks(raw)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(chunks.indices, id: \.self) { index in
+                    switch chunks[index] {
+                    case .markdown(let md, let isComplete):
+                        if isComplete {
+                            sections(md)
+                        } else {
+                            streamingMarkdownBlocks(md)
+                        }
+                    case .spec(let spec):
+                        JsonRenderSpecView(specText: spec)
+                    case .pendingSpec:
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.mini).tint(palette.accent)
+                            Text("正在生成卡片…")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func streamingMarkdownBlocks(_ raw: String) -> some View {
+        let blocks = StreamingMarkdownLayout.split(raw)
+        if blocks.count == 1, let only = blocks.first {
+            let source = only.isComplete ? only.text : StreamingMarkdownLayout.repairIncomplete(only.text)
+            ReplySection(source: source, palette: palette).equatable()
+        } else {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(blocks.indices, id: \.self) { index in
+                    let block = blocks[index]
+                    let source = block.isComplete ? block.text : StreamingMarkdownLayout.repairIncomplete(block.text)
+                    ReplySection(source: source, palette: palette).equatable()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

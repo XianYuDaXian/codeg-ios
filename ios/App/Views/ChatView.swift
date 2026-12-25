@@ -341,6 +341,7 @@ enum ChatScrollWriter: String, Equatable {
     case userInertia
     case expandAnchor
     case collapseRestore
+    case prependAnchor
     case manualScrollToBottom
     case autoFollow
     case initialSnap
@@ -379,7 +380,7 @@ private final class ChatDisplayLinkProxy: NSObject {
     }
 }
 
-final class ChatScrollController: NSObject, ObservableObject {
+final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognizerDelegate {
     struct ExpansionAnchor: Equatable {
         let sessionKey: String
         let turnId: String
@@ -388,6 +389,16 @@ final class ChatScrollController: NSObject, ObservableObject {
         let targetViewportY: CGFloat?
         let wasNearBottom: Bool
         let generation: UInt64
+    }
+
+    struct PrependAnchor: Equatable {
+        let sessionKey: String
+        let generation: UInt64
+        let anchorTurnId: String?
+        let targetViewportY: CGFloat?
+        let contentHeightBefore: CGFloat
+        let offsetBefore: CGFloat
+        var applied: Bool
     }
 
     private struct SmoothScrollState {
@@ -414,6 +425,14 @@ final class ChatScrollController: NSObject, ObservableObject {
     private var historicalExpansionLocksFollow = false
     private var anchors: [String: ExpansionAnchor] = [:]
     private var capsuleViews: [String: WeakView] = [:]
+    private var turnAnchorViews: [String: WeakView] = [:]
+    private var activeExpandGroupId: String?
+    private var activeExpandTurnId: String?
+    private var prependAnchor: PrependAnchor?
+    private var prependFallbackGeneration: UInt64?
+    private var lastObservedOffsetY: CGFloat?
+    private var lastObservedDistanceFromBottom: CGFloat?
+    private weak var keyboardTapRecognizer: UITapGestureRecognizer?
     private var offsetObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
     private var boundsObservation: NSKeyValueObservation?
@@ -470,6 +489,7 @@ final class ChatScrollController: NSObject, ObservableObject {
         activeWriter == .manualScrollToBottom
             || activeWriter == .expandAnchor
             || activeWriter == .collapseRestore
+            || activeWriter == .prependAnchor
             || activeWriter == .turnJump
     }
 
@@ -520,7 +540,10 @@ final class ChatScrollController: NSObject, ObservableObject {
         historicalExpansionLocksFollow = false
         anchors.removeAll()
         capsuleViews.removeAll()
+        turnAnchorViews.removeAll()
         if let sv = scrollView {
+            lastObservedOffsetY = sv.contentOffset.y
+            lastObservedDistanceFromBottom = distanceFromBottom(sv)
             let near = distanceFromBottom(sv) <= 24
             stickToBottom = near
             publishNear(near)
@@ -559,10 +582,32 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     func attach(to sv: UIScrollView) {
-        guard scrollView !== sv else { return }
+        guard scrollView !== sv else {
+            disableDescendantScrollsToTop(in: sv)
+            return
+        }
+        if let prev = scrollView, let tap = keyboardTapRecognizer {
+            prev.removeGestureRecognizer(tap)
+            keyboardTapRecognizer = nil
+        }
         offsetObservation = nil
         sizeObservation = nil
         scrollView = sv
+        sv.scrollsToTop = true
+        sv.keyboardDismissMode = .onDrag
+        sv.alwaysBounceVertical = true
+        disableDescendantScrollsToTop(in: sv)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTranscriptTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delegate = self
+        sv.addGestureRecognizer(tap)
+        keyboardTapRecognizer = tap
+
+        lastObservedOffsetY = sv.contentOffset.y
+        lastObservedDistanceFromBottom = distanceFromBottom(sv)
+
         boundsObservation = sv.observe(\.bounds, options: [.old, .new]) { [weak self] sv, change in
             guard change.oldValue?.size != change.newValue?.size else { return }
             self?.handleViewportChange(sv)
@@ -583,6 +628,40 @@ final class ChatScrollController: NSObject, ObservableObject {
         publishNear(near)
         trace("attached")
         scheduleInitialLayout()
+    }
+
+    /// Ensures only the primary transcript `UIScrollView` handles iOS status-bar taps by
+    /// turning off `scrollsToTop` on every nested scroll view (horizontal strips, code blocks, etc.).
+    func disableDescendantScrollsToTop(in root: UIScrollView) {
+        if !root.scrollsToTop { root.scrollsToTop = true }
+        var stack: [UIView] = root.subviews
+        while let view = stack.popLast() {
+            if let nested = view as? UIScrollView, nested.scrollsToTop {
+                nested.scrollsToTop = false
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+    }
+
+    @objc private func handleTranscriptTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, let sv = scrollView else { return }
+        dismissKeyboardIfNeeded(in: sv)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    private func dismissKeyboardIfNeeded(in sv: UIScrollView) {
+        guard let window = sv.window else { return }
+        window.endEditing(true)
+    }
+
+    func isBouncing(_ sv: UIScrollView) -> Bool {
+        sv.contentOffset.y > maxOffset(sv) + 0.5 || sv.contentOffset.y < minOffset(sv) - 0.5
     }
 
     func minOffset(_ sv: UIScrollView) -> CGFloat {
@@ -652,6 +731,10 @@ final class ChatScrollController: NSObject, ObservableObject {
         initialLayoutQueued = false
         stopSmoothScrollLink()
         smoothScrollState = nil
+        activeExpandGroupId = nil
+        activeExpandTurnId = nil
+        prependAnchor = nil
+        prependFallbackGeneration = nil
         let previousWriter = activeWriter
         operationGeneration &+= 1
         activeWriter = nextWriter
@@ -706,6 +789,8 @@ final class ChatScrollController: NSObject, ObservableObject {
             isApplyingProgrammaticOffset = false
         }
         let afterY = sv.contentOffset.y
+        lastObservedOffsetY = afterY
+        lastObservedDistanceFromBottom = distanceFromBottom(sv)
         if writer != .autoFollow && writer != .manualScrollToBottom {
             trace("\(event) from=\(beforeY.rounded()) target=\(clamped.rounded())")
         }
@@ -726,15 +811,27 @@ final class ChatScrollController: NSObject, ObservableObject {
     }
 
     private func handleOffsetChange(_ sv: UIScrollView) {
-        let near = distanceFromBottom(sv) <= 24
+        let currentY = sv.contentOffset.y
+        let currentDist = distanceFromBottom(sv)
+        let near = currentDist <= 24
         if isApplyingProgrammaticOffset {
+            lastObservedOffsetY = currentY
+            lastObservedDistanceFromBottom = currentDist
             publishNear(near)
             return
         }
+        let prevY = lastObservedOffsetY
+        let prevDist = lastObservedDistanceFromBottom
+        lastObservedOffsetY = currentY
+        lastObservedDistanceFromBottom = currentDist
+
         let flags = interactionFlags(sv)
         if flags.tracking || flags.dragging {
             if activeWriter != .userDrag {
                 cancelPendingOperations(nextWriter: .userDrag, reason: "user_drag")
+            }
+            if flags.dragging {
+                dismissKeyboardIfNeeded(in: sv)
             }
             stickToBottom = blocksAutoFollowForExpansion ? false : near
         } else if flags.decelerating {
@@ -742,11 +839,47 @@ final class ChatScrollController: NSObject, ObservableObject {
                 cancelPendingOperations(nextWriter: .userInertia, reason: "user_inertia")
             }
             stickToBottom = blocksAutoFollowForExpansion ? false : near
-        } else if activeWriter == .userDrag || activeWriter == .userInertia {
-            activeWriter = .none
-            // UIKit can report the unchanged offset before notifying us of content growth.
-            // Preserve the last drag's bottom intent until the size observer catches up.
-            stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
+        } else {
+            if activeWriter == .userDrag || activeWriter == .userInertia {
+                activeWriter = .none
+                // UIKit can report the unchanged offset before notifying us of content growth.
+                // Preserve the last drag's bottom intent until the size observer catches up.
+                stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
+            } else if activeWriter == .expandAnchor {
+                // Counteract SwiftUI's `.defaultScrollAnchor(.bottom)` shifting offset during expansion.
+                pinActiveExpansionIfNeeded(in: sv, event: "expand_sync_offset")
+                recomputeNearBottom(sv)
+                return
+            } else if activeWriter == .prependAnchor {
+                // Counteract SwiftUI shifting offset while older turns are being prepended.
+                pinActivePrependIfNeeded(in: sv, event: "prepend_sync_offset")
+                recomputeNearBottom(sv)
+                return
+            } else if let prevY, let prevDist,
+                      currentY < prevY - 0.5,
+                      currentDist > prevDist + 0.5,
+                      currentDist > 1 {
+                // System-initiated upward scroll (e.g., iOS status-bar tap `scrollsToTop`),
+                // where UIKit animates contentOffset without setting tracking/dragging/decelerating.
+                if activeWriter == .autoFollow || activeWriter == .initialSnap || activeWriter == .manualScrollToBottom {
+                    cancelPendingOperations(nextWriter: .none, reason: "status_bar_scroll_to_top")
+                } else {
+                    stopSmoothScrollLink()
+                }
+                stickToBottom = false
+                recordDebug(
+                    writer: .none,
+                    event: "external_scroll_up",
+                    turnId: nil,
+                    groupId: nil,
+                    offsetBefore: prevY,
+                    offsetAfter: currentY,
+                    sv: sv,
+                    headerYBefore: nil,
+                    headerYAfter: nil,
+                    note: "dist=\(Int(currentDist))"
+                )
+            }
         }
         recomputeNearBottom(sv)
     }
@@ -766,6 +899,16 @@ final class ChatScrollController: NSObject, ObservableObject {
         let interacting = flags.tracking || flags.dragging || flags.decelerating
         if !interacting && (activeWriter == .userDrag || activeWriter == .userInertia) {
             activeWriter = .none
+        }
+        if activeWriter == .expandAnchor && !interacting {
+            pinActiveExpansionIfNeeded(in: sv, event: "expand_sync_size")
+            recomputeNearBottom(sv)
+            return
+        }
+        if activeWriter == .prependAnchor && !interacting {
+            pinActivePrependIfNeeded(in: sv, event: "prepend_sync_size")
+            recomputeNearBottom(sv)
+            return
         }
         if isBlockingAutoFollowWriter {
             recordDebug(
@@ -802,6 +945,11 @@ final class ChatScrollController: NSObject, ObservableObject {
             return
         }
         if stickToBottom, !interacting {
+            // Never interrupt an active rubber-band bounce on contentSize growth.
+            if smooth && isBouncing(sv) {
+                recomputeNearBottom(sv)
+                return
+            }
             let target = maxOffset(sv)
             if abs(sv.contentOffset.y - target) > 0.5 {
                 if smooth, sv.window != nil, activeWriter == .none, target > sv.contentOffset.y,
@@ -823,6 +971,21 @@ final class ChatScrollController: NSObject, ObservableObject {
 
     func registerCapsule(_ id: String, view: UIView) {
         capsuleViews[id] = WeakView(view)
+    }
+
+    func registerTurnAnchor(_ turnId: String, view: UIView) {
+        turnAnchorViews[turnId] = WeakView(view)
+    }
+
+    func turnViewportY(for turnId: String, in sv: UIScrollView) -> CGFloat? {
+        guard let view = turnAnchorViews[turnId]?.value,
+              view.isDescendant(of: sv),
+              !view.isHidden,
+              view.bounds.height > 0 else { return nil }
+        if sv.window != nil && view.window == nil { return nil }
+        let rectInContent = view.convert(view.bounds, to: sv)
+        let y = rectInContent.minY - sv.contentOffset.y
+        return y.isFinite ? y : nil
     }
 
     func pinToBottom() {
@@ -973,12 +1136,17 @@ final class ChatScrollController: NSObject, ObservableObject {
 
     fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
         if smoothScrollState != nil { stepSmoothScroll(at: link.timestamp); return }
-        guard let sv = scrollView, sv.window != nil, shouldAutoFollow else {
+        guard let sv = scrollView, sv.window != nil, shouldAutoFollow, !isBouncing(sv) else {
             stopSmoothScrollLink()
             if let sv = scrollView { recomputeNearBottom(sv) }
             return
         }
         let remaining = distanceFromBottom(sv)
+        if remaining <= 0.5 {
+            stopSmoothScrollLink()
+            recomputeNearBottom(sv)
+            return
+        }
         let fraction = 1 - exp(-max(0.001, link.targetTimestamp - link.timestamp) * 22)
         // The first resolved Markdown layout can grow by many screens. Snap once on
         // the display tick instead of animating through all the intermediate rows.
@@ -1043,6 +1211,8 @@ final class ChatScrollController: NSObject, ObservableObject {
         let scope = sessionKey
         let gen = operationGeneration
         stickToBottom = false
+        activeExpandGroupId = groupId
+        activeExpandTurnId = turnId
         expandedGroupTurnIds[groupId] = turnId
         if isLatestTurn(turnId) {
             historicalExpansionLocksFollow = false
@@ -1051,6 +1221,8 @@ final class ChatScrollController: NSObject, ObservableObject {
         }
 
         guard let sv = scrollView else {
+            activeExpandGroupId = nil
+            activeExpandTurnId = nil
             activeWriter = .none
             return
         }
@@ -1079,7 +1251,7 @@ final class ChatScrollController: NSObject, ObservableObject {
             note: "expandedCount=\(expandedGroupTurnIds.count) latest=\(isLatestTurn(turnId))"
         )
 
-        let delays: [TimeInterval] = [0, 0.032, 0.09]
+        let delays: [TimeInterval] = [0, 0.032, 0.09, 0.18]
         for (idx, delay) in delays.enumerated() {
             let isFinal = idx == delays.count - 1
             schedule(after: delay) { [weak self] in
@@ -1091,6 +1263,28 @@ final class ChatScrollController: NSObject, ObservableObject {
                     isFinal: isFinal
                 )
             }
+        }
+    }
+
+    private func pinActiveExpansionIfNeeded(in sv: UIScrollView, event: String) {
+        guard activeWriter == .expandAnchor,
+              !isUserInteracting(sv),
+              let groupId = activeExpandGroupId,
+              let anchor = anchors[groupId],
+              anchor.sessionKey == sessionKey,
+              let targetY = anchor.targetViewportY,
+              let currentY = headerViewportY(for: groupId, in: sv) else { return }
+        let delta = currentY - targetY
+        if abs(delta) > 0.5 {
+            applyOffset(
+                sv.contentOffset.y + delta,
+                in: sv,
+                writer: .expandAnchor,
+                event: event,
+                turnId: activeExpandTurnId,
+                groupId: groupId,
+                headerYBefore: currentY
+            )
         }
     }
 
@@ -1140,6 +1334,8 @@ final class ChatScrollController: NSObject, ObservableObject {
         }
         recomputeNearBottom(sv)
         if isFinal, gen == operationGeneration, activeWriter == .expandAnchor {
+            activeExpandGroupId = nil
+            activeExpandTurnId = nil
             activeWriter = .none
             if isLatestTurn(turnId),
                !blocksAutoFollowForExpansion,
@@ -1148,6 +1344,201 @@ final class ChatScrollController: NSObject, ObservableObject {
                distanceFromBottom(sv) <= 80 {
                 stickToBottom = true
             }
+        }
+    }
+
+    // MARK: - Earlier-History Prepend Anchor
+
+    @discardableResult
+    func beginPrependAnchor(orderedVisibleTurnIds: [String]) -> (sessionKey: String, generation: UInt64) {
+        cancelPendingOperations(nextWriter: .prependAnchor, reason: "begin_prepend")
+        let scope = sessionKey
+        let gen = operationGeneration
+        stickToBottom = false
+
+        guard let sv = scrollView else {
+            activeWriter = .none
+            return (scope, gen)
+        }
+
+        let topVisible = sv.adjustedContentInset.top
+        var chosenId: String?
+        var chosenViewportY: CGFloat?
+        for turnId in orderedVisibleTurnIds {
+            guard let view = turnAnchorViews[turnId]?.value,
+                  view.isDescendant(of: sv),
+                  !view.isHidden,
+                  view.bounds.height > 0 else { continue }
+            if sv.window != nil && view.window == nil { continue }
+            let rect = view.convert(view.bounds, to: sv)
+            let viewportTop = rect.minY - sv.contentOffset.y
+            let viewportBottom = rect.maxY - sv.contentOffset.y
+            if viewportBottom > topVisible + 2 {
+                chosenId = turnId
+                chosenViewportY = viewportTop
+                break
+            }
+        }
+        if chosenId == nil, let first = orderedVisibleTurnIds.first {
+            chosenId = first
+            chosenViewportY = turnViewportY(for: first, in: sv)
+        }
+
+        prependAnchor = PrependAnchor(
+            sessionKey: scope,
+            generation: gen,
+            anchorTurnId: chosenId,
+            targetViewportY: chosenViewportY,
+            contentHeightBefore: sv.contentSize.height,
+            offsetBefore: sv.contentOffset.y,
+            applied: false
+        )
+        recordDebug(
+            writer: .prependAnchor,
+            event: "prepend_begin",
+            turnId: chosenId,
+            groupId: nil,
+            offsetBefore: sv.contentOffset.y,
+            offsetAfter: sv.contentOffset.y,
+            sv: sv,
+            headerYBefore: chosenViewportY,
+            headerYAfter: chosenViewportY,
+            note: "height=\(Int(sv.contentSize.height))"
+        )
+        return (scope, gen)
+    }
+
+    func completePrependAnchor(
+        sessionKey scope: String,
+        generation gen: UInt64,
+        scrollToId: ((String, UnitPoint) -> Void)? = nil
+    ) {
+        guard scope == sessionKey,
+              gen == operationGeneration,
+              activeWriter == .prependAnchor,
+              var anchor = prependAnchor else { return }
+        anchor.applied = true
+        prependAnchor = anchor
+        prependFallbackGeneration = nil
+
+        let delays: [TimeInterval] = [0, 0.032, 0.09, 0.18]
+        for (idx, delay) in delays.enumerated() {
+            let isFinal = idx == delays.count - 1
+            schedule(after: delay) { [weak self] in
+                self?.performPrependCorrectionPass(
+                    sessionKey: scope,
+                    generation: gen,
+                    isFinal: isFinal,
+                    scrollToId: scrollToId
+                )
+            }
+        }
+    }
+
+    func cancelPrependAnchor(sessionKey scope: String, generation gen: UInt64) {
+        guard scope == sessionKey, gen == operationGeneration, activeWriter == .prependAnchor else { return }
+        prependAnchor = nil
+        prependFallbackGeneration = nil
+        activeWriter = .none
+        if let sv = scrollView {
+            recomputeNearBottom(sv)
+        }
+    }
+
+    private func pinActivePrependIfNeeded(in sv: UIScrollView, event: String) {
+        guard activeWriter == .prependAnchor,
+              !isUserInteracting(sv),
+              let anchor = prependAnchor,
+              anchor.sessionKey == sessionKey,
+              anchor.applied else { return }
+
+        if let turnId = anchor.anchorTurnId,
+           let targetY = anchor.targetViewportY,
+           let currentY = turnViewportY(for: turnId, in: sv) {
+            let delta = currentY - targetY
+            if abs(delta) > 0.5 {
+                applyOffset(
+                    sv.contentOffset.y + delta,
+                    in: sv,
+                    writer: .prependAnchor,
+                    event: event,
+                    turnId: turnId,
+                    headerYBefore: currentY
+                )
+            }
+            return
+        }
+
+        let heightDelta = sv.contentSize.height - anchor.contentHeightBefore
+        if heightDelta > 0.5 {
+            let desiredY = anchor.offsetBefore + heightDelta
+            if abs(sv.contentOffset.y - desiredY) > 0.5 {
+                applyOffset(
+                    desiredY,
+                    in: sv,
+                    writer: .prependAnchor,
+                    event: "\(event)_height",
+                    turnId: anchor.anchorTurnId
+                )
+            }
+        }
+    }
+
+    func performPrependCorrectionPass(
+        sessionKey scope: String,
+        generation gen: UInt64,
+        isFinal: Bool,
+        scrollToId: ((String, UnitPoint) -> Void)? = nil
+    ) {
+        guard scope == sessionKey,
+              gen == operationGeneration,
+              activeWriter == .prependAnchor,
+              let sv = scrollView,
+              !isUserInteracting(sv),
+              let anchor = prependAnchor,
+              anchor.sessionKey == scope,
+              anchor.applied else { return }
+
+        sv.layoutIfNeeded()
+        if let turnId = anchor.anchorTurnId,
+           let targetY = anchor.targetViewportY,
+           let currentY = turnViewportY(for: turnId, in: sv) {
+            let delta = currentY - targetY
+            if abs(delta) > 0.5 {
+                applyOffset(
+                    sv.contentOffset.y + delta,
+                    in: sv,
+                    writer: .prependAnchor,
+                    event: isFinal ? "prepend_correct_final" : "prepend_correct",
+                    turnId: turnId,
+                    headerYBefore: currentY
+                )
+            }
+        } else if let turnId = anchor.anchorTurnId {
+            let heightDelta = sv.contentSize.height - anchor.contentHeightBefore
+            if heightDelta > 0.5 {
+                let desiredY = anchor.offsetBefore + heightDelta
+                if abs(sv.contentOffset.y - desiredY) > 0.5 {
+                    applyOffset(
+                        desiredY,
+                        in: sv,
+                        writer: .prependAnchor,
+                        event: isFinal ? "prepend_height_final" : "prepend_height",
+                        turnId: turnId
+                    )
+                }
+            } else if prependFallbackGeneration != gen, let scrollToId {
+                prependFallbackGeneration = gen
+                scrollToId(turnId, .top)
+            }
+        }
+
+        stickToBottom = false
+        recomputeNearBottom(sv)
+        if isFinal, gen == operationGeneration, activeWriter == .prependAnchor {
+            prependAnchor = nil
+            prependFallbackGeneration = nil
+            activeWriter = .none
         }
     }
 
@@ -1388,6 +1779,7 @@ private struct ChatScrollViewFinder: UIViewRepresentable {
         DispatchQueue.main.async {
             if let sv = Self.findScrollView(from: uiView) {
                 controller.attach(to: sv)
+                controller.disableDescendantScrollsToTop(in: sv)
             }
         }
     }
@@ -1427,6 +1819,7 @@ struct ChatContent: View {
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
     @State private var visibleTurnLimit = HistoryWindow.initial
+    @State private var trackedFirstTurnId: String? = nil
     @State private var selectingTextItem: ShareTextItem?
     @State private var selectingAskedText: String?
     @State private var askingExcerptItem: ShareTextItem?
@@ -1498,12 +1891,44 @@ struct ChatContent: View {
                                 } else {
                                     if hiddenEarlierCount > 0 {
                                         Button {
+                                            guard !session.loadingEarlier else { return }
+                                            scrollController.configureSession(scrollSessionKey)
+                                            let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
+                                            let visibleStart = max(0, allDisplay.count - visibleTurnLimit)
+                                            let visibleIds = allDisplay[visibleStart..<allDisplay.count].map(\.id)
+                                            let token = scrollController.beginPrependAnchor(orderedVisibleTurnIds: visibleIds)
+                                            let scrollToAnchor: (String, UnitPoint) -> Void = { targetId, anchor in
+                                                var tx = Transaction()
+                                                tx.disablesAnimations = true
+                                                withTransaction(tx) {
+                                                    proxy.scrollTo(targetId, anchor: anchor)
+                                                }
+                                            }
                                             if displayHistoryCount > visibleTurnLimit {
                                                 visibleTurnLimit += HistoryWindow.initial
+                                                scrollController.completePrependAnchor(
+                                                    sessionKey: token.sessionKey,
+                                                    generation: token.generation,
+                                                    scrollToId: scrollToAnchor
+                                                )
                                             } else {
+                                                let beforeOffset = session.historyOffset
+                                                let beforeCount = session.turns.count
                                                 Task {
                                                     await session.loadEarlier()
-                                                    visibleTurnLimit = max(visibleTurnLimit, displayHistoryCount)
+                                                    if session.historyOffset < beforeOffset || session.turns.count > beforeCount {
+                                                        visibleTurnLimit = max(visibleTurnLimit, displayHistoryCount)
+                                                        scrollController.completePrependAnchor(
+                                                            sessionKey: token.sessionKey,
+                                                            generation: token.generation,
+                                                            scrollToId: scrollToAnchor
+                                                        )
+                                                    } else {
+                                                        scrollController.cancelPrependAnchor(
+                                                            sessionKey: token.sessionKey,
+                                                            generation: token.generation
+                                                        )
+                                                    }
                                                 }
                                             }
                                         } label: {
@@ -1607,9 +2032,10 @@ struct ChatContent: View {
                                     }
                                 )
                             },
-                            registerCapsule: { scrollController.registerCapsule($0, view: $1) }
+                            registerCapsule: { scrollController.registerCapsule($0, view: $1) },
+                            registerTurnAnchor: { scrollController.registerTurnAnchor($0, view: $1) }
                         ))
-                        .scrollDismissesKeyboard(.interactively)
+                        .scrollDismissesKeyboard(.immediately)
                         .environment(\.messageActions, MessageInteractionActions(
                             onQuote: { excerpt in
                                 insertQuotedText(excerpt)
@@ -1674,13 +2100,17 @@ struct ChatContent: View {
                             return .systemAction
                         })
                         .onChange(of: session.turns.count) { oldCount, newCount in
+                            let currentFirstId = session.turns.first?.id
+                            let wasPrepend = oldCount > 0 && newCount > oldCount
+                                && trackedFirstTurnId != nil && currentFirstId != trackedFirstTurnId
+                            trackedFirstTurnId = currentFirstId
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                            scrollController.trace("turns \(oldCount)->\(newCount) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
+                            scrollController.trace("turns \(oldCount)->\(newCount) offset=\(session.historyOffset) limit=\(visibleTurnLimit) prepend=\(wasPrepend)")
                             if oldCount == 0 && newCount > 0 && !didInitialScroll {
                                 scrollController.requestInitialBottom()
                                 didInitialScroll = true
-                            } else if scrollController.shouldAutoFollow {
+                            } else if !wasPrepend && scrollController.shouldAutoFollow {
                                 scroll(proxy, animated: true)
                             }
                         }
@@ -1732,6 +2162,7 @@ struct ChatContent: View {
                             scrollTargetTurnId = nil
                         }
                         .onAppear {
+                            trackedFirstTurnId = session.turns.first?.id
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if !isOverview, let cid = session.conversationId {
@@ -1771,40 +2202,42 @@ struct ChatContent: View {
                         .zIndex(3)
                     }
 
-                    // Bottom-centered floating "Scroll to Bottom" button
-                    if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
-                        Button {
-                            scrollController.configureSession(scrollSessionKey)
-                            scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                            scrollController.scrollToBottom(
-                                animated: true,
-                                reduceMotion: reduceMotion,
-                                fallbackScroll: {
-                                    if reduceMotion {
-                                        proxy.scrollTo("chat-bottom", anchor: .bottom)
-                                    } else {
-                                        withAnimation(.easeOut(duration: 0.25)) {
+                    // Isolate the floating button's animation so toggling `isNearBottom` never animates the ScrollView itself.
+                    VStack(spacing: 0) {
+                        if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
+                            Button {
+                                scrollController.configureSession(scrollSessionKey)
+                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                                scrollController.scrollToBottom(
+                                    animated: true,
+                                    reduceMotion: reduceMotion,
+                                    fallbackScroll: {
+                                        if reduceMotion {
                                             proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                        } else {
+                                            withAnimation(.easeOut(duration: 0.25)) {
+                                                proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                            }
                                         }
                                     }
-                                }
-                            )
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(palette.text)
-                                .frame(width: 40, height: 40)
-                                .background(palette.elevated, in: Circle())
-                                .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
-                                .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                                )
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(palette.text)
+                                    .frame(width: 40, height: 40)
+                                    .background(palette.elevated, in: Circle())
+                                    .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
+                                    .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                            .accessibilityLabel("回到底部")
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-                        .buttonStyle(CodegButtonStyle())
-                        .accessibilityLabel("回到底部")
-                        .padding(.bottom, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                    .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
                 }
-                .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
             }
         }
         .background(palette.background)
@@ -2543,6 +2976,7 @@ private struct ChatTopModelPill: View {
 
 @MainActor
 private struct HistoryRows: View, Equatable {
+    @Environment(\.chatScrollActions) private var scrollActions
     let session: ChatSession
     let revision: Int
     let historyCount: Int
@@ -2588,6 +3022,7 @@ private struct HistoryRows: View, Equatable {
                 canonicalCheckText: resolved.canonicalText,
                 messageChecks: resolved.checks
             )
+            .background(TurnAnchorReporter(turnId: item.id, register: scrollActions.registerTurnAnchor))
             .id(item.id)
             .onAppear {
                 ClientLog.shared.record("history", "row_appear id=\(session.conversationId ?? 0) last=\(item.id == lastDisplayId) blocks=\(turn.blocks.count) members=\(item.memberIds.count)")

@@ -1085,6 +1085,7 @@ struct ChatScrollActions {
     var beginExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String) -> Void = { _, _, _ in }
     var endExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String, _ fromSideRail: Bool) -> Void = { _, _, _, _ in }
     var registerCapsule: (_ groupId: String, _ view: UIView) -> Void = { _, _ in }
+    var registerTurnAnchor: (_ turnId: String, _ view: UIView) -> Void = { _, _ in }
 }
 
 private struct CapsuleViewReporter: UIViewRepresentable {
@@ -1098,6 +1099,20 @@ private struct CapsuleViewReporter: UIViewRepresentable {
     }
     func updateUIView(_ uiView: UIView, context: Context) {
         actions.registerCapsule(groupId, uiView)
+    }
+}
+
+struct TurnAnchorReporter: UIViewRepresentable {
+    let turnId: String
+    let register: (_ turnId: String, _ view: UIView) -> Void
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        register(turnId, uiView)
     }
 }
 

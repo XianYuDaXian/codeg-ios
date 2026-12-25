@@ -112,9 +112,10 @@ struct OverviewOutput<Interaction: View>: View {
                         .onAppear { follow = true }.onDisappear { follow = false }
                 }
                 .foregroundStyle(palette.text)
+                .background(DisableScrollsToTop())
             }
             .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             .onChange(of: tailKey) { _, _ in
                 if follow || node.outgoing != nil { proxy.scrollTo("tail", anchor: .bottom) }
             }

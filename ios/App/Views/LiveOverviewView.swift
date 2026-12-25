@@ -186,6 +186,7 @@ struct LiveOverviewView: View {
                         }
                     }
                 }
+                .background(DisableScrollsToTop())
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             .frame(height: 38)

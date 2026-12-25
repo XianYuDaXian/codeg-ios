@@ -359,6 +359,7 @@ struct InlineDiffCodeView: View {
             }
             .textSelection(.enabled)
             .padding(.vertical, 6)
+            .background(DisableScrollsToTop())
         }
     }
 
@@ -627,11 +628,34 @@ struct ToolStepDescriptor: Equatable {
     let kind: ToolStepKind
     let verb: String
     let target: String
+    let fullDescription: String?
     let lineRangeBadge: String?
     let metricText: String?
     let diff: ToolFileDiff?
     let extraLinesBadge: String?
     let isMonospaceTarget: Bool
+
+    init(
+        kind: ToolStepKind,
+        verb: String,
+        target: String,
+        fullDescription: String? = nil,
+        lineRangeBadge: String?,
+        metricText: String?,
+        diff: ToolFileDiff?,
+        extraLinesBadge: String?,
+        isMonospaceTarget: Bool
+    ) {
+        self.kind = kind
+        self.verb = verb
+        self.target = target
+        self.fullDescription = fullDescription
+        self.lineRangeBadge = lineRangeBadge
+        self.metricText = metricText
+        self.diff = diff
+        self.extraLinesBadge = extraLinesBadge
+        self.isMonospaceTarget = isMonospaceTarget
+    }
 
     var compactSummary: String {
         var parts = [verb]
@@ -701,10 +725,12 @@ enum ToolStepClassifier {
             let cmd = extractCommand(from: dict, fallbackTitle: rawName)
             if let description = extractCommandDescription(from: dict),
                description != cmd.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let singleLine = normalizedOneLine(description)
                 return ToolStepDescriptor(
                     kind: .command,
                     verb: "命令",
-                    target: compactOneLine(description, limit: 68),
+                    target: compactOneLine(singleLine, limit: 68),
+                    fullDescription: singleLine.isEmpty ? nil : singleLine,
                     lineRangeBadge: nil,
                     metricText: nil,
                     diff: nil,
@@ -813,10 +839,12 @@ enum ToolStepClassifier {
 
         case .agent:
             let desc = firstString(dict, keys: ["Role", "role", "description", "toolSummary", "agent_type", "subagent_type", "Prompt", "prompt", "task"]) ?? ""
+            let singleLine = normalizedOneLine(desc)
             return ToolStepDescriptor(
                 kind: .agent,
                 verb: "子代理",
-                target: compactOneLine(desc, limit: 60),
+                target: compactOneLine(singleLine, limit: 60),
+                fullDescription: singleLine.isEmpty ? nil : singleLine,
                 lineRangeBadge: nil,
                 metricText: nil,
                 diff: nil,
@@ -830,10 +858,12 @@ enum ToolStepClassifier {
                 "toolSummary", "description", "Prompt", "prompt", "message", "Message",
                 "query", "task", "name", "subject", "title", "Action", "action",
             ]) ?? ""
+            let singleLine = normalizedOneLine(summary)
             return ToolStepDescriptor(
                 kind: kind,
                 verb: cleanName.isEmpty ? "工具" : cleanName,
-                target: compactOneLine(summary, limit: 64),
+                target: compactOneLine(singleLine, limit: 64),
+                fullDescription: singleLine.isEmpty ? nil : singleLine,
                 lineRangeBadge: nil,
                 metricText: nil,
                 diff: nil,
@@ -1152,11 +1182,15 @@ enum ToolStepClassifier {
         return text
     }
 
-    private static func compactOneLine(_ raw: String, limit: Int) -> String {
-        let single = raw.replacingOccurrences(of: "\r\n", with: " ")
+    private static func normalizedOneLine(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
+    }
+
+    private static func compactOneLine(_ raw: String, limit: Int) -> String {
+        let single = normalizedOneLine(raw)
         if single.count <= limit { return single }
         return String(single.prefix(max(1, limit - 1))) + "…"
     }
@@ -1220,86 +1254,103 @@ struct ActivityToolRow: View {
         return false
     }
 
+    private func toggleExpanded() {
+        guard hasExpandableBody else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            expanded.toggle()
+        }
+    }
+
     var body: some View {
         let desc = descriptor
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard hasExpandableBody else { return }
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    expanded.toggle()
-                }
-            } label: {
+            if let scrollableDesc = desc.fullDescription, !scrollableDesc.isEmpty {
+                // Keep the horizontal ScrollView outside a Button so sideways dragging pans the full description smoothly.
                 HStack(spacing: 8) {
-                    ActivityRailBadge(
-                        iconName: desc.kind.iconName,
-                        isRunning: !tool.isFinished,
-                        isError: tool.isError || tool.status == "failed",
-                        isCancelled: tool.isCancelled
-                    )
+                    HStack(spacing: 8) {
+                        ActivityRailBadge(
+                            iconName: desc.kind.iconName,
+                            isRunning: !tool.isFinished,
+                            isError: tool.isError || tool.status == "failed",
+                            isCancelled: tool.isCancelled
+                        )
+                        Text(desc.verb)
+                            .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
+                            .foregroundStyle(palette.text)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleExpanded() }
 
-                    Text(desc.verb)
-                        .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
-                        .foregroundStyle(palette.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(2)
-                        .layoutPriority(1)
-
-                    if !desc.target.isEmpty {
-                        Text(desc.target)
-                            .font(.system(size: compactNested ? 12 : 12.5, design: desc.isMonospaceTarget ? .monospaced : .default))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(scrollableDesc)
+                            .font(.system(size: compactNested ? 12 : 12.5))
                             .foregroundStyle(palette.textSecondary)
                             .lineLimit(1)
-                            .truncationMode(desc.isMonospaceTarget ? .middle : .tail)
-                    }
-
-                    if let range = desc.lineRangeBadge {
-                        Text(range)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
                             .fixedSize(horizontal: true, vertical: false)
+                            .background(DisableScrollsToTop())
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleExpanded() }
 
-                    if let extra = desc.extraLinesBadge {
-                        Text(extra)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    // Right-aligned figure: error / cancelled / diff (+N -M) / metric (61 行)
-                    if tool.isError || tool.status == "failed" {
-                        Text("失败")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(palette.destructive)
-                    } else if tool.isCancelled {
-                        Text("已中断")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.textTertiary)
-                    } else if let diff = desc.diff, (diff.additions > 0 || diff.deletions > 0) {
-                        HStack(spacing: 4) {
-                            if diff.additions > 0 {
-                                Text("+\(diff.additions)")
-                                    .foregroundStyle(palette.success)
-                            }
-                            if diff.deletions > 0 {
-                                Text("-\(diff.deletions)")
-                                    .foregroundStyle(palette.destructive)
-                            }
-                        }
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    } else if let metric = desc.metricText {
-                        Text(metric)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                    trailingBadgesAndStatus(desc: desc)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleExpanded() }
                 }
                 .padding(.vertical, compactNested ? 4 : 5)
-                .contentShape(Rectangle())
+            } else {
+                Button {
+                    toggleExpanded()
+                } label: {
+                    HStack(spacing: 8) {
+                        ActivityRailBadge(
+                            iconName: desc.kind.iconName,
+                            isRunning: !tool.isFinished,
+                            isError: tool.isError || tool.status == "failed",
+                            isCancelled: tool.isCancelled
+                        )
+
+                        Text(desc.verb)
+                            .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
+                            .foregroundStyle(palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(2)
+                            .layoutPriority(1)
+
+                        if !desc.target.isEmpty {
+                            Text(desc.target)
+                                .font(.system(size: compactNested ? 12 : 12.5, design: desc.isMonospaceTarget ? .monospaced : .default))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(desc.isMonospaceTarget ? .middle : .tail)
+                        }
+
+                        if let range = desc.lineRangeBadge {
+                            Text(range)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if let extra = desc.extraLinesBadge {
+                            Text(extra)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        trailingBadgesAndStatus(desc: desc)
+                    }
+                    .padding(.vertical, compactNested ? 4 : 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             GrokChildToolLink(tool: tool)
 
@@ -1309,6 +1360,39 @@ struct ActivityToolRow: View {
                     .padding(.top, 4)
                     .padding(.bottom, 6)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func trailingBadgesAndStatus(desc: ToolStepDescriptor) -> some View {
+        if tool.isError || tool.status == "failed" {
+            Text("失败")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.destructive)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if tool.isCancelled {
+            Text("已中断")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if let diff = desc.diff, (diff.additions > 0 || diff.deletions > 0) {
+            HStack(spacing: 4) {
+                if diff.additions > 0 {
+                    Text("+\(diff.additions)")
+                        .foregroundStyle(palette.success)
+                }
+                if diff.deletions > 0 {
+                    Text("-\(diff.deletions)")
+                        .foregroundStyle(palette.destructive)
+                }
+            }
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .fixedSize(horizontal: true, vertical: false)
+        } else if let metric = desc.metricText {
+            Text(metric)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -1344,6 +1428,7 @@ struct ActivityToolRow: View {
                     }
                 }
                 .padding(10)
+                .background(DisableScrollsToTop())
             }
             .frame(maxHeight: 240)
             .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
