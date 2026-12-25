@@ -6,6 +6,25 @@ final class AttachmentTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-testTranscript", "-testAttachments"]
         app.launch()
+        // Dismiss any system notification alert left over from the unit test host launch.
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let alert = springboard.alerts.firstMatch
+        if alert.waitForExistence(timeout: 2) {
+            let dismiss = alert.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@", "Allow", "不允许")).firstMatch
+            if dismiss.exists && dismiss.isHittable {
+                dismiss.tap()
+                if !alert.waitForNonExistence(timeout: 5), dismiss.exists && dismiss.isHittable {
+                    dismiss.tap()
+                    _ = alert.waitForNonExistence(timeout: 5)
+                }
+            }
+        }
+        addUIInterruptionMonitor(withDescription: "System alert") { systemAlert in
+            let button = systemAlert.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@", "Allow", "不允许")).firstMatch
+            guard button.exists else { return false }
+            button.tap()
+            return true
+        }
         let clear = app.buttons["draft.clear"]
         XCTAssertTrue(clear.waitForExistence(timeout: 12))
         let first = app.buttons["预览或编辑图片 image-1.jpg"]

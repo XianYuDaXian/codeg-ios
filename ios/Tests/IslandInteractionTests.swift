@@ -83,7 +83,8 @@ final class IslandInteractionTests: XCTestCase {
         }
 
         func waitUntil(_ predicate: () -> Bool) async throws {
-            for _ in 0..<25 {
+            // CoreSimulator WidgetCenter can stall for several seconds on CI runners.
+            for _ in 0..<150 {
                 if predicate() { return }
                 try await Task.sleep(for: .milliseconds(100))
             }
