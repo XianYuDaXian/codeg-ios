@@ -31,6 +31,7 @@ final class AudioEngine {
     private var acceptAudio = false
     private var resumeCaptureAfterInterruption = false
     private var pendingAudio = PendingBytes()
+    private var openingTask: Task<Void, Never>?
     private var uploadTask: Task<Void, Never>?
     private var receivedAudio = false
     private var captureWatchdog: Task<Void, Never>?
@@ -150,7 +151,7 @@ final class AudioEngine {
         lastPreview = ""
         sessionRecoveries = 0
         finalSent = false
-        Task { [weak self] in
+        openingTask = Task { [weak self] in
             await self?.connectSpeech(generation: generation, epoch: startedEpoch)
         }
     }
@@ -166,6 +167,19 @@ final class AudioEngine {
         do {
             try await graph.activateAsync()
             guard current(generation, startedEpoch) else { return }
+            stage = "capture"
+            try await graph.startCaptureAsync()
+            guard current(generation, startedEpoch) else { return }
+            acceptAudio = true
+            speechPhase = .streaming
+            receivedAudio = false
+            captureWatchdog = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self, self.current(generation, startedEpoch),
+                      self.acceptAudio, !self.receivedAudio else { return }
+                self.failSpeech("未收到麦克风音频，请重试", generation: generation)
+            }
+            // Buffer from the first syllable while the upstream socket opens.
             stage = "voice_start"
             let started = try await voiceClient.start(
                 baseURL: voiceBaseURL,
@@ -181,18 +195,7 @@ final class AudioEngine {
             }
             voiceSessionId = started.sessionId
             voiceLive = started.live
-            stage = "capture"
-            try await graph.startCaptureAsync()
-            guard current(generation, startedEpoch) else { return }
-            acceptAudio = true
-            speechPhase = .streaming
-            receivedAudio = false
-            captureWatchdog = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self, self.current(generation, startedEpoch),
-                      self.acceptAudio, !self.receivedAudio else { return }
-                self.failSpeech("未收到麦克风音频，请重试", generation: generation)
-            }
+            if speechPhase == .streaming { scheduleUploadPump(generation: generation) }
             drainAudio()
         } catch {
             guard current(generation, startedEpoch) else { return }
@@ -221,7 +224,7 @@ final class AudioEngine {
                 break
             }
         }
-        if added && speechPhase == .streaming {
+        if added && speechPhase == .streaming && voiceSessionId != nil {
             scheduleUploadPump(generation: speechGen)
         }
     }
@@ -342,11 +345,12 @@ final class AudioEngine {
                 }
             }
             // Wait for any in-flight live upload before flushing final chunks.
+            await self.openingTask?.value
             await self.uploadTask?.value
             guard self.speechGen == generation, !self.finalSent else { return }
 
             let totalSamples = UInt64(self.recordedPCM.count / AudioProtocol.bytesPerSample)
-            if totalSamples == 0 {
+            if totalSamples < UInt64(AudioProtocol.sampleRate / 10) {
                 self.cancelRemoteSession()
                 self.finishSpeech(text: self.lastPreview, language: nil, generation: generation)
                 return
@@ -390,6 +394,7 @@ final class AudioEngine {
         acceptAudio = false
         captureWatchdog?.cancel()
         captureWatchdog = nil
+        openingTask = nil
         uploadTask?.cancel()
         uploadTask = nil
         voiceSessionId = nil
@@ -412,6 +417,7 @@ final class AudioEngine {
         acceptAudio = false
         captureWatchdog?.cancel()
         captureWatchdog = nil
+        openingTask = nil
         uploadTask?.cancel()
         uploadTask = nil
         cancelRemoteSession()
@@ -435,6 +441,7 @@ final class AudioEngine {
         acceptAudio = false
         captureWatchdog?.cancel()
         captureWatchdog = nil
+        openingTask = nil
         uploadTask?.cancel()
         uploadTask = nil
         cancelRemoteSession()

@@ -1819,6 +1819,7 @@ struct ChatContent: View {
     @Binding var scrollTargetTurnId: String?
     var isOverview = false
 
+    @StateObject private var review = DictationReview()
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
@@ -2255,6 +2256,7 @@ struct ChatContent: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
         }
+        .overlay { DictationOverlay(review: review, voice: model.voiceUI) }
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -2631,6 +2633,7 @@ struct ChatContent: View {
             ComposerBar(
                 session: session,
                 voiceUI: model.voiceUI,
+                review: review,
                 availableViewportHeight: viewportHeight,
                 onOpenFolderPicker: onOpenFolderPicker,
                 onOpenModelConfig: onOpenModelConfig,

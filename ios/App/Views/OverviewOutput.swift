@@ -94,7 +94,7 @@ struct OverviewOutput<Interaction: View>: View {
                         ForEach(steps) { step in stepLine(step, age: step.id == steps.last?.id ? 0 : 2) }
                         if steps.isEmpty || node.ended { summary(node.item.state.displayText) }
                     } else {
-                        ForEach(blocks) { block in
+                        ForEach(ToolPlanParser.projecting(blocks)) { block in
                             if case .steering(let note) = block.kind {
                                 if note.isVisible { userLine(note.text.isEmpty ? "[附件]" : note.text, interjection: true) }
                             } else if node.ended, block.id == blocks.last?.id, case .text(let text) = block.kind {

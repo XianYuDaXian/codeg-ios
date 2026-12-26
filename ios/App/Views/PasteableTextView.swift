@@ -67,6 +67,7 @@ struct PasteableTextView: UIViewRepresentable {
     var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)? = nil
     var onCursorChange: ((Int) -> Void)? = nil
     var onScrollMetricsChange: ((ComposerScrollMetrics) -> Void)? = nil
+    var onDictationPress: ((DictationPress) -> Void)? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -95,6 +96,11 @@ struct PasteableTextView: UIViewRepresentable {
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.defaultLow, for: .vertical)
         tv.delegate = context.coordinator
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleHold(_:)))
+        hold.minimumPressDuration = 0.34
+        hold.allowableMovement = 22
+        hold.delegate = context.coordinator
+        tv.addGestureRecognizer(hold)
         tv.onPastePayloads = { payloads in
             context.coordinator.parent.onPastePayloads(payloads)
         }
@@ -266,7 +272,32 @@ struct PasteableTextView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+        private var originY: CGFloat = 0
+        private var press: ((DictationPress) -> Void)?
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            parent.onDictationPress != nil && parent.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        @objc func handleHold(_ gesture: UILongPressGestureRecognizer) {
+            let y = gesture.location(in: nil).y
+            switch gesture.state {
+            case .began:
+                originY = y
+                press = parent.onDictationPress
+                press?(.began)
+            case .changed: press?(.moved(originY - y))
+            case .ended:
+                press?(.ended(originY - y))
+                press = nil
+            case .failed, .cancelled:
+                press?(.cancelled)
+                press = nil
+            default: break
+            }
+        }
+
         var parent: PasteableTextView
         var lastReportedCursor: Int = -1
         var lastReportedScrollMetrics: ComposerScrollMetrics = .empty

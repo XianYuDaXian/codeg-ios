@@ -76,6 +76,8 @@ struct LiveOverviewView: View {
     @State private var drafts: [String: String] = [:]
     @State private var voiceTargetKey: String? = nil
     @State private var voiceBaseText: String = ""
+    @State private var voiceID: UUID?
+    @State private var voiceVersions: [String: SpeechVersions] = [:]
     @State private var busySendingKeys: Set<String> = []
     @State private var busyStoppingKeys: Set<String> = []
     @State private var cardFeedback: [String: (text: String, isError: Bool)] = [:]
@@ -134,38 +136,36 @@ struct LiveOverviewView: View {
         .onAppear { drafts = board.drafts }
         .onDisappear {
             board.drafts = drafts
-            if voiceTargetKey != nil && (voiceUI.isRecording || voiceUI.isStoppingSpeech) {
-                model.cancelSpeech()
-            }
-            voiceTargetKey = nil
+            if let key = voiceTargetKey { releaseVoice(key) }
         }
         .onChange(of: voiceUI.speechTranscript) { _, transcript in
-            guard let key = voiceTargetKey else { return }
-            let merged = mergeVoiceText(base: voiceBaseText, addition: transcript)
-            drafts[key] = merged
+            guard let key = voiceTargetKey, voiceID == voiceUI.recordingID else { return }
+            withAnimation(voiceAnimation) { drafts[key] = mergeVoiceText(base: voiceBaseText, addition: transcript) }
         }
         .onChange(of: voiceUI.polishedSpeechCandidate) { _, candidate in
-            guard let key = voiceTargetKey, let candidate, !candidate.isEmpty else { return }
-            drafts[key] = mergeVoiceText(base: voiceBaseText, addition: candidate)
-            model.clearPolishedSpeechCandidate()
+            guard let key = voiceTargetKey, voiceID == voiceUI.recordingID, let candidate, !candidate.isEmpty else { return }
+            let original = mergeVoiceText(base: voiceBaseText, addition: voiceUI.speechTranscript)
+            let polished = mergeVoiceText(base: voiceBaseText, addition: candidate)
+            guard drafts[key] == original else { return }
+            withAnimation(voiceAnimation) {
+                voiceVersions[key] = SpeechVersions(original: original, polished: polished)
+                drafts[key] = polished
+                voiceTargetKey = nil
+            }
         }
         .onChange(of: voiceUI.speechError) { _, error in
-            guard let key = voiceTargetKey, let error, !error.isEmpty else { return }
+            guard let key = voiceTargetKey, voiceID == voiceUI.recordingID, let error, !error.isEmpty else { return }
             showFeedback(error, isError: true, for: key)
             model.clearSpeechError()
             voiceTargetKey = nil
         }
-        .onChange(of: voiceUI.isRecording) { _, recording in
-            if !recording && !voiceUI.isStoppingSpeech && !voiceUI.isPolishingSpeech {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    if !voiceUI.isRecording && !voiceUI.isStoppingSpeech && !voiceUI.isPolishingSpeech {
-                        voiceTargetKey = nil
-                    }
-                }
-            }
+        .onChange(of: voiceUI.recordingID) { _, id in
+            if id != voiceID { voiceTargetKey = nil }
         }
         .onChange(of: board.nodes.map(\.id)) { _, ids in
             preview.retain(Set(ids))
+            voiceVersions = voiceVersions.filter { ids.contains($0.key) }
+            if let key = voiceTargetKey, !ids.contains(key) { releaseVoice(key) }
             if filteredNodes.isEmpty { selectedServerId = nil }
         }
     }
@@ -244,7 +244,7 @@ struct LiveOverviewView: View {
             emptyState
         } else {
             OverviewCanvas(board: board, nodes: filteredNodes, layoutRevision: layoutRevision, openPreview: openPreview, focused: focusedCardKey, close: { node in
-                if voiceTargetKey == node.id { model.cancelSpeech(); voiceTargetKey = nil }
+                releaseVoice(node.id)
                 drafts[node.id] = nil
                 board.close(node)
             }) { node, open in
@@ -345,7 +345,11 @@ struct LiveOverviewView: View {
         let session = node.ended ? nil : node.session
         let draftBinding = Binding<String>(
             get: { drafts[item.key] ?? "" },
-            set: { drafts[item.key] = $0 }
+            set: { value in
+                guard value != drafts[item.key] else { return }
+                releaseVoice(item.key)
+                drafts[item.key] = value
+            }
         )
         let resolvedServerName = item.serverName.isEmpty
             ? (model.servers.first { $0.id == item.serverId }?.name ?? "")
@@ -370,7 +374,9 @@ struct LiveOverviewView: View {
             isSending: busySendingKeys.contains(item.key),
             isStopping: busyStoppingKeys.contains(item.key),
             isRecordingVoice: voiceTargetKey == item.key && (voiceUI.isRecording || voiceUI.isStoppingSpeech),
-            speechAvailable: model.isSpeechInputAvailable,
+            voiceSwap: voiceVersions[item.key]?.swap(for: draftBinding.wrappedValue),
+            polishing: voiceTargetKey == item.key && voiceID == voiceUI.recordingID && voiceUI.isPolishingSpeech,
+            speechAvailable: item.serverId != model.activeServerId || model.isSpeechInputAvailable,
             feedback: cardFeedback[item.key],
             onTapOpen: open,
             onSendText: { sendText(for: item) },
@@ -398,12 +404,29 @@ struct LiveOverviewView: View {
         )
     }
 
+    private var voiceAnimation: Animation {
+        reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.25)
+    }
+
+    private func releaseVoice(_ key: String) {
+        voiceVersions[key] = nil
+        guard voiceTargetKey == key else { return }
+        voiceTargetKey = nil
+        if voiceID == voiceUI.recordingID && (voiceUI.isRecording || voiceUI.isStoppingSpeech || voiceUI.isPolishingSpeech) {
+            model.cancelSpeech()
+        }
+        voiceID = nil
+    }
+
     private func sendText(for item: LiveActivitySnapshot) {
         let text = (drafts[item.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busySendingKeys.contains(item.key) else { return }
         if voiceTargetKey == item.key && voiceUI.isRecording {
             model.stopSpeech()
+            return
         }
+        guard voiceTargetKey != item.key || !voiceUI.isStoppingSpeech else { return }
+        releaseVoice(item.key)
         let node = board.nodes.first { $0.id == item.key }
         if node?.ended == true { node?.outgoing = text }
         busySendingKeys.insert(item.key)
@@ -422,20 +445,22 @@ struct LiveOverviewView: View {
     }
 
     private func toggleVoice(for item: LiveActivitySnapshot) {
-        if voiceTargetKey == item.key && voiceUI.isRecording {
-            model.stopSpeech()
+        if let swap = voiceVersions[item.key]?.swap(for: drafts[item.key] ?? "") {
+            withAnimation(voiceAnimation) { drafts[item.key] = swap.replacement }
             return
         }
-        if voiceUI.isRecording {
-            model.cancelSpeech()
-        }
-        guard model.isSpeechInputAvailable else {
-            showFeedback("当前服务端未配置语音输入", isError: true, for: item.key)
-            return
-        }
-        voiceTargetKey = item.key
+        if voiceTargetKey == item.key && voiceUI.isRecording { model.stopSpeech(); return }
+        guard !voiceUI.isStoppingSpeech else { return }
+        if let key = voiceTargetKey { releaseVoice(key) }
+        guard !voiceUI.isRecording else { return }
         voiceBaseText = drafts[item.key] ?? ""
-        model.startSpeech(sessionId: item.sessionId, before: voiceBaseText)
+        model.startSpeech(sessionId: item.sessionId, before: voiceBaseText, serverID: item.serverId)
+        guard voiceUI.isRecording else {
+            showFeedback(voiceUI.speechError ?? "当前服务端未配置语音输入", isError: true, for: item.key)
+            return
+        }
+        voiceID = voiceUI.recordingID
+        voiceTargetKey = item.key
     }
 
     private func stopSession(for item: LiveActivitySnapshot) {
@@ -464,11 +489,10 @@ struct LiveOverviewView: View {
     }
 
     private func mergeVoiceText(base: String, addition: String) -> String {
-        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAdd = addition.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedBase.isEmpty { return trimmedAdd }
-        if trimmedAdd.isEmpty { return trimmedBase }
-        return trimmedBase + " " + trimmedAdd
+        if trimmedAdd.isEmpty { return base }
+        let separator = base.isEmpty || base.last?.isWhitespace == true ? "" : " "
+        return base + separator + trimmedAdd
     }
 }
 
@@ -484,6 +508,8 @@ private struct LiveOverviewSessionCard: View {
     let isSending: Bool
     let isStopping: Bool
     let isRecordingVoice: Bool
+    let voiceSwap: SpeechSwap?
+    let polishing: Bool
     let speechAvailable: Bool
     let feedback: (text: String, isError: Bool)?
 
@@ -509,6 +535,8 @@ private struct LiveOverviewSessionCard: View {
                 isSending: isSending,
                 isStopping: isStopping,
                 isRecordingVoice: isRecordingVoice,
+                voiceSwap: voiceSwap,
+                polishing: polishing,
                 speechAvailable: speechAvailable,
                 feedback: feedback,
                 onTapOpen: onTapOpen,
@@ -536,6 +564,8 @@ private struct LiveOverviewSessionCard: View {
                 isSending: isSending,
                 isStopping: isStopping,
                 isRecordingVoice: isRecordingVoice,
+                voiceSwap: voiceSwap,
+                polishing: polishing,
                 speechAvailable: speechAvailable,
                 feedback: feedback,
                 onTapOpen: onTapOpen,
@@ -562,6 +592,8 @@ private struct LiveOverviewConnectedCardBody: View {
     let isSending: Bool
     let isStopping: Bool
     let isRecordingVoice: Bool
+    let voiceSwap: SpeechSwap?
+    let polishing: Bool
     let speechAvailable: Bool
     let feedback: (text: String, isError: Bool)?
 
@@ -604,6 +636,8 @@ private struct LiveOverviewConnectedCardBody: View {
             isSending: isSending,
             isStopping: isStopping,
             isRecordingVoice: isRecordingVoice,
+            voiceSwap: voiceSwap,
+            polishing: polishing,
             speechAvailable: speechAvailable,
             feedback: feedback,
             onTapOpen: onTapOpen,
@@ -636,6 +670,8 @@ private struct LiveOverviewCardFrame: View {
     let isSending: Bool
     let isStopping: Bool
     let isRecordingVoice: Bool
+    let voiceSwap: SpeechSwap?
+    let polishing: Bool
     let speechAvailable: Bool
     let feedback: (text: String, isError: Bool)?
 
@@ -927,6 +963,7 @@ private struct LiveOverviewCardFrame: View {
                     axis: .vertical
                 )
                 .lineLimit(1...2)
+                .contentTransition(.opacity)
                 .font(.system(size: 13.5))
                 .foregroundStyle(palette.text)
                 .focused(focusedKey, equals: item.key)
@@ -965,7 +1002,9 @@ private struct LiveOverviewCardFrame: View {
             )
 
             Button(action: onToggleVoice) {
-                Image(systemName: isRecordingVoice ? "waveform.circle.fill" : "mic.fill")
+                Image(systemName: voiceSwap.map { $0.restore ? "arrow.uturn.backward" : "sparkles" }
+                      ?? (polishing ? "ellipsis" : (isRecordingVoice ? "waveform.circle.fill" : "mic.fill")))
+                    .contentTransition(.symbolEffect(.replace))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(isRecordingVoice ? .white : (speechAvailable ? palette.text : palette.textTertiary))
                     .frame(width: 36, height: 36)
@@ -979,7 +1018,9 @@ private struct LiveOverviewCardFrame: View {
                     )
             }
             .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel(isRecordingVoice ? "停止语音输入" : "语音输入")
+            .accessibilityLabel(voiceSwap.map { $0.restore ? "取消润色" : "恢复润色" }
+                                ?? (polishing ? "正在润色" : (isRecordingVoice ? "停止语音输入" : "语音输入")))
+            .disabled(polishing)
 
             if !node.ended {
                 Button(action: onStop) {
@@ -1020,7 +1061,8 @@ struct OverviewPhaseBadge: View {
         case "编辑": return ("pencil", .purple)
         case "搜索": return ("magnifyingglass", .cyan)
         case "压缩": return ("archivebox", .teal)
-        case "提问", "计划": return ("questionmark.circle", .purple)
+        case "计划": return ("checklist", .purple)
+        case "提问": return ("questionmark.circle", .purple)
         case "权限": return ("checkmark.shield", .orange)
         case "思考": return ("sun.max", .yellow)
         case "回复": return ("ellipsis.message", .cyan)

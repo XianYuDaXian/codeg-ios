@@ -59,6 +59,14 @@ final class UpstreamVoiceTests: XCTestCase {
         XCTAssertFalse(unconsented.isPolishReady)
     }
 
+    func testCardVoiceVersionsCanBeReversedWithoutOverwritingEdits() {
+        let pair = SpeechVersions(original: "草稿 你好", polished: "草稿 你好。")
+        XCTAssertEqual(pair.swap(for: pair.polished)?.replacement, pair.original)
+        XCTAssertEqual(pair.swap(for: pair.original)?.replacement, pair.polished)
+        XCTAssertNil(pair.swap(for: "草稿 手动修改"))
+        XCTAssertNil(pair.swap(for: ""))
+    }
+
     func testDecodesNumericCloudProviderIdFromLiveServers() throws {
         let settingsJSON = Data("""
         {

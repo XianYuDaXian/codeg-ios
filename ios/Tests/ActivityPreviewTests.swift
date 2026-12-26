@@ -3,6 +3,23 @@ import UIKit
 @testable import Codeg
 
 final class ActivityPreviewTests: XCTestCase {
+    func testTodoWriteVariantProjectsMergedPlanAcrossTranscriptAndIsland() throws {
+        let initial = #"{"variant":"TodoWrite","merge":true,"todos":[{"id":"verify","content":"部署服务端","status":"in_progress"},{"id":"ci","content":"构建 IPA","status":"pending"}]}"#
+        let patch = #"{"arguments":{"variant":"TodoWrite","merge":true,"todos":[{"id":"verify","status":"completed"},{"id":"ci","status":"in_progress"}]}}"#
+        let blocks = [initial, patch].enumerated().map { index, raw in
+            LiveBlock(id: String(index), kind: .toolCall(ToolCallInfo(id: String(index), title: "Updating plan", rawInput: raw)))
+        }
+        let steps = ActivityPreview.steps(in: blocks)
+        XCTAssertEqual(steps.map(\.label), ["计划", "计划"])
+        XCTAssertEqual(steps.last?.text, "1/2 · 构建 IPA")
+        XCTAssertNil(steps.last?.commandPreview)
+        let pieces = turnPieces([initial, patch].map { .toolUse(id: nil, name: "Updating plan", inputPreview: $0, status: "completed", childSessionId: nil) })
+        guard case .plan(let entries)? = pieces.last?.body else { return XCTFail("Expected plan card") }
+        XCTAssertEqual(entries.map(\.content), ["部署服务端", "构建 IPA"])
+        XCTAssertEqual(entries.map(\.status), ["completed", "in_progress"])
+        XCTAssertNil(ToolPlanParser.parseEntries(toolName: "Bash", input: #"{"todos":[]}"#))
+    }
+
     func testRefreshDelayOnlyCoalescesSamePhase() {
         let thinking = ActivityRefreshPhase(state: "running", label: "正在思考", command: nil)
         let tool = ActivityRefreshPhase(state: "running", label: "正在思考", command: "读取文件")

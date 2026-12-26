@@ -3,6 +3,7 @@ import Foundation
 extension ActivityPreview {
     /// Project the current turn before ActivityKit coalesces updates, so a burst still includes intermediate tools.
     static func steps(in blocks: [LiveBlock]) -> [IslandStep] {
+        let blocks = ToolPlanParser.projecting(blocks)
         var rows: [IslandStep] = []
         for index in blocks.indices.reversed() {
             let block = blocks[index]
@@ -37,9 +38,8 @@ extension ActivityPreview {
                     text = tool.rawInput.flatMap { description(in: $0) } ?? (tool.isError ? "执行失败" : "执行任务")
                 }
             case .plan(let entries):
-                guard let item = entries.first(where: { $0.status == "in_progress" }) ?? entries.first else { continue }
                 label = "计划"
-                text = CodegPlainText.cleanSummary(item.content, maxChars: 96)
+                text = ToolPlanParser.summary(entries)
             case .steering: continue
             }
             if !text.isEmpty {

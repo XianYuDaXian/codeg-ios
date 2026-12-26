@@ -116,6 +116,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         }
     }
     var used = Set<String>()
+    var plan = ToolPlanParser()
     var rawPieces: [TurnPiece] = []
     var pendingTools: [ToolPieceData] = []
     var pendingImages: [ImagePieceData] = []
@@ -140,7 +141,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         switch block {
         case .toolUse(let id, let name, let input, let status, let childId):
             flushImages(index)
-            if let planEntries = ToolPlanParser.parseEntries(toolName: name, input: input) {
+            if status != "failed", id.flatMap({ results[$0]?.1 }) != true, let planEntries = plan.apply(toolName: name, input: input) {
                 flushTools(index)
                 if let id, !id.isEmpty { used.insert(id) }
                 rawPieces.append(TurnPiece(id: "plan-tool-\(index)", body: .plan(planEntries)))
@@ -1413,7 +1414,7 @@ struct LiveTurnView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(LiveTurnSegment.split(live.blocks)) { segment in
+            ForEach(LiveTurnSegment.split(ToolPlanParser.projecting(live.blocks))) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
                     LiveAssistantSegment(
@@ -1531,9 +1532,6 @@ private struct LiveAssistantSegment: View, Equatable {
                 if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput ?? info.content) {
                     flush(index)
                     result.append(TurnPiece(id: "question-\(info.id)", body: .question(card)))
-                } else if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
-                    flush(index)
-                    result.append(TurnPiece(id: "live-plan-\(info.id)", body: .plan(planEntries)))
                 } else {
                     pending.append(ToolPieceData(
                         id: info.id,

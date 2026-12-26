@@ -490,8 +490,77 @@ final class ActivityCoordinator {
         onSnapshotsChanged?(ordered)
     }
 
+    private func bindActivity(_ activity: Activity<CodegActivityAttributes>, key: String,
+                              state: CodegActivityAttributes.ContentState) {
+        observation.removeValue(forKey: key)?.cancel()
+        deliveries.removeValue(forKey: key)?.cancel()
+        activities[key] = activity
+        deliveries[key] = ActivityDelivery(activity, category: "activity")
+        submitted[key] = state
+        observation[key] = Task { @MainActor [weak self] in
+            for await observed in activity.contentUpdates {
+                guard !Task.isCancelled else { break }
+                ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
+                await self?.deliveries[key]?.observeConfirmed(observed)
+            }
+        }
+    }
+
+    // iOS exposes dismissal but not a user's temporary swipe to hide the Island.
+    // Refresh the most relevant live frame while a local request is still permitted.
+    private func restoreLiveActivities(leaving: Bool) {
+        guard isLiveActivityEnabled, !isDeviceLocked, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let snapshots = liveSnapshots.values.filter {
+            !CodegActivityState.isTerminal(known[$0.key]?.state ?? $0.state.activityState) &&
+            (focus.accepts($0.key) || isDiscovered($0.key))
+        }
+        let preferred = snapshots.max { lhs, rhs in
+            if lhs.isWaiting != rhs.isWaiting { return rhs.isWaiting }
+            if (lhs.key == visibleKey) != (rhs.key == visibleKey) { return rhs.key == visibleKey }
+            return lhs.relevanceScore < rhs.relevanceScore
+        }
+        let current = Activity<CodegActivityAttributes>.activities
+        for snapshot in snapshots {
+            let key = snapshot.key
+            let active = current.first {
+                Self.activityKey(serverId: $0.attributes.serverId, sessionId: $0.attributes.sessionId) == key &&
+                $0.activityState != .dismissed && $0.activityState != .ended
+            }
+            let existing = active ?? activities[key]
+            if let existing, existing.activityState != .dismissed, existing.activityState != .ended {
+                if existing.id != activities[key]?.id { bindActivity(existing, key: key, state: snapshot.state) }
+                guard leaving, preferred?.key == key else { continue }
+                enqueue(for: key) { [weak self] in
+                    guard let self, self.isLiveActivityEnabled, self.activities[key]?.id == existing.id,
+                          let latest = self.liveSnapshots[key], !CodegActivityState.isTerminal(latest.state.activityState) else { return }
+                    var state = latest.state
+                    state.updatedAt = Double(self.nextLocalUpdatedAt(for: key))
+                    self.submitted[key] = state
+                    let frame = ActivityContent(state: state, staleDate: Self.freshStaleDate(Int64(state.updatedAt)),
+                                                relevanceScore: latest.relevanceScore + 1)
+                    await self.deliveries[key]?.submit(frame, alert: nil)
+                }
+            } else if UIApplication.shared.applicationState != .background {
+                let attributes = CodegActivityAttributes(sessionId: snapshot.sessionId, serverId: snapshot.serverId.uuidString)
+                let frame = ActivityContent(state: snapshot.state, staleDate: Self.freshStaleDate(Int64(snapshot.state.updatedAt)),
+                                            relevanceScore: snapshot.relevanceScore)
+                do {
+                    let activity = try Activity.request(attributes: attributes, content: frame, pushType: nil)
+                    bindActivity(activity, key: key, state: snapshot.state)
+                } catch {
+                    ClientLog.shared.record("activity", "restore failed code=\((error as NSError).code)")
+                }
+            }
+        }
+        notifyActiveCount()
+    }
+
     private func observeLifecycle() {
         let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification,
+                                           object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restoreLiveActivities(leaving: true) }
+        })
         // Note: Do NOT immediately markStale() on didEnterBackgroundNotification!
         // With BackgroundKeepAlive active, WebSocket updates continue updating Dynamic Island live.
         observers.append(center.addObserver(
@@ -513,6 +582,7 @@ final class ActivityCoordinator {
                 self.onBecomeActive?()
                 await IslandLab.shared.resumeDelivery()
                 await self.syncFromServer()
+                self.restoreLiveActivities(leaving: false)
             }
         })
         observers.append(center.addObserver(
@@ -761,17 +831,7 @@ final class ActivityCoordinator {
                         await activity.end(nil, dismissalPolicy: .immediate)
                         return
                     }
-                    activities[key] = activity
-                    deliveries[key] = ActivityDelivery(activity, category: "activity")
-                    submitted[key] = content.state
-                    ClientLog.shared.record("activity", "created revision=\(enriched.updatedAt)")
-                    observation[key] = Task { @MainActor [weak self] in
-                        for await observed in activity.contentUpdates {
-                            guard !Task.isCancelled else { break }
-                            ClientLog.shared.record("activity", "contentUpdates revision=\(Int64(observed.state.updatedAt)) state=\(observed.state.activityState)")
-                            await self?.deliveries[key]?.observeConfirmed(observed)
-                        }
-                    }
+                    bindActivity(activity, key: key, state: content.state)
                     deliveredViaLiveActivity = true
                     if let alertConfig {
                         await activity.update(content, alertConfiguration: alertConfig)

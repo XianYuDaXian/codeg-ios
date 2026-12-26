@@ -172,7 +172,7 @@ struct IslandProgressLayout: View {
         case "读取": return "doc.text"
         case "编辑": return "pencil"
         case "压缩": return "archivebox"
-        case "计划": return "list.bullet"
+        case "计划": return "checklist"
         case "助手": return "person.2"
         case "回复": return "text.bubble"
         default: return "terminal"

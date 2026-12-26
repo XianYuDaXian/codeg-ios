@@ -365,31 +365,21 @@ final class ChatSession: ObservableObject {
 
     /// Most recent plan/checklist entries across live turn blocks and persisted turns (including `update_steps` / `TodoWrite`).
     var latestPlanEntries: [PlanEntry] {
-        for block in liveBlocks.reversed() {
-            switch block.kind {
-            case .plan(let entries) where !entries.isEmpty:
-                return entries
-            case .toolCall(let info):
-                if let entries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput), !entries.isEmpty {
-                    return entries
-                }
-            default:
-                continue
-            }
+        for block in ToolPlanParser.projecting(liveBlocks).reversed() {
+            if case .plan(let entries) = block.kind { return entries }
         }
         for turn in turns.reversed() {
-            for block in turn.blocks.reversed() {
+            var parser = ToolPlanParser()
+            var last: [PlanEntry]?
+            for block in turn.blocks {
                 switch block {
-                case .plan(let entries) where !entries.isEmpty:
-                    return entries
-                case .toolUse(_, let name, let input, _, _):
-                    if let entries = ToolPlanParser.parseEntries(toolName: name, input: input), !entries.isEmpty {
-                        return entries
-                    }
-                default:
-                    continue
+                case .plan(let entries): last = entries
+                case .toolUse(_, let name, let input, let status, _) where status != "failed":
+                    if let entries = parser.apply(toolName: name, input: input) { last = entries }
+                default: break
                 }
             }
+            if let last { return last }
         }
         return []
     }

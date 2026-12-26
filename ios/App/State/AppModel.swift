@@ -116,6 +116,7 @@ final class VoiceUIState: ObservableObject {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
+    @Published var recordingID = UUID()
     @Published var isStoppingSpeech = false
     @Published var isPolishingSpeech = false
     @Published var isSpeechDraftUnrevised = false
@@ -412,7 +413,8 @@ final class AppModel: ObservableObject {
     }
     private var refreshTask: Task<Void, Never>?
     private var voiceKey: String?
-    private var speechServerId: UUID?
+    private var speechSettings: VoiceServerSettings?
+    private var speechClient: CodegClient?
     private var speechBeforeContext = ""
     private var pendingPolishPrepare: Task<String?, Never>?
     var apiClient: CodegClient? { client }
@@ -554,10 +556,10 @@ final class AppModel: ObservableObject {
         }
         voice.onFinal = { [weak self] rawText, detectedLanguage in
             guard let self else { return }
-            let serverId = self.speechServerId
+            let speechClient = self.speechClient
+            let recordingID = self.voiceUI.recordingID
             let beforeContext = self.speechBeforeContext
             let preparedTask = self.pendingPolishPrepare
-            self.speechServerId = nil
             self.speechBeforeContext = ""
             self.pendingPolishPrepare = nil
             self.voiceUI.isRecording = false
@@ -565,7 +567,7 @@ final class AppModel: ObservableObject {
             self.voiceUI.isSpeechDraftUnrevised = false
             self.keepAlive.setAudioSuspended(false)
 
-            let settings = self.voiceServerSettings
+            let settings = self.speechSettings
             let language = detectedLanguage ?? settings?.language
             let cleaned = VoiceTextCleaner.clean(
                 rawText,
@@ -577,9 +579,9 @@ final class AppModel: ObservableObject {
             self.voiceUI.speechTranscript = cleaned
             self.voiceUI.speechFinalRevisionToken = UUID()
 
-            guard !cleaned.isEmpty, self.isSpeechPolishEnabled, serverId == self.activeServerId, let client = self.client else {
+            guard !cleaned.isEmpty, settings?.isPolishReady == true, let client = speechClient else {
                 if let preparedTask {
-                    let cancelClient = self.client
+                    let cancelClient = speechClient
                     Task {
                         if let id = await preparedTask.value {
                             await cancelClient?.cancelVoice(id: id)
@@ -595,14 +597,14 @@ final class AppModel: ObservableObject {
             let removeFillers = settings?.removeFillers ?? true
             Task { @MainActor [weak self] in
                 defer {
-                    if self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
+                    if self?.voiceUI.recordingID == recordingID, self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
                 }
                 var polishId = await preparedTask?.value
                 if polishId == nil {
                     polishId = try? await client.prepareVoicePolish().polishId
                 }
                 guard let polishId, !polishId.isEmpty else { return }
-                guard self?.voiceUI.speechFinalRevisionToken == revision, self?.voiceUI.isRecording == false else {
+                guard self?.voiceUI.recordingID == recordingID, self?.voiceUI.speechFinalRevisionToken == revision, self?.voiceUI.isRecording == false else {
                     await client.cancelVoice(id: polishId)
                     return
                 }
@@ -616,7 +618,7 @@ final class AppModel: ObservableObject {
                     )
                     if !finalPolished.isEmpty,
                        finalPolished != cleaned,
-                       self?.voiceUI.speechFinalRevisionToken == revision,
+                       self?.voiceUI.recordingID == recordingID, self?.voiceUI.speechFinalRevisionToken == revision,
                        self?.voiceUI.isRecording == false {
                         self?.voiceUI.polishedSpeechCandidate = finalPolished
                     }
@@ -634,6 +636,7 @@ final class AppModel: ObservableObject {
         }
         voice.onError = { [weak self] message in
             guard let self else { return }
+            self.cancelPendingPolishPrepare()
             self.voiceUI.speechError = message
             self.voiceUI.isRecording = false
             self.voiceUI.isStoppingSpeech = false
@@ -2083,7 +2086,7 @@ final class AppModel: ObservableObject {
     private func cancelPendingPolishPrepare() {
         guard let task = pendingPolishPrepare else { return }
         pendingPolishPrepare = nil
-        let cancelClient = client
+        let cancelClient = speechClient
         Task {
             if let id = await task.value {
                 await cancelClient?.cancelVoice(id: id)
@@ -2091,17 +2094,30 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startSpeech(sessionId: String?, before: String = "") {
+    func startSpeech(sessionId: String?, before: String = "", serverID: UUID? = nil) {
+        let target = serverID ?? activeServerId
         ClientLog.shared.record("voice", "start")
-        guard let server = activeServer, let token = store.token(for: server.id) else {
+        guard let target, let server = store.server(target), let token = store.token(for: target),
+              let api = clientForServer(target.uuidString) else {
             voiceUI.speechError = "还没有可用的服务器令牌"
             return
         }
-        guard isSpeechInputAvailable else {
+        guard target != activeServerId || isSpeechInputAvailable else {
             voiceUI.speechError = "服务端尚未启用或配置语音输入"
             return
         }
         cancelPendingPolishPrepare()
+        voiceUI.recordingID = UUID()
+        speechClient = api
+        speechSettings = target == activeServerId ? voiceServerSettings : nil
+        if target != activeServerId {
+            let id = voiceUI.recordingID
+            Task { @MainActor [weak self] in
+                let settings = try? await api.getVoiceSettings()
+                guard let self, self.voiceUI.recordingID == id else { return }
+                self.speechSettings = settings
+            }
+        }
         voiceUI.speechError = nil
         voiceUI.isStoppingSpeech = false
         voiceUI.isPolishingSpeech = false
@@ -2110,12 +2126,11 @@ final class AppModel: ObservableObject {
         voiceUI.speechTranscript = ""
         voiceUI.polishedSpeechCandidate = nil
         keepAlive.setAudioSuspended(true)
-        speechServerId = server.id
         speechBeforeContext = String(before.suffix(500))
         voice.start(
             server: server,
             token: token,
-            language: voiceServerSettings?.language,
+            language: speechSettings?.language,
             sessionId: sessionId
         )
     }
@@ -2125,7 +2140,7 @@ final class AppModel: ObservableObject {
         // Flip UI state immediately so the waveform button animates back on the very first frame (120fps)
         voiceUI.isRecording = false
         voiceUI.isStoppingSpeech = true
-        if isSpeechPolishEnabled, let client {
+        if speechSettings?.isPolishReady == true, let client = speechClient {
             cancelPendingPolishPrepare()
             pendingPolishPrepare = Task {
                 try? await client.prepareVoicePolish().polishId
@@ -2135,9 +2150,12 @@ final class AppModel: ObservableObject {
     }
 
     func cancelSpeech() {
-        speechServerId = nil
+        voiceUI.recordingID = UUID()
+        voiceUI.isPolishingSpeech = false
         speechBeforeContext = ""
         cancelPendingPolishPrepare()
+        speechClient = nil
+        speechSettings = nil
         voice.cancel()
         voiceUI.isRecording = false
         voiceUI.isStoppingSpeech = false

@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ComposerBar: View {
     @ObservedObject var session: ChatSession
     @ObservedObject var voiceUI: VoiceUIState
+    @ObservedObject var review: DictationReview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -136,6 +137,7 @@ struct ComposerBar: View {
                     onScrollMetricsChange: { metrics in
                         scrollMetrics = metrics
                     },
+                    onDictationPress: model.isSpeechInputAvailable ? handleDictationPress : nil,
                     onPastePayloads: { payloads in
                         uploadPastedPayloads(payloads)
                     }
@@ -343,8 +345,47 @@ struct ComposerBar: View {
         }
     }
 
+    private func handleDictationPress(_ press: DictationPress) {
+        switch press {
+        case .began:
+            guard !voiceUI.isRecording, !voiceUI.isStoppingSpeech, !session.isCompacting,
+                  text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            isInputFocused = false
+            morphTask?.cancel()
+            applySpeech = false
+            speechRevision = nil
+            model.startSpeech(sessionId: session.conversationId.map(String.init), serverID: session.serverId)
+            if voiceUI.isRecording { review.begin(voiceUI.recordingID) }
+        case .moved(let y):
+            guard review.recording == voiceUI.recordingID else { return }
+            review.move(y)
+        case .ended(let y):
+            guard review.recording == voiceUI.recordingID else { return }
+            review.move(y)
+            if review.cancelling { dismissReview() }
+            else if voiceUI.isRecording { model.stopSpeech() }
+        case .cancelled: dismissReview()
+        }
+    }
+
+    private func dismissReview() {
+        guard let id = review.recording else { return }
+        review.close()
+        if id == voiceUI.recordingID { model.cancelSpeech() }
+    }
+
     private var dictationContent: some View {
         attachmentContent
+        .onChange(of: review.edit) { _, _ in
+            guard review.recording == voiceUI.recordingID else { return }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                speechBase = ""
+                speechRevision = voiceUI.speechFinalRevisionToken
+                text = review.result(voiceUI)
+            }
+            review.close()
+            isInputFocused = true
+        }
         .onChange(of: session.isCompacting) { _, active in
             guard active else { return }
             isInputFocused = false
@@ -384,9 +425,11 @@ struct ComposerBar: View {
             }
         }
         .onDisappear {
+            dismissReview()
             persistCurrentDraft()
         }
         .onChange(of: draftKey) { _, _ in
+            dismissReview()
             syncDraftForCurrentKey()
         }
         .onChange(of: model.pendingAttachments.count) { _, _ in

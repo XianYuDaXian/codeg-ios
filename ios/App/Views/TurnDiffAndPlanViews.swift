@@ -286,33 +286,45 @@ enum ToolDiffParser {
 
 // MARK: - Plan Update Tool Parser (`update_steps`, `TodoWrite`, `update_plan`)
 
-enum ToolPlanParser {
+struct ToolPlanParser {
+    private var order: [String] = []
+    private var byID: [String: PlanEntry] = [:]
+
     static func parseEntries(toolName: String, input: String?) -> [PlanEntry]? {
-        let lower = toolName.lowercased()
-        let isPlanTool = lower.contains("update_steps")
-            || lower.contains("todowrite")
-            || lower.contains("todo_write")
-            || lower.contains("update_plan")
-            || lower.contains("write_todos")
-        guard isPlanTool,
-              let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let data = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+        var parser = Self()
+        return parser.apply(toolName: toolName, input: input)
+    }
+
+    static func summary(_ entries: [PlanEntry]) -> String {
+        let done = entries.filter { $0.status == "completed" || $0.status == "done" }.count
+        let current = entries.first { $0.status == "in_progress" } ?? entries.first { $0.status == "pending" } ?? entries.last
+        return "\(done)/\(entries.count) · " + CodegPlainText.cleanSummary(current?.content ?? "更新计划", maxChars: 84)
+    }
+
+    static func projecting(_ blocks: [LiveBlock]) -> [LiveBlock] {
+        var parser = Self()
+        return blocks.map { block in
+            guard case .toolCall(let tool) = block.kind, !tool.isError,
+                  let entries = parser.apply(toolName: tool.title, input: tool.rawInput) else { return block }
+            return LiveBlock(id: block.id, kind: .plan(entries))
         }
-        let arr = (dict["steps"] as? [[String: Any]])
-            ?? (dict["todos"] as? [[String: Any]])
-            ?? (dict["entries"] as? [[String: Any]])
-            ?? (dict["plan"] as? [[String: Any]])
-        guard let arr, !arr.isEmpty else { return nil }
-        let entries: [PlanEntry] = arr.compactMap { item in
-            let title = (item["title"] as? String)
-                ?? (item["content"] as? String)
-                ?? (item["step"] as? String)
-                ?? (item["text"] as? String)
-                ?? ""
-            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let rawStatus = ((item["status"] as? String) ?? "pending").lowercased()
+    }
+
+    mutating func apply(toolName: String, input: String?) -> [PlanEntry]? {
+        guard let input, input.contains("todos") || input.contains("plan") || input.contains("entries") || input.contains("steps"),
+              let root = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
+        let dict = (root["arguments"] as? [String: Any]) ?? (root["input"] as? [String: Any]) ?? root
+        let variant = (dict["variant"] as? String) ?? (root["variant"] as? String) ?? ""
+        let name = (toolName + " " + variant).lowercased().filter { $0.isLetter }
+        guard ["updatesteps", "todowrite", "updateplan", "writetodos", "updatingplan", "更新计划"].contains(where: { name.contains($0) }),
+              let arr = ["steps", "todos", "entries", "plan"].compactMap({ dict[$0] as? [[String: Any]] }).first else { return nil }
+        if dict["merge"] as? Bool != true { order.removeAll(); byID.removeAll() }
+        for (index,item) in arr.enumerated() {
+            let id = (item["id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue ?? "#\(index)"
+            let prior = byID[id]
+            let title = ["title", "content", "step", "text"].compactMap { item[$0] as? String }.first ?? prior?.content ?? id
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let rawStatus = ((item["status"] as? String) ?? prior?.status ?? "pending").lowercased()
             let normalizedStatus: String
             switch rawStatus {
             case "done", "completed": normalizedStatus = "completed"
@@ -321,13 +333,14 @@ enum ToolPlanParser {
             case "skipped", "cancelled": normalizedStatus = "skipped"
             default: normalizedStatus = "pending"
             }
-            return PlanEntry(
+            if prior == nil { order.append(id) }
+            byID[id] = PlanEntry(
                 content: title,
-                priority: item["priority"] as? String,
+                priority: (item["priority"] as? String) ?? prior?.priority,
                 status: normalizedStatus
             )
         }
-        return entries.isEmpty ? nil : entries
+        return order.compactMap { byID[$0] }
     }
 }
 
