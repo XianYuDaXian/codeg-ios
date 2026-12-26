@@ -262,8 +262,8 @@ final class PhotoBrowserViewController: UIViewController, UICollectionViewDataSo
         view.insertSubview(flying, aboveSubview: collectionView)
         flightView = flying
 
-        let spring = UISpringTimingParameters(dampingRatio: 0.88, initialVelocity: CGVector(dx: 0.2, dy: 0.2))
-        let animator = UIViewPropertyAnimator(duration: 0.34, timingParameters: spring)
+        let spring = UISpringTimingParameters(dampingRatio: 0.90, initialVelocity: CGVector(dx: 0.2, dy: 0.2))
+        let animator = UIViewPropertyAnimator(duration: 0.28, timingParameters: spring)
         animator.addAnimations {
             flying.frame = targetFrame
             flying.layer.cornerRadius = 0
@@ -278,10 +278,10 @@ final class PhotoBrowserViewController: UIViewController, UICollectionViewDataSo
         openAnimator = animator
         animator.startAnimation()
 
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+        UIView.animate(withDuration: 0.20, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
             self.backdropView.alpha = 1
         }
-        UIView.animate(withDuration: 0.18, delay: 0.08, options: [.curveEaseOut, .allowUserInteraction]) {
+        UIView.animate(withDuration: 0.16, delay: 0.10, options: [.curveEaseOut, .allowUserInteraction]) {
             self.topChromeHost.view.alpha = 1
             self.bottomChromeHost.view.alpha = 1
         }

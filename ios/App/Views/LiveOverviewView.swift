@@ -335,7 +335,6 @@ struct LiveOverviewView: View {
                 .environment(\.codegPalette, palette)
                 .environment(\.overviewPreferences, settings)
                 .environment(\.overviewScrollTarget, scrollTarget)
-                .environment(\.accessibilityReduceMotion, reduceMotion)
                 .preferredColorScheme(model.appearance.colorScheme)
             }
             .allowsHitTesting(!returning)

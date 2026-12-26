@@ -61,6 +61,7 @@ struct OverviewZoomOverlay<Detail: View>: UIViewControllerRepresentable {
             sourceAnchor: sourceAnchor,
             returnAnchor: returnAnchor,
             tileSnapshot: tileSnapshot,
+            initialDismissRequestCount: dismissRequestCount,
             reduceMotion: reduceMotion,
             cardBackground: cardBackground,
             pageBackground: pageBackground,
@@ -139,6 +140,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         sourceAnchor: OverviewCardAnchor,
         returnAnchor: OverviewCardAnchor,
         tileSnapshot: UIView?,
+        initialDismissRequestCount: Int,
         reduceMotion: Bool,
         cardBackground: UIColor,
         pageBackground: UIColor,
@@ -151,6 +153,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         self.sourceAnchor = sourceAnchor
         self.returnAnchor = returnAnchor
         self.tileSnapshot = tileSnapshot
+        self.lastDismissRequestCount = initialDismissRequestCount
         self.reduceMotion = reduceMotion
         self.cardBackground = cardBackground
         self.pageBackground = pageBackground

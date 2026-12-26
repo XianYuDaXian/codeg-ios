@@ -254,7 +254,6 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
     let content: (Item) -> OverlayContent
     let palette: CodegPalette
     let colorScheme: ColorScheme
-    let reduceMotion: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -284,8 +283,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
             },
             build: content,
             palette: palette,
-            colorScheme: colorScheme,
-            reduceMotion: reduceMotion
+            colorScheme: colorScheme
         )
     }
 
@@ -310,8 +308,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
             clearBinding: @escaping () -> Void,
             build: @escaping (Item) -> OverlayContent,
             palette: CodegPalette,
-            colorScheme: ColorScheme,
-            reduceMotion: Bool
+            colorScheme: ColorScheme
         ) {
             guard let item else {
                 pendingPresent = nil
@@ -332,8 +329,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
                         session: current,
                         build: build,
                         palette: palette,
-                        colorScheme: colorScheme,
-                        reduceMotion: reduceMotion
+                        colorScheme: colorScheme
                     )
                 }
                 return
@@ -346,8 +342,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
                     clearBinding: clearBinding,
                     build: build,
                     palette: palette,
-                    colorScheme: colorScheme,
-                    reduceMotion: reduceMotion
+                    colorScheme: colorScheme
                 )
             }
 
@@ -365,8 +360,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
             clearBinding: @escaping () -> Void,
             build: (Item) -> OverlayContent,
             palette: CodegPalette,
-            colorScheme: ColorScheme,
-            reduceMotion: Bool
+            colorScheme: ColorScheme
         ) {
             guard let hostWindow, let scene = hostWindow.windowScene else { return }
 
@@ -398,8 +392,7 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
                 session: newSession,
                 build: build,
                 palette: palette,
-                colorScheme: colorScheme,
-                reduceMotion: reduceMotion
+                colorScheme: colorScheme
             )
             let hosting = UIHostingController(rootView: root)
             hosting.view.backgroundColor = .clear
@@ -415,15 +408,13 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
             session: PhotoOverlaySession,
             build: (Item) -> OverlayContent,
             palette: CodegPalette,
-            colorScheme: ColorScheme,
-            reduceMotion: Bool
+            colorScheme: ColorScheme
         ) -> AnyView {
             AnyView(
                 build(item)
                     .environment(\.photoOverlaySession, session)
                     .environment(\.codegPalette, palette)
                     .environment(\.colorScheme, colorScheme)
-                    .environment(\.accessibilityReduceMotion, reduceMotion)
             )
         }
 
@@ -465,7 +456,6 @@ private struct PhotoOverlayModifier<Item: Identifiable, OverlayContent: View>: V
     let overlayContent: (Item) -> OverlayContent
     @Environment(\.codegPalette) private var palette
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content.background(
@@ -473,8 +463,7 @@ private struct PhotoOverlayModifier<Item: Identifiable, OverlayContent: View>: V
                 item: $item,
                 content: overlayContent,
                 palette: palette,
-                colorScheme: colorScheme,
-                reduceMotion: reduceMotion
+                colorScheme: colorScheme
             )
             .allowsHitTesting(false)
         )
