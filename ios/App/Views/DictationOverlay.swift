@@ -10,11 +10,14 @@ enum DictationPress {
 final class DictationReview: ObservableObject {
     @Published private(set) var recording: UUID?
     @Published private(set) var displacement: CGFloat = 0
-    @Published private(set) var edit: UUID?
+    enum Action: Equatable { case edit, send }
+    @Published private(set) var action: Action?
+    @Published var canSend = false
     @Published var showOriginal = false
     var cancelling: Bool { displacement >= 72 }
 
     func begin(_ id: UUID) {
+        action = nil
         displacement = 0
         showOriginal = false
         recording = id
@@ -26,10 +29,27 @@ final class DictationReview: ObservableObject {
         if wasCancelling != cancelling { UISelectionFeedbackGenerator().selectionChanged() }
     }
 
-    func close() { recording = nil }
-    func requestEdit() { edit = UUID() }
+    func close() {
+        recording = nil
+        action = nil
+    }
+
+    func request(_ choice: Action, voice: VoiceUIState) {
+        guard action == nil, readyText(voice) != nil, choice != .send || canSend else { return }
+        action = choice
+    }
+
+    func readyText(_ ui: VoiceUIState) -> String? {
+        guard recording == ui.recordingID, !ui.isRecording, !ui.isStoppingSpeech,
+              !ui.isPolishingSpeech, ui.speechError == nil else { return nil }
+        let text = result(ui)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+    }
+
     func result(_ ui: VoiceUIState) -> String {
-        showOriginal ? ui.speechTranscript : ui.polishedSpeechCandidate ?? ui.speechTranscript
+        guard recording == ui.recordingID else { return "" }
+        if ui.isRecording || ui.isStoppingSpeech || showOriginal { return ui.speechTranscript }
+        return ui.polishedSpeechCandidate ?? ui.speechTranscript
     }
 }
 
@@ -44,9 +64,14 @@ struct DictationOverlay: View {
     private var cancelling: Bool { voice.isRecording && review.cancelling }
     private var hasSwap: Bool { voice.polishedSpeechCandidate != nil && !pending }
     private var result: String { review.result(voice) }
+    private var ready: Bool { review.readyText(voice) != nil }
     private var caption: String {
         if let error = voice.speechError { return error }
-        if voice.isRecording { return cancelling ? "松开取消" : "上滑取消 · 松开停录" }
+        if voice.isRecording {
+            if cancelling { return "松开取消" }
+            if voice.liveTranscription == false { return "当前服务器仅支持松手后转写 · 上滑取消" }
+            return "上滑取消 · 松开结束"
+        }
         if voice.isStoppingSpeech { return "正在完成转写…" }
         if voice.isPolishingSpeech { return "正在润色…" }
         if result.isEmpty { return "没听清，请重新录音" }
@@ -63,70 +88,90 @@ struct DictationOverlay: View {
     var body: some View {
         ZStack {
             if review.recording == voice.recordingID {
-                Color.black.opacity(0.83).ignoresSafeArea().transition(.opacity)
-                VStack(spacing: 20) {
-                    Spacer(minLength: 20)
-                    if !result.isEmpty {
-                        ScrollView {
-                            Text(verbatim: result)
-                                .font(.title3.weight(.medium)).lineSpacing(4)
-                                .foregroundStyle(.black).frame(maxWidth: .infinity, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .contentTransition(.opacity)
-                                .background(DisableScrollsToTop())
-                        }
-                        .defaultScrollAnchor(.bottom)
-                        .frame(maxHeight: 230)
-                        .padding(22)
-                        .background(accent, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                        .transition(reduced ? .opacity : .scale(scale: 0.93).combined(with: .opacity))
-                    }
-                    HStack {
+                Color.black.opacity(0.9).ignoresSafeArea().transition(.opacity)
+                VStack(spacing: 16) {
+                    transcript
+                    HStack(spacing: 8) {
                         if pending { ProgressView().tint(.white) }
                         Text(caption).font(.callout.weight(.medium)).contentTransition(.opacity)
+                        if hasSwap {
+                            Button(review.showOriginal ? "恢复润色" : "撤销润色") {
+                                review.showOriginal.toggle()
+                            }
+                            .foregroundStyle(accent).frame(minHeight: 44)
+                        }
                     }
-                    .foregroundStyle(.white).multilineTextAlignment(.center)
-                    Spacer(minLength: 8)
+                    .foregroundStyle(cancelling ? accent : .white.opacity(0.8))
+                    .multilineTextAlignment(.center).frame(minHeight: 44)
                     if voice.isRecording {
                         waveform
                             .offset(y: reduced ? 0 : -review.displacement * 0.26)
                             .transition(.opacity)
                     } else {
-                        HStack(spacing: 12) {
-                            Button {
-                                if hasSwap { review.showOriginal.toggle() } else { discard() }
-                            } label: {
-                                Text(hasSwap ? (review.showOriginal ? "恢复润色" : "撤销润色") : "取消")
-                                    .contentTransition(.opacity).frame(maxWidth: .infinity, minHeight: 56)
-                                    .background(.white.opacity(0.15), in: Capsule())
-                            }
-                            Button { review.requestEdit() } label: {
-                                Label("编辑", systemImage: "pencil").frame(maxWidth: .infinity, minHeight: 56)
-                                    .foregroundStyle(.black).background(accent, in: Capsule())
-                            }
-                            .disabled(pending || result.isEmpty || voice.speechError != nil)
-                            .opacity(pending || result.isEmpty || voice.speechError != nil ? 0.4 : 1)
-                        }
-                        .foregroundStyle(.white).font(.headline).buttonStyle(CodegButtonStyle())
-                        .transition(reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        reviewActions
+                            .transition(reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .frame(maxWidth: 540).padding(.horizontal, 24).padding(.bottom, 30)
+                .frame(maxWidth: 540).padding(.horizontal, 22).padding(.vertical, 24)
                 .accessibilityAddTraits(.isModal)
                 .accessibilityAction(.escape) { discard() }
-                .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { drag in
-                    if !voice.isRecording && drag.translation.height > 100 && drag.startLocation.y > 350 { discard() }
-                })
                 .transition(.opacity)
             }
         }
         .animation(motion, value: review.recording)
         .animation(motion, value: caption)
-        .animation(motion, value: result)
+        .animation(motion, value: review.showOriginal)
         .animation(motion, value: voice.isRecording)
         .onChange(of: voice.recordingID) { _, next in
             if review.recording != next { review.close() }
         }
+    }
+
+    private var transcript: some View {
+        GeometryReader { viewport in
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Text(verbatim: result)
+                            .font(.title2.weight(.medium)).lineSpacing(6)
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentTransition(voice.isRecording ? .identity : .opacity)
+                            .accessibilityIdentifier("dictation.transcript")
+                        Color.clear.frame(height: 1).id("tail")
+                    }
+                    .frame(minHeight: viewport.size.height, alignment: .center)
+                    .background(DisableScrollsToTop())
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: result) { _, _ in
+                    if voice.isRecording || voice.isStoppingSpeech {
+                        scroll.scrollTo("tail", anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private var reviewActions: some View {
+        HStack(spacing: 10) {
+            Button(action: discard) {
+                Text("取消").frame(maxWidth: .infinity, minHeight: 54)
+                    .background(.white.opacity(0.14), in: Capsule())
+            }
+            Button { review.request(.edit, voice: voice) } label: {
+                Text("编辑").frame(maxWidth: .infinity, minHeight: 54)
+                    .background(.white.opacity(0.14), in: Capsule())
+            }
+            .disabled(!ready).opacity(ready ? 1 : 0.45)
+            Button { review.request(.send, voice: voice) } label: {
+                Text("发送").frame(maxWidth: .infinity, minHeight: 54)
+                    .foregroundStyle(.black).background(accent, in: Capsule())
+            }
+            .disabled(!ready || !review.canSend).opacity(ready && review.canSend ? 1 : 0.45)
+        }
+        .font(.headline).foregroundStyle(.white).buttonStyle(CodegButtonStyle())
     }
 
     private var waveform: some View {

@@ -10,6 +10,7 @@ enum Bridge {
     static let speechStop = "speech.stop"
     static let speechCancel = "speech.cancel"
     static let speechDelta = "speech.delta"
+    static let speechMode = "speech.mode"
     static let speechPreview = "speech.preview"
     static let speechFinal = "speech.final"
     static let ttsPlay = "tts.play"
@@ -31,7 +32,7 @@ enum Bridge {
     static let menuResult = "menu.result"
     static let error = "error"
     static let types = [
-        hello, speechStart, speechStop, speechCancel, speechDelta, speechFinal,
+        hello, speechStart, speechStop, speechCancel, speechMode, speechDelta, speechPreview, speechFinal,
         ttsPlay, ttsPause, ttsResume, ttsStop, ttsState, sidebarOpen, auxOpen,
         shareText, filesPick, filesList, filesImport, filesAck, filesPreview,
         activityUpdate, "activity.configure", "files.items", "files.imported", "files.session", sessionOpen, menuShow, menuResult, error,

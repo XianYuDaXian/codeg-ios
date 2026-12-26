@@ -120,6 +120,7 @@ final class VoiceUIState: ObservableObject {
     @Published var isStoppingSpeech = false
     @Published var isPolishingSpeech = false
     @Published var isSpeechDraftUnrevised = false
+    @Published var liveTranscription: Bool?
     @Published var speechTranscript = ""
     @Published var speechFinalRevisionToken = UUID()
     @Published var polishedSpeechCandidate: String? = nil
@@ -550,6 +551,10 @@ final class AppModel: ObservableObject {
 
         voice.onTranscriptDelta = { [weak self] delta in
             self?.voiceUI.speechTranscript += delta
+        }
+        voice.onSpeechMode = { [weak self] live in
+            self?.voiceUI.liveTranscription = live
+            ClientLog.shared.record("voice", "session live=\(live)")
         }
         voice.onTranscriptPreview = { [weak self] preview in
             self?.voiceUI.speechTranscript = preview
@@ -2121,6 +2126,7 @@ final class AppModel: ObservableObject {
         voiceUI.speechError = nil
         voiceUI.isStoppingSpeech = false
         voiceUI.isPolishingSpeech = false
+        voiceUI.liveTranscription = nil
         voiceUI.isRecording = true
         voiceUI.isSpeechDraftUnrevised = true
         voiceUI.speechTranscript = ""

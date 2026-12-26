@@ -565,6 +565,7 @@ struct ImageGalleryPayload: Identifiable {
     let images: [UIImage]
     let titles: [String]
     let initialIndex: Int
+    var origin: PhotoOrigin?
 }
 
 struct MessageInteractionActions {

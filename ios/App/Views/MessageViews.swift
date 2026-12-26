@@ -2311,15 +2311,35 @@ struct PlanBlock: View {
     }
 }
 
+extension View {
+    func chatPhotoCover(_ gallery: Binding<ImageGalleryPayload?>) -> some View {
+        fullScreenCover(item: gallery) { payload in
+            Group {
+                if payload.images.count == 1, let only = payload.images.first {
+                    ImageAttachmentLightbox(image: only, title: payload.titles.first ?? "图片",
+                                            onClose: { gallery.wrappedValue = nil })
+                } else {
+                    ImageGalleryLightbox(images: payload.images, titles: payload.titles, initialIndex: payload.initialIndex,
+                                         onClose: { gallery.wrappedValue = nil })
+                }
+            }
+            .environment(\.photoOrigin, payload.origin)
+        }
+    }
+}
+
 private struct GalleryButton<Label: View>: View {
     @Environment(\.messageActions) private var actions
     let items: [ImagePieceData]
+    var fittedSize: CGSize?
+    @State private var origin = PhotoOrigin()
     @ViewBuilder let label: () -> Label
     @State private var loading = false
     @State private var gallery: ImageGalleryPayload?
 
     var body: some View {
         Button { loading = true } label: { label() }
+            .photoSource(origin, radius: items.count > 1 ? 16 : 14, fit: fittedSize, stack: items.count > 1)
             .buttonStyle(.plain)
             .disabled(loading)
             .overlay { if loading { ProgressView() } }
@@ -2328,14 +2348,15 @@ private struct GalleryButton<Label: View>: View {
                 let payload = await ChatImages.shared.originals(items)
                 guard !Task.isCancelled else { return }
                 loading = false
-                guard let payload else { return }
-                if let open = actions.onOpenImages { open(payload) }
-                else { gallery = payload }
+                guard var payload else { return }
+                payload.origin = origin
+                PhotoOrigin.present {
+                    if let open = actions.onOpenImages { open(payload) }
+                    else { gallery = payload }
+                }
             }
             .onDisappear { loading = false }
-            .fullScreenCover(item: $gallery) { payload in
-                ImageGalleryLightbox(images: payload.images, titles: payload.titles, onClose: { gallery = nil })
-            }
+            .chatPhotoCover($gallery)
     }
 }
 
@@ -2351,7 +2372,7 @@ struct BlockImage: View {
     var body: some View {
         Group {
             if let preview {
-                GalleryButton(items: [item]) {
+                GalleryButton(items: [item], fittedSize: preview.size) {
                     Image(uiImage: preview)
                         .resizable()
                         .scaledToFit()
@@ -2539,12 +2560,20 @@ struct ImageGalleryLightbox: View {
     }
 
     var body: some View {
+        if activeImages.indices.contains(currentIndex) {
+            PhotoZoomStage(image: activeImages[currentIndex], onClose: onClose) { close in
+                viewer(close: close)
+            }
+        }
+    }
+
+    private func viewer(close: @escaping () -> Void) -> some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, image in
-                    ZoomableImageScrollView(image: image, onDragDismiss: onClose)
+                    ZoomableImageScrollView(image: image, onDragDismiss: close, current: idx == currentIndex)
                         .ignoresSafeArea()
                         .tag(idx)
                 }
@@ -2554,7 +2583,7 @@ struct ImageGalleryLightbox: View {
 
             VStack {
                 HStack(spacing: 12) {
-                    Button(action: onClose) {
+                    Button(action: close) {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)

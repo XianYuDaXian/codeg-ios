@@ -151,7 +151,6 @@ struct AuxiliaryPanelView: View {
 
     // Cached Workspace File Tree & Preview state (never rebuilt in body / drag)
     @StateObject private var fileBrowser = AuxFileBrowserStore()
-    @State private var showImageFullscreen = false
     @State private var downloadingFile = false
     @State private var downloadFailure: String?
     @State private var shareFileItem: ShareURLItem?
@@ -1196,9 +1195,7 @@ struct AuxiliaryPanelView: View {
             } else if let img = fileBrowser.previewImage {
                 VStack(spacing: 12) {
                     Spacer()
-                    Button {
-                        showImageFullscreen = true
-                    } label: {
+                    PreviewablePhoto(image: img, title: (relPath as NSString).lastPathComponent, radius: 12, fitted: true) {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFit()
@@ -1206,21 +1203,12 @@ struct AuxiliaryPanelView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
                     }
-                    .buttonStyle(CodegButtonStyle())
                     Text("轻点图片可全屏多指缩放 · \(Int(img.size.width)) × \(Int(img.size.height))")
                         .font(CodegTheme.micro)
                         .foregroundStyle(palette.textTertiary)
                     Spacer()
                 }
                 .padding(16)
-                .fullScreenCover(isPresented: $showImageFullscreen) {
-                    ImageAttachmentLightbox(
-                        image: img,
-                        title: (relPath as NSString).lastPathComponent,
-                        onEditImage: nil,
-                        onClose: { showImageFullscreen = false }
-                    )
-                }
             } else if let pdfData = fileBrowser.previewPDFData {
                 PDFPreviewRepresentable(data: pdfData)
             } else if let mediaURL = fileBrowser.previewLocalURL {

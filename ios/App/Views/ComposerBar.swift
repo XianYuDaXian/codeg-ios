@@ -36,7 +36,7 @@ struct ComposerBar: View {
     @State private var uploadCount = 0
     @State private var loadingPhotos = false
     @State private var pulse = false
-    @State private var previewAttachment: PromptAttachment?
+    @State private var previewAttachment: DraftPhotoSelection?
     @State private var showBtwSheet = false
     @State private var showGoalSheet = false
     @State private var activeCommandForm: BuiltInCommandFormSpec? = nil
@@ -258,7 +258,7 @@ struct ComposerBar: View {
 
             if !layout.hideSecondaryRows { parameterStrip }
 
-            if voiceUI.isRecording {
+            if voiceUI.isRecording && review.recording == nil {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
@@ -363,7 +363,7 @@ struct ComposerBar: View {
             guard review.recording == voiceUI.recordingID else { return }
             review.move(y)
             if review.cancelling { dismissReview() }
-            else if voiceUI.isRecording { model.stopSpeech() }
+            else if voiceUI.isRecording { toggleMic() }
         case .cancelled: dismissReview()
         }
     }
@@ -374,17 +374,30 @@ struct ComposerBar: View {
         if id == voiceUI.recordingID { model.cancelSpeech() }
     }
 
+    private var canSendDictation: Bool {
+        session.isConnected && !session.isCompacting && !loadingPhotos && uploadCount == 0 && trimmed.isEmpty
+    }
+
+    private func commitDictation(_ action: DictationReview.Action) {
+        guard let value = review.readyText(voiceUI) else { return }
+        let shouldSend = action == .send && canSendDictation
+        review.close()
+        speechBase = trimmed.isEmpty ? "" : text + " "
+        speechRevision = voiceUI.speechFinalRevisionToken
+        text = speechBase + value
+        if shouldSend {
+            syncKsSelectionAfterEdit()
+            if session.isPrompting { sendInterjection() } else { send() }
+        } else {
+            isInputFocused = true
+        }
+    }
+
     private var dictationContent: some View {
         attachmentContent
-        .onChange(of: review.edit) { _, _ in
-            guard review.recording == voiceUI.recordingID else { return }
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                speechBase = ""
-                speechRevision = voiceUI.speechFinalRevisionToken
-                text = review.result(voiceUI)
-            }
-            review.close()
-            isInputFocused = true
+        .onChange(of: canSendDictation, initial: true) { _, allowed in review.canSend = allowed }
+        .onChange(of: review.action) { _, action in
+            if let action { commitDictation(action) }
         }
         .onChange(of: session.isCompacting) { _, active in
             guard active else { return }
@@ -511,8 +524,9 @@ struct ComposerBar: View {
                 dispatchBuiltInCommandPayload(payload)
             }
         }
-        .fullScreenCover(item: $previewAttachment) { _ in
+        .fullScreenCover(item: $previewAttachment) { selected in
             DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEditedAttachment)
+                .environment(\.photoOrigin, selected.origin)
         }
     }
 
@@ -1043,8 +1057,8 @@ struct ComposerBar: View {
     private func compactAttachmentPill(_ item: PromptAttachment) -> some View {
         HStack(spacing: 5) {
             if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
-                Button {
-                    previewAttachment = item
+                DraftPhotoButton(radius: 6) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     Image(uiImage: thumb)
                         .resizable()
@@ -1052,7 +1066,6 @@ struct ComposerBar: View {
                         .frame(width: 24, height: 24)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("预览图片 \(item.name)")
             } else {
                 Image(systemName: item.isImage ? "photo" : "doc.text")
@@ -1090,8 +1103,8 @@ struct ComposerBar: View {
     private func attachmentCard(_ item: PromptAttachment) -> some View {
         if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
             ZStack(alignment: .topTrailing) {
-                Button {
-                    previewAttachment = item
+                DraftPhotoButton(radius: 12) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     ZStack(alignment: .bottomTrailing) {
                         Image(uiImage: thumb)
@@ -1112,7 +1125,6 @@ struct ComposerBar: View {
                             .padding(4)
                     }
                 }
-                .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("预览或编辑图片 \(item.name)")
 
                 Button {

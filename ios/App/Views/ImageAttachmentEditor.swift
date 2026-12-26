@@ -7,6 +7,8 @@ import UIKit
 struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
     var onDragDismiss: () -> Void
+    var current = true
+    @Environment(\.photoOrigin) private var origin
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -52,6 +54,7 @@ struct ZoomableImageScrollView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIScrollView, context: Context) {
         context.coordinator.dismiss = onDragDismiss
+        if current { origin?.detail = context.coordinator.imageView }
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             uiView.setZoomScale(1.0, animated: false)
@@ -112,15 +115,21 @@ struct ImageAttachmentLightbox: View {
     }
 
     var body: some View {
+        PhotoZoomStage(image: activeImage, onClose: onClose) { close in
+            viewer(close: close)
+        }
+    }
+
+    private func viewer(close: @escaping () -> Void) -> some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            ZoomableImageScrollView(image: activeImage, onDragDismiss: onClose)
+            ZoomableImageScrollView(image: activeImage, onDragDismiss: close)
                 .ignoresSafeArea()
 
             VStack {
                 HStack(spacing: 12) {
-                    Button(action: onClose) {
+                    Button(action: close) {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
@@ -659,15 +668,20 @@ extension UIImage {
 struct PreviewablePhoto<Thumbnail: View>: View {
     let image: UIImage
     let title: String
+    var radius: CGFloat = 10
+    var fitted = false
     @ViewBuilder var thumbnail: () -> Thumbnail
+    @State private var origin = PhotoOrigin()
     @State private var open = false
 
     var body: some View {
-        Button { open = true } label: { thumbnail() }
+        Button { PhotoOrigin.present { open = true } } label: { thumbnail() }
+            .photoSource(origin, radius: radius, fit: fitted ? image.size : nil)
             .buttonStyle(.plain)
             .accessibilityLabel("预览图片 \(title)")
             .fullScreenCover(isPresented: $open) {
                 ImageAttachmentLightbox(image: image, title: title, onClose: { open = false })
+                    .environment(\.photoOrigin, origin)
             }
     }
 }
@@ -708,9 +722,27 @@ struct DraftAttachmentStrip<Chip: View>: View {
     }
 }
 
+struct DraftPhotoSelection: Identifiable {
+    let id: UUID
+    let origin: PhotoOrigin
+}
+
+struct DraftPhotoButton<Label: View>: View {
+    let radius: CGFloat
+    let open: (PhotoOrigin) -> Void
+    @ViewBuilder var label: () -> Label
+    @State private var origin = PhotoOrigin()
+
+    var body: some View {
+        Button { PhotoOrigin.present { open(origin) } } label: { label() }
+            .photoSource(origin, radius: radius)
+            .buttonStyle(CodegButtonStyle())
+    }
+}
+
 struct DraftPhotoPreview: View {
     @Binding var items: [PromptAttachment]
-    @Binding var selection: PromptAttachment?
+    @Binding var selection: DraftPhotoSelection?
     let edit: (PromptAttachment, UIImage) -> Void
     // Freeze the page-to-ID mapping while uploads finish or the draft changes.
     @State private var pages: [(item: PromptAttachment, image: UIImage)] = []
@@ -724,17 +756,18 @@ struct DraftPhotoPreview: View {
                     onDeleteImageAt: { index in
                         let id = pages[index].item.id
                         items.removeAll { $0.id == id }
-                        selection = nil
+                        PhotoOrigin.present { selection = nil }
                     }, onClose: { selection = nil })
             } else {
-                Color.black.ignoresSafeArea().onAppear {
+                Color.clear.ignoresSafeArea().onAppear {
                     pages = items.compactMap { item in
                         guard item.isImage, let data = item.previewData, let image = UIImage(data: data) else { return nil }
                         return (item, image)
                     }
-                    if !pages.contains(where: { $0.item.id == selection?.id }) { selection = nil }
+                    if !pages.contains(where: { $0.item.id == selection?.id }) { PhotoOrigin.present { selection = nil } }
                 }
             }
         }
+        .presentationBackground(.clear)
     }
 }

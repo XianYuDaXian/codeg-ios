@@ -2383,23 +2383,7 @@ struct ChatContent: View {
         } message: {
             Text("当前会话将从这条回复处分叉继续，原会话会完整保留在会话列表中。")
         }
-        .fullScreenCover(item: $galleryPayload) { payload in
-            if payload.images.count == 1, let only = payload.images.first {
-                ImageAttachmentLightbox(
-                    image: only,
-                    title: payload.titles.first ?? "图片",
-                    onEditImage: nil,
-                    onClose: { galleryPayload = nil }
-                )
-            } else {
-                ImageGalleryLightbox(
-                    images: payload.images,
-                    titles: payload.titles,
-                    initialIndex: payload.initialIndex,
-                    onClose: { galleryPayload = nil }
-                )
-            }
-        }
+        .chatPhotoCover($galleryPayload)
     }
 
     private func insertQuotedText(_ excerpt: String) {
@@ -2773,7 +2757,7 @@ private struct QueuedFollowupStrip: View {
                     if let firstImg = item.attachments.first(where: { $0.isImage }),
                        let data = firstImg.previewData,
                        let uiImg = UIImage(data: data) {
-                        PreviewablePhoto(image: uiImg, title: firstImg.name) {
+                        PreviewablePhoto(image: uiImg, title: firstImg.name, radius: 6) {
                             Image(uiImage: uiImg)
                                 .resizable().scaledToFill()
                                 .frame(width: 28, height: 28)

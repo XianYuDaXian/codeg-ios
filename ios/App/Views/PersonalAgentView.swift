@@ -2528,7 +2528,7 @@ private struct PersonalAgentComposerBar: View {
     @State private var showFileImporter = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var uploadCount = 0
-    @State private var previewAttachment: PromptAttachment?
+    @State private var previewAttachment: DraftPhotoSelection?
     @State private var speechBase = ""
     @State private var speechRevision: UUID?
     @State private var applySpeech = false
@@ -2805,8 +2805,9 @@ private struct PersonalAgentComposerBar: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             importFiles(result)
         }
-        .fullScreenCover(item: $previewAttachment) { _ in
+        .fullScreenCover(item: $previewAttachment) { selected in
             DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEdited)
+                .environment(\.photoOrigin, selected.origin)
         }
     }
 
@@ -2947,14 +2948,16 @@ private struct PersonalAgentComposerBar: View {
     private func attachmentChip(_ item: PromptAttachment) -> some View {
         if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
             ZStack(alignment: .topTrailing) {
-                Button { previewAttachment = item } label: {
+                DraftPhotoButton(radius: 11) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
+                } label: {
                     Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()
                         .frame(width: 56, height: 56)
                         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
-                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("预览或编辑图片 \(item.name)")
 
                 Button { attachments.removeAll { $0.id == item.id } } label: {
                     Image(systemName: "xmark")
@@ -3347,23 +3350,7 @@ struct PersonalAgentSessionPreviewSheet: View {
         .sheet(item: $selectingTextItem) { item in
             TextSelectionToolSheet(rawText: item.text, onQuote: { _ in }, onAskSubmit: { _, _ in })
         }
-        .fullScreenCover(item: $galleryPayload) { payload in
-            if payload.images.count == 1, let only = payload.images.first {
-                ImageAttachmentLightbox(
-                    image: only,
-                    title: payload.titles.first ?? "图片",
-                    onEditImage: nil,
-                    onClose: { galleryPayload = nil }
-                )
-            } else {
-                ImageGalleryLightbox(
-                    images: payload.images,
-                    titles: payload.titles,
-                    initialIndex: payload.initialIndex,
-                    onClose: { galleryPayload = nil }
-                )
-            }
-        }
+        .chatPhotoCover($galleryPayload)
     }
 
     private func loadDetail() async {

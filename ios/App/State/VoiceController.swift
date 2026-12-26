@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class VoiceController {
     var onTranscriptDelta: ((String) -> Void)?
+    var onSpeechMode: ((Bool) -> Void)?
     var onTranscriptPreview: ((String) -> Void)?
     var onFinal: ((String, String?) -> Void)?
     var onState: ((String) -> Void)?
@@ -111,6 +112,8 @@ final class VoiceController {
             if let delta = payload["delta"] as? String {
                 onTranscriptDelta?(delta)
             }
+        case Bridge.speechMode:
+            if let live = payload["live"] as? Bool { onSpeechMode?(live) }
         case Bridge.speechPreview:
             if let text = payload["text"] as? String {
                 onTranscriptPreview?(text)

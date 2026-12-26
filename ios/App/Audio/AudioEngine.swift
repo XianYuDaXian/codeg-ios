@@ -30,7 +30,7 @@ final class AudioEngine {
     private var finalSent = false
     private var acceptAudio = false
     private var resumeCaptureAfterInterruption = false
-    private var pendingAudio = PendingBytes()
+    private let pendingAudio = PendingBytes()
     private var openingTask: Task<Void, Never>?
     private var uploadTask: Task<Void, Never>?
     private var receivedAudio = false
@@ -52,8 +52,8 @@ final class AudioEngine {
 
     init(host: AudioCoordinator) {
         self.host = host
-        graph.onChunk = { [weak self] chunk in
-            self?.pendingAudio.append(chunk)
+        graph.onChunk = { [weak self, pendingAudio] chunk in
+            pendingAudio.append(chunk)
             Task { @MainActor in
                 self?.drainAudio()
             }
@@ -195,6 +195,7 @@ final class AudioEngine {
             }
             voiceSessionId = started.sessionId
             voiceLive = started.live
+            host?.noteSpeechMode(started.live, requestId: speechID ?? "")
             if speechPhase == .streaming { scheduleUploadPump(generation: generation) }
             drainAudio()
         } catch {
@@ -230,31 +231,17 @@ final class AudioEngine {
     }
 
     private func scheduleUploadPump(generation: Int) {
-        guard uploadTask == nil else { return }
+        guard uploadTask == nil, recordedPCM.count > Int(uploadedSamples) * AudioProtocol.bytesPerSample else { return }
         uploadTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.speechGen == generation {
-                    self.uploadTask = nil
-                }
+            guard let self, self.speechGen == generation else { return }
+            defer { if self.speechGen == generation { self.uploadTask = nil } }
+            // Each 100 ms live append also picks up the recognizer's latest partial.
+            let pending = self.recordedPCM.count - Int(self.uploadedSamples) * AudioProtocol.bytesPerSample
+            if !self.voiceLive && pending < AudioProtocol.chunkBytes * 10 {
+                try? await Task.sleep(for: .milliseconds(700))
             }
-            let batchThreshold = self.voiceLive ? AudioProtocol.chunkBytes * 3 : AudioProtocol.chunkBytes * 10
-            while self.speechGen == generation, self.speechPhase == .streaming, !self.finalSent {
-                let totalSamples = UInt64(self.recordedPCM.count / AudioProtocol.bytesPerSample)
-                let pendingBytes = Int(max(0, Int64(totalSamples) - Int64(self.uploadedSamples))) * AudioProtocol.bytesPerSample
-                if pendingBytes < batchThreshold {
-                    try? await Task.sleep(for: .milliseconds(self.voiceLive ? 250 : 700))
-                    if self.speechGen != generation || self.speechPhase != .streaming || self.finalSent {
-                        break
-                    }
-                }
-                let ok = await self.flushAvailableAudio(generation: generation)
-                if !ok { break }
-                let nowSamples = UInt64(self.recordedPCM.count / AudioProtocol.bytesPerSample)
-                if nowSamples <= self.uploadedSamples {
-                    break
-                }
-            }
+            guard self.speechGen == generation, self.speechPhase == .streaming, !self.finalSent else { return }
+            _ = await self.flushAvailableAudio(generation: generation)
         }
     }
 
@@ -285,6 +272,9 @@ final class AudioEngine {
                 if let partial = resp.partial {
                     let combined = partial.combined
                     if !combined.isEmpty && combined != lastPreview {
+                        if lastPreview.isEmpty {
+                            ClientLog.shared.record("voice", "first preview samples=\(uploadedSamples) recording=\(speechPhase == .streaming)")
+                        }
                         lastPreview = combined
                         noteEcho(combined)
                         host?.noteSpeechPreview(combined, requestId: speechID ?? "")
@@ -307,6 +297,7 @@ final class AudioEngine {
                     guard speechGen == generation, !finalSent else { return false }
                     voiceSessionId = reopened.sessionId
                     voiceLive = reopened.live
+                    host?.noteSpeechMode(reopened.live, requestId: speechID ?? "")
                     uploadedSamples = 0
                 } catch {
                     failSpeech(error.localizedDescription, generation: generation)

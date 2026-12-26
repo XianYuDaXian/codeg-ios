@@ -45,6 +45,17 @@ final class LongConversationTests: XCTestCase {
         XCTAssertEqual(answer, "完成")
     }
 
+    func testPhotoTransitionUsesCoverAndPreservesAspectRatio() {
+        let deck = CGRect(x: 130, y: 105, width: 252, height: 184)
+        XCTAssertEqual(PhotoGeometry.stackCover(in: deck), CGRect(x: 130, y: 117, width: 196, height: 160))
+        let photo = CGSize(width: 1600, height: 800)
+        let screen = CGRect(x: 0, y: 0, width: 390, height: 844)
+        XCTAssertEqual(PhotoGeometry.fit(photo, in: screen), CGRect(x: 0, y: 324.5, width: 390, height: 195))
+        let wideThumb = CGRect(x: 30, y: 150, width: 260, height: 220)
+        XCTAssertEqual(PhotoGeometry.fit(photo, in: wideThumb), CGRect(x: 30, y: 195, width: 260, height: 130))
+        XCTAssertEqual(PhotoGeometry.fit(.zero, in: wideThumb), .zero)
+    }
+
     func testStackDownsamplesOnlyVisibleCardsAndKeepsOriginal() async throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1

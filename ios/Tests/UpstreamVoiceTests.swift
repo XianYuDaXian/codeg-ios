@@ -59,6 +59,74 @@ final class UpstreamVoiceTests: XCTestCase {
         XCTAssertFalse(unconsented.isPolishReady)
     }
 
+    @MainActor
+    func testSpeechPreviewReachesReviewWhileCapturingAndLateFramesAreIgnored() {
+        let voice = VoiceUIState()
+        let review = DictationReview()
+        let host = AudioCoordinator { type, _, payload in
+            if type == Bridge.speechMode { voice.liveTranscription = payload["live"] as? Bool }
+            if type == Bridge.speechPreview { voice.speechTranscript = payload["text"] as? String ?? "" }
+        }
+        let previous = AudioBridge.engine
+        AudioBridge.engine = { _, _, _ in }
+        defer { AudioBridge.engine = previous }
+        voice.isRecording = true
+        review.begin(voice.recordingID)
+        host.handle(Bridge.speechStart, id: "hold", payload: ["serverId": "fixture"])
+        host.noteSpeechMode(true, requestId: "hold")
+        host.noteSpeechPreview("你是", requestId: "hold")
+        XCTAssertEqual(voice.liveTranscription, true)
+        XCTAssertTrue(host.isCapturing)
+        XCTAssertEqual(review.result(voice), "你是")
+        host.noteSpeechPreview("你是用 MCP", requestId: "hold")
+        host.noteSpeechPreview("上一轮", requestId: "earlier")
+        XCTAssertEqual(review.result(voice), "你是用 MCP")
+        host.handle(Bridge.speechCancel, id: "cancel", payload: [:])
+        host.noteSpeechPreview("迟到的结果", requestId: "hold")
+        XCTAssertEqual(review.result(voice), "你是用 MCP")
+    }
+
+    @MainActor
+    func testHoldShowsEachPartialButOnlyCommitsReviewedVersion() throws {
+        let voice = VoiceUIState()
+        let review = DictationReview()
+        voice.isRecording = true
+        review.begin(voice.recordingID)
+        for tail in ["用", "用 MCP"] {
+            let json = Data(#"{"expectedOffset":1600,"partial":{"stable":"你是","tail":"\#(tail)"}}"#.utf8)
+            let response = try JSONDecoder().decode(VoiceAppendResponse.self, from: json)
+            voice.speechTranscript = try XCTUnwrap(response.partial).combined
+            XCTAssertEqual(review.result(voice), "你是" + tail)
+            XCTAssertNil(review.readyText(voice))
+        }
+        voice.isRecording = false
+        voice.isStoppingSpeech = true
+        XCTAssertNil(review.readyText(voice))
+        voice.speechTranscript = "你是用 MCP 查的吧"
+        voice.isStoppingSpeech = false
+        voice.isPolishingSpeech = true
+        XCTAssertNil(review.readyText(voice))
+        voice.isPolishingSpeech = false
+        XCTAssertEqual(review.readyText(voice), "你是用 MCP 查的吧")
+        voice.polishedSpeechCandidate = "你是用 MCP 查的吧？"
+        XCTAssertEqual(review.readyText(voice), "你是用 MCP 查的吧？")
+        review.showOriginal = true
+        XCTAssertEqual(review.readyText(voice), voice.speechTranscript)
+        review.request(.send, voice: voice)
+        XCTAssertNil(review.action)
+        review.canSend = true
+        review.request(.send, voice: voice)
+        review.request(.edit, voice: voice)
+        XCTAssertEqual(review.action, .send)
+        review.close()
+        XCTAssertNil(review.action)
+        XCTAssertNil(review.readyText(voice))
+        review.begin(voice.recordingID)
+        XCTAssertFalse(review.showOriginal)
+        voice.recordingID = UUID()
+        XCTAssertNil(review.readyText(voice))
+    }
+
     func testCardVoiceVersionsCanBeReversedWithoutOverwritingEdits() {
         let pair = SpeechVersions(original: "草稿 你好", polished: "草稿 你好。")
         XCTAssertEqual(pair.swap(for: pair.polished)?.replacement, pair.original)

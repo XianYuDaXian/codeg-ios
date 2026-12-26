@@ -62,6 +62,12 @@ final class AudioCoordinator {
         emit(Bridge.speechDelta, requestId, ["delta": text, "sessionId": speech.sessionId as Any])
     }
 
+    func noteSpeechMode(_ live: Bool, requestId: String) {
+        guard let speech, speech.id == requestId, speech.generation == generation,
+              speech.serverId == context.serverId, !isRetired else { return }
+        emit(Bridge.speechMode, requestId, ["live": live])
+    }
+
     func noteSpeechPreview(_ text: String, requestId: String) {
         guard let speech, speech.id == requestId, speech.generation == generation,
               speech.serverId == context.serverId, !isRetired else { return }
