@@ -37,8 +37,9 @@ struct GrokChildTranscript: Decodable {
 }
 
 extension CodegClient {
-    func grokChildTranscript(sessionId: String) async throws -> GrokChildTranscript {
-        try await call("get_conversation", args: ["agentType": "grok", "conversationId": sessionId])
+    func nativeChildTranscript(agentType: String, sessionId: String) async throws -> GrokChildTranscript {
+        guard ["codex", "grok"].contains(agentType) else { throw URLError(.unsupportedURL) }
+        return try await call("get_conversation", args: ["agentType": agentType, "conversationId": sessionId])
     }
 }
 
@@ -48,11 +49,25 @@ struct GrokChildIndex {
     private(set) var background: [AsyncTaskRecord] = []
     private(set) var byTool: [String: String] = [:]
 
-    init(agents: [SubagentItem], tasks: [AsyncTaskRecord]) {
+    init(agents: [SubagentItem], tasks: [AsyncTaskRecord], grok: Bool = true) {
         for task in tasks {
             if let call = task.toolCallId, !call.isEmpty, let id = task.childSessionId {
                 byTool[call] = id
             }
+        }
+        let agents = agents.map { original -> SubagentItem in
+            var item = original
+            guard grok, case .inlineTool = item.source, item.childConversationId == nil else { return item }
+            if let marker = NativeChildEvent.background(item.outputText) {
+                item.childSessionId = item.childSessionId ?? marker.id
+                item.status = marker.status
+                item.outputText = marker.result
+            } else if let id = NativeChildEvent.launchID(item.outputText) {
+                item.childSessionId = item.childSessionId ?? id
+                item.outputText = ""
+                item.status = "launched"
+            }
+            return item
         }
         for agent in agents {
             if case .inlineTool(let call) = agent.source, let id = agent.childSessionId {
@@ -95,16 +110,21 @@ struct GrokChildIndex {
             // The launch tool can finish while its background child is still working.
             items[index].status = task.state
             items[index].stopTaskId = task.canStop && items[index].isRunning ? task.taskId : nil
-            if let output = task.summary ?? task.outputTail { items[index].outputText = output }
+            if let output = task.summary ?? task.outputTail, !output.isEmpty, NativeChildEvent.launchID(output) == nil {
+                items[index].outputText = output
+            }
         }
     }
 }
 
 extension ChatSession {
-    var childIndex: GrokChildIndex { GrokChildIndex(agents: subagents, tasks: asyncTasks) }
-    var visibleSubagents: [SubagentItem] {
-        let rows = SubagentItem.resolved(subagents)
-        return agentType == "grok" ? GrokChildIndex(agents: rows, tasks: asyncTasks).items : rows
+    var childIndex: GrokChildIndex { GrokChildIndex(agents: subagents, tasks: agentType == "grok" ? asyncTasks : [], grok: agentType == "grok") }
+    var supportsNativeChildren: Bool { agentType == "grok" || agentType == "codex" }
+    func projectedChildren(_ agents: [SubagentItem], tasks: [AsyncTaskRecord]) -> [SubagentItem] {
+        let rows = SubagentItem.resolved(agents)
+        guard supportsNativeChildren else { return rows }
+        return GrokChildIndex(agents: rows, tasks: agentType == "grok" ? tasks : [], grok: agentType == "grok").items
     }
+    var visibleSubagents: [SubagentItem] { projectedChildren(subagents, tasks: asyncTasks) }
     var backgroundTasks: [AsyncTaskRecord] { agentType == "grok" ? childIndex.background : asyncTasks }
 }

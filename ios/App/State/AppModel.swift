@@ -339,7 +339,9 @@ final class AppModel: ObservableObject {
     private var workspaceRevision = 0
     private var lastWorkspaceSyncAt: Date = .distantPast
     private var statusGrace = WorkspaceStatusGrace()
-    private weak var activeChatSession: ChatSession?
+    private weak var activeChatSession: ChatSession? {
+        didSet { if oldValue !== activeChatSession { objectWillChange.send() } }
+    }
     private var backgroundChats: [BackgroundChatKey: ChatSession] = [:]
     private let remoteActivities = RemoteActivityStreams()
 
@@ -724,6 +726,21 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Multi-Session Live Overview
+
+    func sidebarSession(_ id: Int) -> ChatSession? {
+        guard let server = activeServerId else { return nil }
+        return chat(serverId: server, id: id) ?? remoteActivities.session(server: server, id: id)
+    }
+
+    func cachedNativeChildren(_ id: Int) -> [SubagentItem] {
+        guard let server = activeServerId else { return [] }
+        return client?.recentNativeChildren.object(forKey: HistoryWindow.key(server: server, conversation: id))?.items ?? []
+    }
+
+    func nativeChildTurns(server: UUID, provider: String, id: String) async throws -> [MessageTurn] {
+        guard let client = clientForServer(server.uuidString) else { throw URLError(.notConnectedToInternet) }
+        return try await client.nativeChildTranscript(agentType: provider, sessionId: id).turns
+    }
 
     func liveChatSession(for item: LiveActivitySnapshot) -> ChatSession? {
         guard let cid = item.conversationId else { return nil }

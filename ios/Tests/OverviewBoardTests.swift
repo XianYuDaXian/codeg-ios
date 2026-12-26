@@ -10,6 +10,49 @@ final class OverviewBoardTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeChildrenUseTheirOwnSessionAndIgnoreLaunchCompletion() async throws {
+        let server = UUID(), board = OverviewBoard()
+        let parent = sample(server, 193)
+        let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                               serverId: server, agentType: "grok", agentDisplayName: "Grok",
+                               conversation: nil, folder: nil)
+        board.visible = true
+        board.sync([parent], parentID: { _ in nil }, session: { _ in chat })
+        chat.apply(["type": "tool_call", "tool_call_id": "launch", "title": "Task",
+                    "raw_input": ["prompt": "Review", "description": "Review"]])
+        chat.apply(["type": "tool_call_update", "tool_call_id": "launch", "status": "completed",
+                    "raw_output": ["content": "Subagent started in background. subagent_id: child-42 description: Review"]])
+        try await Task.sleep(for: .milliseconds(450))
+        let child = try XCTUnwrap(board.nodes.first(where: { $0.parent == parent.key }))
+        XCTAssertEqual(child.agent?.childSessionId, "child-42")
+        XCTAssertEqual(child.agent?.outputText, "")
+        XCTAssertNotEqual(child.agent?.status, "completed")
+        XCTAssertNil(child.item.conversationId)
+        chat.stop()
+    }
+
+    @MainActor
+    func testCodexThreadStateAndWaitAreMerged() throws {
+        let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                               serverId: UUID(), agentType: "codex", agentDisplayName: "Codex",
+                               conversation: nil, folder: nil)
+        chat.apply(["type": "tool_call", "tool_call_id": "launch", "title": "spawn_agent", "status": "completed",
+                    "raw_input": ["message": "Review", "agent_id": "child-a", "__codegCodexSubagentLaunch": true]])
+        XCTAssertEqual(chat.childIndex.byTool["launch"], "child-a")
+        XCTAssertNotEqual(chat.visibleSubagents.first?.status, "completed")
+        chat.apply(["type": "tool_call", "tool_call_id": "wait", "title": "wait",
+                    "raw_input": ["senderThreadId": "parent", "receiverThreadIds": ["child-a", "child-b"],
+                                  "agentsStates": ["child-a": ["status": "completed", "message": "OK"],
+                                                   "child-b": ["status": "running"]]]])
+        XCTAssertEqual(chat.visibleSubagents.count, 2)
+        let child = try XCTUnwrap(chat.visibleSubagents.first { $0.childSessionId == "child-a" })
+        XCTAssertEqual(child.outputText, "OK")
+        XCTAssertEqual(child.status, "completed")
+        XCTAssertEqual(child.prompt, "Review")
+        chat.stop()
+    }
+
+    @MainActor
     func testDelegationReceiptDoesNotAddAThirdCard() async throws {
         let server = UUID()
         let parent = sample(server, 193), child = sample(server, 333)

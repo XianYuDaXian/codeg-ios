@@ -2,6 +2,39 @@ import XCTest
 @testable import Codeg
 
 final class GrokChildSessionTests: XCTestCase {
+    func testGrokAcknowledgementAndHistoryMarker() throws {
+        let launch = "Subagent started in background.\nsubagent_id: 01a2-7890 description: task"
+        XCTAssertEqual(NativeChildEvent.launchID(launch), "01a2-7890")
+        XCTAssertNil(NativeChildEvent.launchID("text containing subagent_id: child"))
+        let marker = #"[[codeg-background-task]]{"task_id":"native","status":"completed","result":"done"}"#
+        let child = SubagentItem(id: "tool-a", source: .inlineTool(toolCallId: "a"), title: "Translate",
+                                  agentName: "Grok", status: "completed", thinkingText: "", outputText: marker,
+                                  toolCalls: [], childConversationId: nil)
+        let index = GrokChildIndex(agents: [child], tasks: [])
+        XCTAssertEqual(index.byTool["a"], "native")
+        XCTAssertEqual(index.items.first?.outputText, "done")
+        XCTAssertEqual(index.items.first?.status, "completed")
+    }
+
+    func testCodexLaunchAndHistory() throws {
+        var rows: [SubagentItem] = []
+        let launch = #"{"message":"Translate","agent_id":"thread-1","__codegCodexSubagentLaunch":true}"#
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "a", name: "spawn_agent", input: launch, output: nil, date: nil, into: &rows))
+        XCTAssertEqual(rows.first?.status, "launched")
+        let wait = #"{"senderThreadId":"p","receiverThreadIds":["thread-1","t2"],"agentsStates":{"thread-1":{"status":"completed","message":"Done"},"t2":{"status":"pendingInit"}}}"#
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "b", name: "wait", input: wait, output: nil, date: nil, into: &rows))
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "a", name: "spawn_agent", input: launch, output: nil, date: nil, into: &rows, historical: true))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.first?.status, "completed")
+        XCTAssertEqual(rows.first?.outputText, "Done")
+        XCTAssertEqual(rows.last?.status, "queued")
+        XCTAssertEqual(GrokChildIndex(agents: rows, tasks: [], grok: false).byTool["a"], "thread-1")
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "c", name: "spawn_agent", input: nil,
+            output: #"{"agent_id":"third"}"#, date: nil, into: &rows, historical: true))
+        XCTAssertEqual(rows.last?.childSessionId, "third")
+        XCTAssertFalse(NativeChildEvent.mergeCodex(call: "d", name: "bash", input: launch.replacingOccurrences(of: "__codegCodexSubagentLaunch", with: "other"), output: nil, date: nil, into: &rows))
+    }
+
     func testLiveLaunchProgressAndSnapshotShareMetadata() throws {
         let meta = ["grokSubagentSession": ["childSessionId": " child "]]
         var raw: [String: Any] = ["type": "tool_call", "tool_call_id": "call", "meta": meta]

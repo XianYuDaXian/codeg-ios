@@ -439,6 +439,7 @@ final class ChatSession: ObservableObject {
             historyHash = cached.hash
             navOutlineTurns = cached.outline
             isLoadingHistory = false
+            if supportsNativeChildren { rebuildHistoricalSubagents() }
         }
     }
 
@@ -672,7 +673,7 @@ final class ChatSession: ObservableObject {
                 title: label.isEmpty ? "\(child.agentType.capitalized) 子会话 #\(child.id)" : label,
                 agentName: child.agentType.capitalized, prompt: nil, status: status,
                 thinkingText: "", outputText: "", toolCalls: [], childConversationId: child.id,
-                childSessionId: child.agentType == "grok" ? GrokChildReference.clean(child.externalId) : nil,
+                childSessionId: child.agentType == agentType && supportsNativeChildren ? GrokChildReference.clean(child.externalId) : nil,
                 parentToolUseId: child.parentToolUseId,
                 activityDate: ChineseTime.parseDate(child.updatedAt) ?? ChineseTime.parseDate(child.createdAt)
             ))
@@ -680,8 +681,8 @@ final class ChatSession: ObservableObject {
         if subagents != agents { subagents = agents }
     }
 
-    func loadGrokChildTurns(sessionId: String) async throws -> [MessageTurn] {
-        try await client.grokChildTranscript(sessionId: sessionId).turns
+    func loadNativeChildTurns(sessionId: String) async throws -> [MessageTurn] {
+        try await client.nativeChildTranscript(agentType: agentType, sessionId: sessionId).turns
     }
 
     func loadChildConversationTurns(conversationId childId: Int) async -> [MessageTurn] {
@@ -1615,6 +1616,12 @@ final class ChatSession: ObservableObject {
     }
 
     func stop() {
+        if let id = conversationId, supportsNativeChildren {
+            let children = visibleSubagents.filter { $0.childConversationId == nil && $0.childSessionId != nil }
+            if !children.isEmpty {
+                client.recentNativeChildren.setObject(NativeChildSnapshot(children), forKey: HistoryWindow.key(server: serverId, conversation: id))
+            }
+        }
         ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
         ownerReconnect?.cancel()
@@ -2177,13 +2184,13 @@ final class ChatSession: ObservableObject {
         case .toolCall(let info):
             if agentType == "codex", info.isStartupReport { return }
             upsertTool(info)
-            if info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+            if !mergeCodex(info), info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
             isPrompting = true
             refreshActivityCommand()
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
-            updateTool(
+            let merged = updateTool(
                 id: toolCallId,
                 title: title,
                 status: status,
@@ -2193,6 +2200,10 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
+            if let merged, mergeCodex(merged) {
+                refreshActivityCommand(inputChanged: rawInput != nil, statusChanged: status != nil)
+                return
+            }
             updateInlineSubagent(
                 toolCallId: toolCallId,
                 title: title,
@@ -2605,9 +2616,18 @@ final class ChatSession: ObservableObject {
         ))
     }
 
+    private func mergeCodex(_ info: ToolCallInfo) -> Bool {
+        guard agentType == "codex" else { return false }
+        var rows = subagents
+        guard NativeChildEvent.mergeCodex(call: info.id, name: info.title, input: info.rawInput,
+                                          output: info.rawOutput ?? info.content, date: Date(), into: &rows) else { return false }
+        if rows != subagents { subagents = rows }
+        return true
+    }
+
     private func syncLiveSubagentsFromBlocks() {
         for block in liveBlocks {
-            if case .toolCall(let info) = block.kind,
+            if case .toolCall(let info) = block.kind, !mergeCodex(info),
                info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
@@ -2624,18 +2644,22 @@ final class ChatSession: ObservableObject {
             }
         }
         var updated = subagents
+        var results: [String: (String?, Bool, String?)] = [:]
         for turn in turns {
-            var results: [String: (String?, Bool, String?)] = [:]
             for block in turn.blocks {
                 if case .toolResult(let id, let output, let isError, let childId) = block, let id, !id.isEmpty {
                     results[id] = (output, isError, childId)
                 }
             }
+        }
+        for turn in turns {
             for (index, block) in turn.blocks.enumerated() {
                 guard case .toolUse(let rawId, let name, let input, let status, let nativeId) = block else { continue }
                 let childId = nativeId ?? rawId.flatMap { results[$0]?.2 }
-                guard childId != nil || Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
                 let toolId = rawId ?? "hist-\(turn.id)-\(index)"
+                if agentType == "codex", NativeChildEvent.mergeCodex(call: toolId, name: name, input: input,
+                    output: results[toolId]?.0, date: ChineseTime.parseDate(turn.timestamp), into: &updated, historical: true) { continue }
+                guard childId != nil || Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
                 let itemId = "tool-\(toolId)"
                 let matched = rawId.flatMap { results[$0] }
                 let parsed = Self.extractSubagentMeta(name: name, input: input)
@@ -2660,7 +2684,7 @@ final class ChatSession: ObservableObject {
                     updated[idx].agentName = parsed.agentName
                     if updated[idx].prompt == nil { updated[idx].prompt = parsed.prompt }
                     updated[idx].status = resolvedStatus
-                    if !output.isEmpty && updated[idx].outputText.isEmpty {
+                    if !output.isEmpty && (updated[idx].outputText.isEmpty || NativeChildEvent.background(output) != nil) {
                         updated[idx].outputText = output
                     }
                 } else {
@@ -2789,7 +2813,7 @@ final class ChatSession: ObservableObject {
 
     private func finalizeRunningInlineSubagents(status: String) {
         for idx in subagents.indices {
-            if case .inlineTool = subagents[idx].source, subagents[idx].isRunning {
+            if case .inlineTool = subagents[idx].source, subagents[idx].childSessionId == nil, subagents[idx].isRunning {
                 subagents[idx].status = status
             }
         }
@@ -2834,7 +2858,7 @@ final class ChatSession: ObservableObject {
     private static let strictSubagentTools: Set<String> = [
         "delegate_to_agent",
         "invoke_subagent",
-        "spawn_agent",
+        "spawn_agent", "spawnagent",
         "spawn_subagent",
         "run_subagent",
         "start_subagent",
@@ -2884,6 +2908,7 @@ final class ChatSession: ObservableObject {
         let prompt = (dict["prompt"] as? String)
             ?? (dict["task"] as? String)
             ?? (dict["instructions"] as? String)
+            ?? (dict["message"] as? String)
         let agent = (dict["subagent_type"] as? String)
             ?? (dict["agent_type"] as? String)
             ?? (dict["typeName"] as? String)
@@ -3017,12 +3042,12 @@ final class ChatSession: ObservableObject {
         rawOutput: String?,
         childSessionId: String?,
         append: Bool
-    ) {
+    ) -> ToolCallInfo? {
         guard let index = liveBlocks.firstIndex(where: { block in
             if case .toolCall(let current) = block.kind { return current.id == id }
             return false
-        }) else { return }
-        guard case .toolCall(var info) = liveBlocks[index].kind else { return }
+        }) else { return nil }
+        guard case .toolCall(var info) = liveBlocks[index].kind else { return nil }
         if let title, !ContextCompaction.matches(info.title) { info.title = title }
         if let childSessionId { info.childSessionId = childSessionId }
         if let status { info.status = status }
@@ -3037,6 +3062,7 @@ final class ChatSession: ObservableObject {
         }
         if let status { info.isError = status == "failed" }
         liveBlocks[index].kind = .toolCall(info)
+        return info
     }
 
     private func replacePlan(_ entries: [PlanEntry]) {

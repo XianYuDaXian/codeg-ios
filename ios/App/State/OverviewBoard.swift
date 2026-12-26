@@ -9,6 +9,7 @@ final class OverviewNode: ObservableObject, Identifiable {
     @Published var outgoing: String?
     @Published var agent: SubagentItem?
     weak var session: ChatSession?
+    var nativeProvider: String?
     var parent: String?
     var frozen: [LiveBlock] = []
     var prompt: String?
@@ -61,7 +62,7 @@ final class OverviewBoard: ObservableObject {
         guard let node = nodes.first(where: { $0.id == item.key }) else { return }
         if let chat = node.session {
             node.capture(chat)
-            updateAgents(chat.subagents, parent: node, chat: chat)
+            updateAgents(chat.subagents, tasks: chat.asyncTasks, parent: node, chat: chat)
         }
         node.subscriptions.removeAll()
         node.outgoing = nil
@@ -111,10 +112,10 @@ final class OverviewBoard: ObservableObject {
             chat.liveStore.$blocks.sink { [weak node, weak chat] blocks in
                 if blocks.isEmpty, let chat { node?.capture(chat) }
             }.store(in: &node.subscriptions)
-            chat.$subagents.throttle(for: .milliseconds(180), scheduler: RunLoop.main, latest: true)
-                .sink { [weak self, weak node, weak chat] agents in
+            chat.$subagents.combineLatest(chat.$asyncTasks).throttle(for: .milliseconds(180), scheduler: RunLoop.main, latest: true)
+                .sink { [weak self, weak node, weak chat] agents, tasks in
                     guard let node, let chat else { return }
-                    self?.updateAgents(agents, parent: node, chat: chat)
+                    self?.updateAgents(agents, tasks: tasks, parent: node, chat: chat)
                 }.store(in: &node.subscriptions)
         }
         let real = nodes.filter { $0.agent == nil }
@@ -144,15 +145,16 @@ final class OverviewBoard: ObservableObject {
         objectWillChange.send()
     }
 
-    private func updateAgents(_ agents: [SubagentItem], parent: OverviewNode, chat: ChatSession) {
-        guard !agents.isEmpty else { return }
+    private func updateAgents(_ agents: [SubagentItem], tasks: [AsyncTaskRecord], parent: OverviewNode, chat: ChatSession) {
+        guard !agents.isEmpty || !tasks.isEmpty else { return }
         let tools = Set((chat.liveBlocks.isEmpty ? parent.frozen : chat.liveBlocks).compactMap { block -> String? in
             if case .toolCall(let info) = block.kind { return info.id }; return nil
         })
-        let resolved = SubagentItem.resolved(agents)
+        let resolved = chat.projectedChildren(agents, tasks: tasks)
         let ids = Set(resolved.map(\.id))
         for node in nodes where node.parent == parent.id && node.agent != nil {
-            if let agent = node.agent, !ids.contains(agent.id), agents.contains(where: { $0.id == agent.id }) {
+            if let agent = node.agent, !ids.contains(agent.id), agents.contains(where: { $0.id == agent.id }) ||
+                resolved.contains(where: { $0.childSessionId != nil && $0.childSessionId == agent.childSessionId }) {
                 close(node)
             }
         }
@@ -174,16 +176,21 @@ final class OverviewBoard: ObservableObject {
                 continue
             }
             guard !hidden.contains(key) else { continue }
-            if existing == nil && !agent.isRunning {
+            if existing == nil && !agent.isRunning && agent.childSessionId == nil {
                 guard case .inlineTool(let id) = agent.source, tools.contains(id) else { continue }
             }
             if let existing {
+                existing.session = chat
+                existing.nativeProvider = chat.agentType
                 if existing.agent != agent { existing.agent = agent }
             } else {
                 let item = LiveActivitySnapshot(key: key, serverId: source.serverId, serverName: source.serverName,
                     sessionId: agent.childSessionId ?? agent.id, conversationId: agent.childConversationId,
                     sessionTitle: agent.title, state: source.state, relevanceScore: 0)
-                nodes.append(OverviewNode(item, parent: parent.id, agent: agent))
+                let child = OverviewNode(item, parent: parent.id, agent: agent)
+                child.session = chat
+                child.nativeProvider = chat.agentType
+                nodes.append(child)
             }
         }
     }

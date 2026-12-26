@@ -13,6 +13,11 @@ final class CodegClient {
     let baseURL: String
     let token: String
     private let session: URLSession
+    let recentNativeChildren: NSCache<NSString, NativeChildSnapshot> = {
+        let cache = NSCache<NSString, NativeChildSnapshot>()
+        cache.countLimit = 24
+        return cache
+    }()
     let historyCache: NSCache<NSString, HistoryWindow> = {
         let cache = NSCache<NSString, HistoryWindow>()
         cache.countLimit = 6

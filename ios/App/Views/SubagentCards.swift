@@ -37,7 +37,7 @@ struct SubagentCards: View {
             }
         }
         .sheet(item: $selected) { item in
-            if let id = item.childSessionId, session.agentType == "grok" {
+            if let id = item.childSessionId, session.supportsNativeChildren {
                 ChildTranscriptSheet(session: session, childId: id)
             } else {
                 NavigationStack {

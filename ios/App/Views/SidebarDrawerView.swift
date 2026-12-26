@@ -786,6 +786,22 @@ struct SidebarDrawerView: View {
     }
 
     private func conversationRow(
+        _ conversation: DbConversationSummary, showFolderHint: Bool, byCreation: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            parentRow(conversation, showFolderHint: showFolderHint, byCreation: byCreation)
+            if let server = model.activeServerId, ["grok", "codex"].contains(conversation.agentType) {
+                if let chat = model.sidebarSession(conversation.id) {
+                    LiveSidebarChildren(session: chat)
+                } else {
+                    SidebarChildren(children: model.cachedNativeChildren(conversation.id),
+                                    server: server, provider: conversation.agentType)
+                }
+            }
+        }
+    }
+
+    private func parentRow(
         _ conversation: DbConversationSummary,
         showFolderHint: Bool,
         byCreation: Bool

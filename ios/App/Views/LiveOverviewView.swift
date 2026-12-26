@@ -1127,7 +1127,7 @@ struct OverviewPhaseBadge: View {
 private struct OverviewDetail: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
-    let node: OverviewNode
+    @ObservedObject var node: OverviewNode
     let dismiss: () -> Void
     let onNewChat: () -> Void
     let onOpenPersonalAgent: (Int?) -> Void
@@ -1143,6 +1143,15 @@ private struct OverviewDetail: View {
                     model.queueOpen(sessionId: String(cid), serverId: node.item.serverId.uuidString)
                 }, overviewItem: node.item
             )
+        } else if let child = node.agent, let id = child.childSessionId,
+                  let provider = node.nativeProvider, ["grok", "codex"].contains(provider) {
+            if let session = node.session {
+                ChildTranscriptSheet(session: session, childId: id, onClose: dismiss)
+            } else {
+                NativeChildReader(childId: id, item: child, provider: provider, load: {
+                    try await model.nativeChildTurns(server: node.item.serverId, provider: provider, id: id)
+                }, close: dismiss)
+            }
         } else {
             OverviewNodeBody(node: node, expanded: true, open: dismiss) { item in
                 VStack {

@@ -3,18 +3,19 @@ import Foundation
 extension SubagentItem {
     static func normalizedStatus(_ raw: String?) -> String {
         switch raw?.lowercased() {
-        case "running", "in_progress", "prompting": return "running"
-        case "pending", "queued": return "queued"
+        case "running", "inprogress", "in_progress", "prompting": return "running"
+        case "pending", "pendinginit", "queued": return "queued"
         case "waiting", "waiting_for_input", "waiting_for_permission": return "waiting"
         case "pending_review": return "pending_review"
-        case "failed", "error": return "failed"
-        case "cancelled", "canceled", "stopped": return "cancelled"
+        case "failed", "error", "errored", "notfound": return "failed"
+        case "cancelled", "canceled", "stopped", "interrupted", "shutdown": return "cancelled"
         case "completed", "done", "success", "finished": return "completed"
         default: return "unknown"
         }
     }
 
     var statusLabel: String {
+        if status == "launched" { return "已启动" }
         switch Self.normalizedStatus(status) {
         case "running": return "正在进行"
         case "queued": return "排队中"

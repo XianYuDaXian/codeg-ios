@@ -9,7 +9,7 @@ struct OverviewHeading: View {
     private var state: CodegActivityAttributes.ContentState {
         var state = item.state
         if let agent {
-            state.activityState = agent.isRunning ? CodegActivityState.running :
+            state.activityState = agent.isRunning || agent.status == "launched" ? CodegActivityState.running :
                 (["error", "failed"].contains(agent.status) ? CodegActivityState.failed : CodegActivityState.completed)
             state.phaseLabel = "执行"
             state.detail = nil
@@ -22,7 +22,7 @@ struct OverviewHeading: View {
         let prefix = item.serverName.isEmpty ? "" : "\(item.serverName) · "
         Button(action: open) {
             HStack(spacing: 8) {
-                DesktopAgentIcon(agent: agent?.agentName ?? state.agentType ?? state.agentName, size: 23)
+                DesktopAgentIcon(agent: state.agentType ?? agent?.agentName ?? state.agentName, size: 23)
                 Text(verbatim: prefix + (title.isEmpty ? "Codeg" : title))
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -32,7 +32,9 @@ struct OverviewHeading: View {
                         .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                         .multilineTextAlignment(.trailing).frame(width: 44).opacity(0.8)
                 }
-                OverviewPhaseBadge(state: state).fixedSize()
+                if let agent, agent.status == "launched" || SubagentItem.normalizedStatus(agent.status) == "cancelled" {
+                    Text(agent.statusLabel).font(CodegTheme.micro).foregroundStyle(palette.textSecondary).fixedSize()
+                } else { OverviewPhaseBadge(state: state).fixedSize() }
             }.foregroundStyle(palette.text).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -87,7 +89,7 @@ struct OverviewOutput<Interaction: View>: View {
                         ForEach(agent.toolCalls) { tool in line("工具", tool.title) }
                         if !agent.outputText.isEmpty { line("回复", agent.outputText) }
                         if agent.thinkingText.isEmpty && agent.outputText.isEmpty && agent.toolCalls.isEmpty {
-                            line("助手", agent.isRunning ? "等待子代理输出…" : "暂无输出")
+                            line("助手", agent.childSessionId != nil ? "点按查看子会话" : (agent.isRunning ? "等待子代理输出…" : "暂无输出"))
                         }
                     } else if blocks.isEmpty {
                         let steps = node.item.state.detail?.steps ?? []
