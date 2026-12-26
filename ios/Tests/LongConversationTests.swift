@@ -45,6 +45,44 @@ final class LongConversationTests: XCTestCase {
         XCTAssertEqual(answer, "完成")
     }
 
+    func testPhotoDragTracksDistanceInAllDirectionsAndReverses() {
+        let bounds = CGSize(width: 390, height: 844)
+        let near = PhotoDrag(offset: CGSize(width: 30, height: 40), viewport: bounds)
+        XCTAssertFalse(near.shouldClose)
+        XCTAssertTrue(near.dismiss(velocity: CGPoint(x: 600, y: 800)))
+        XCTAssertFalse(near.dismiss(velocity: CGPoint(x: -600, y: -800)))
+        XCTAssertFalse(near.dismiss(velocity: CGPoint(x: -800, y: 600)))
+        XCTAssertLessThan(near.scale, 1)
+        XCTAssertGreaterThan(near.chrome, 0)
+        for offset in [CGSize(width: 150, height: 0), CGSize(width: 0, height: -150), CGSize(width: -90, height: 120)] {
+            let far = PhotoDrag(offset: offset, viewport: bounds)
+            XCTAssertTrue(far.shouldClose)
+            XCTAssertLessThan(far.scale, near.scale)
+            XCTAssertEqual(far.chrome, 0)
+        }
+        let restored = PhotoDrag(offset: .zero, viewport: bounds)
+        XCTAssertEqual(restored.scale, 1)
+        XCTAssertEqual(restored.chrome, 1)
+    }
+
+    func testOverviewKeyboardLiftClearsComposerOnShortScreens() {
+        XCTAssertEqual(OverviewKeyboard.lift(height: 760, overlap: 300, cardHeight: 260), 150)
+        XCTAssertEqual(OverviewKeyboard.lift(height: 760, overlap: 0, cardHeight: 260), 0)
+        XCTAssertEqual(OverviewKeyboard.lift(height: 760, overlap: 300, cardHeight: 0), 0)
+        XCTAssertEqual(OverviewKeyboard.lift(height: 400, overlap: 240, cardHeight: 260), 182)
+    }
+
+    func testPhotoAnchorSurvivesKeyboardLayoutUntilNextTap() {
+        let origin = PhotoOrigin()
+        let aboveKeyboard = CGRect(x: 24, y: 310, width: 56, height: 56)
+        let normal = aboveKeyboard.offsetBy(dx: 0, dy: 290)
+        origin.frame = aboveKeyboard
+        let first = origin.snapshot()
+        origin.frame = normal
+        XCTAssertEqual(first.frame, aboveKeyboard)
+        XCTAssertEqual(origin.snapshot().frame, normal)
+    }
+
     func testPhotoTransitionUsesCoverAndPreservesAspectRatio() {
         let deck = CGRect(x: 130, y: 105, width: 252, height: 184)
         XCTAssertEqual(PhotoGeometry.stackCover(in: deck), CGRect(x: 130, y: 117, width: 196, height: 160))

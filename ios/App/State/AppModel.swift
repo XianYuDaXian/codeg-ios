@@ -124,6 +124,13 @@ final class VoiceUIState: ObservableObject {
     @Published var speechTranscript = ""
     @Published var speechFinalRevisionToken = UUID()
     @Published var polishedSpeechCandidate: String? = nil
+    @Published var polishFailed = false
+
+    func acceptPolish(_ text: String) {
+        // An unchanged sentence is still a successful polish for the review overlay.
+        polishedSpeechCandidate = text.isEmpty ? nil : text
+        polishFailed = text.isEmpty
+    }
     @Published var isSpeaking = false
     @Published var speakingTurnId: String?
     @Published var speechError: String?
@@ -602,7 +609,10 @@ final class AppModel: ObservableObject {
             let removeFillers = settings?.removeFillers ?? true
             Task { @MainActor [weak self] in
                 defer {
-                    if self?.voiceUI.recordingID == recordingID, self?.voiceUI.speechFinalRevisionToken == revision { self?.voiceUI.isPolishingSpeech = false }
+                    if let ui = self?.voiceUI, ui.recordingID == recordingID, ui.speechFinalRevisionToken == revision {
+                        ui.polishFailed = ui.polishedSpeechCandidate == nil
+                        ui.isPolishingSpeech = false
+                    }
                 }
                 var polishId = await preparedTask?.value
                 if polishId == nil {
@@ -621,11 +631,9 @@ final class AppModel: ObservableObject {
                         terms: terms,
                         polished: true
                     )
-                    if !finalPolished.isEmpty,
-                       finalPolished != cleaned,
-                       self?.voiceUI.recordingID == recordingID, self?.voiceUI.speechFinalRevisionToken == revision,
-                       self?.voiceUI.isRecording == false {
-                        self?.voiceUI.polishedSpeechCandidate = finalPolished
+                    if let ui = self?.voiceUI, ui.recordingID == recordingID,
+                       ui.speechFinalRevisionToken == revision, !ui.isRecording {
+                        ui.acceptPolish(finalPolished)
                     }
                 }
             }
@@ -2115,7 +2123,7 @@ final class AppModel: ObservableObject {
         voiceUI.recordingID = UUID()
         speechClient = api
         speechSettings = target == activeServerId ? voiceServerSettings : nil
-        if target != activeServerId {
+        if speechSettings == nil {
             let id = voiceUI.recordingID
             Task { @MainActor [weak self] in
                 let settings = try? await api.getVoiceSettings()
@@ -2126,6 +2134,7 @@ final class AppModel: ObservableObject {
         voiceUI.speechError = nil
         voiceUI.isStoppingSpeech = false
         voiceUI.isPolishingSpeech = false
+        voiceUI.polishFailed = false
         voiceUI.liveTranscription = nil
         voiceUI.isRecording = true
         voiceUI.isSpeechDraftUnrevised = true

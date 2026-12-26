@@ -46,6 +46,10 @@ final class DictationReview: ObservableObject {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
+    func canTogglePolish(_ ui: VoiceUIState) -> Bool {
+        readyText(ui) != nil && ui.polishedSpeechCandidate != nil
+    }
+
     func result(_ ui: VoiceUIState) -> String {
         guard recording == ui.recordingID else { return "" }
         if ui.isRecording || ui.isStoppingSpeech || showOriginal { return ui.speechTranscript }
@@ -62,7 +66,7 @@ struct DictationOverlay: View {
     private var motion: Animation { reduced ? .linear(duration: 0.1) : .spring(duration: 0.32, bounce: 0.12) }
     private var pending: Bool { voice.isStoppingSpeech || voice.isPolishingSpeech }
     private var cancelling: Bool { voice.isRecording && review.cancelling }
-    private var hasSwap: Bool { voice.polishedSpeechCandidate != nil && !pending }
+    private var hasSwap: Bool { review.canTogglePolish(voice) }
     private var result: String { review.result(voice) }
     private var ready: Bool { review.readyText(voice) != nil }
     private var caption: String {
@@ -75,7 +79,11 @@ struct DictationOverlay: View {
         if voice.isStoppingSpeech { return "正在完成转写…" }
         if voice.isPolishingSpeech { return "正在润色…" }
         if result.isEmpty { return "没听清，请重新录音" }
-        if hasSwap { return review.showOriginal ? "原文" : "已润色" }
+        if voice.polishFailed { return "润色失败，已保留原文" }
+        if hasSwap {
+            if review.showOriginal { return "原文" }
+            return voice.speechTranscript == voice.polishedSpeechCandidate ? "润色完成，内容未变" : "已润色"
+        }
         return "转写完成"
     }
     private var accent: Color { cancelling ? Color(red: 1, green: 0.42, blue: 0.4) : Color(red: 0.32, green: 0.84, blue: 0.59) }
@@ -95,10 +103,16 @@ struct DictationOverlay: View {
                         if pending { ProgressView().tint(.white) }
                         Text(caption).font(.callout.weight(.medium)).contentTransition(.opacity)
                         if hasSwap {
-                            Button(review.showOriginal ? "恢复润色" : "撤销润色") {
+                            Button {
                                 review.showOriginal.toggle()
+                            } label: {
+                                Label(review.showOriginal ? "恢复润色" : "撤销润色",
+                                      systemImage: review.showOriginal ? "arrow.uturn.forward" : "arrow.uturn.backward")
+                                    .font(.callout.weight(.semibold)).padding(.horizontal, 14)
+                                    .frame(minHeight: 44).background(accent.opacity(0.14), in: Capsule())
                             }
-                            .foregroundStyle(accent).frame(minHeight: 44)
+                            .foregroundStyle(accent).buttonStyle(.plain)
+                            .accessibilityIdentifier("dictation.togglePolish")
                         }
                     }
                     .foregroundStyle(cancelling ? accent : .white.opacity(0.8))

@@ -6,8 +6,7 @@ import UIKit
 
 struct ZoomableImageScrollView: UIViewRepresentable {
     let image: UIImage
-    var onDragDismiss: () -> Void
-    var current = true
+    var drag: (CGSize, CGPoint?) -> Void
     @Environment(\.photoOrigin) private var origin
 
     func makeCoordinator() -> Coordinator {
@@ -47,14 +46,16 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
         scrollView.alwaysBounceVertical = true
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.bounces = true
         scrollView.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.drag(_:)))
 
         return scrollView
     }
 
     func updateUIView(_ uiView: UIScrollView, context: Context) {
-        context.coordinator.dismiss = onDragDismiss
-        if current { origin?.detail = context.coordinator.imageView }
+        context.coordinator.update = drag
+        origin?.detail = context.coordinator.imageView
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             uiView.setZoomScale(1.0, animated: false)
@@ -64,15 +65,37 @@ struct ZoomableImageScrollView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
         weak var scrollView: UIScrollView?
-        var dismiss: (() -> Void)?
-        private var singleFinger = false
+        var update: ((CGSize, CGPoint?) -> Void)?
+        private var tracking = false
+        private var zoomedPan = false
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            if scrollView.zoomScale == 1, !scrollView.isZooming, scrollView.contentOffset != .zero {
+                scrollView.contentOffset = .zero
+            }
+        }
 
         @objc func drag(_ pan: UIPanGestureRecognizer) {
-            if pan.state == .began { singleFinger = pan.numberOfTouches == 1 }
-            if pan.numberOfTouches > 1 || scrollView?.isZooming == true { singleFinger = false }
-            guard singleFinger, pan.state == .ended else { return }
-            let delta = pan.translation(in: scrollView?.window)
-            if abs(delta.y) > 84 && abs(delta.y) > 1.4 * abs(delta.x) { dismiss?() }
+            guard let scrollView else { return }
+            if pan.state == .began {
+                tracking = pan.numberOfTouches == 1
+                zoomedPan = scrollView.zoomScale > 1.01
+            }
+            guard tracking else { return }
+            if pan.numberOfTouches > 1 || scrollView.isZooming || pan.state == .cancelled || pan.state == .failed {
+                tracking = false
+                update?(.zero, .zero)
+                return
+            }
+            let delta = pan.translation(in: scrollView.window)
+            let ended = pan.state == .ended
+            if ended { tracking = false }
+            if zoomedPan {
+                // Keep panning a magnified photo; a deliberate long vertical throw still exits.
+                guard ended, abs(delta.y) > scrollView.bounds.height * 0.25,
+                      abs(delta.y) > abs(delta.x) * 2 else { return }
+            }
+            update?(CGSize(width: delta.x, height: delta.y), ended ? pan.velocity(in: scrollView.window) : nil)
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -115,18 +138,9 @@ struct ImageAttachmentLightbox: View {
     }
 
     var body: some View {
-        PhotoZoomStage(image: activeImage, onClose: onClose) { close in
-            viewer(close: close)
-        }
-    }
-
-    private func viewer(close: @escaping () -> Void) -> some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            ZoomableImageScrollView(image: activeImage, onDragDismiss: close)
-                .ignoresSafeArea()
-
+        PhotoZoomStage(image: activeImage, onClose: onClose) { drag in
+            ZoomableImageScrollView(image: activeImage, drag: drag)
+        } controls: { close in
             VStack {
                 HStack(spacing: 12) {
                     Button(action: close) {
@@ -672,16 +686,19 @@ struct PreviewablePhoto<Thumbnail: View>: View {
     var fitted = false
     @ViewBuilder var thumbnail: () -> Thumbnail
     @State private var origin = PhotoOrigin()
-    @State private var open = false
+    @State private var selection: PhotoOrigin?
 
     var body: some View {
-        Button { PhotoOrigin.present { open = true } } label: { thumbnail() }
+        Button {
+            let captured = origin.capture()
+            PhotoOrigin.present { selection = captured }
+        } label: { thumbnail() }
             .photoSource(origin, radius: radius, fit: fitted ? image.size : nil)
             .buttonStyle(.plain)
             .accessibilityLabel("预览图片 \(title)")
-            .fullScreenCover(isPresented: $open) {
-                ImageAttachmentLightbox(image: image, title: title, onClose: { open = false })
-                    .environment(\.photoOrigin, origin)
+            .fullScreenCover(item: $selection) { captured in
+                ImageAttachmentLightbox(image: image, title: title, onClose: { selection = nil })
+                    .environment(\.photoOrigin, captured)
             }
     }
 }
@@ -692,14 +709,22 @@ struct DraftAttachmentStrip<Chip: View>: View {
     @ViewBuilder var chip: (PromptAttachment) -> Chip
     @Environment(\.codegPalette) private var palette
     @State private var confirmClear = false
+    @State private var strip = PhotoStrip()
 
     var body: some View {
         HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: true) {
-                HStack(spacing: 8) {
-                    ForEach(items) { item in chip(item).fixedSize(horizontal: true, vertical: false) }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: true) {
+                    HStack(spacing: 8) {
+                        ForEach(items) { item in
+                            chip(item).fixedSize(horizontal: true, vertical: false).id(item.id)
+                        }
+                    }
+                    .padding(.vertical, compact ? 1 : 4)
+                    .environment(\.photoStrip, strip)
                 }
-                .padding(.vertical, compact ? 1 : 4)
+                .onAppear { strip.scroll = { id in proxy.scrollTo(id) } }
+                .onDisappear { strip.scroll = nil }
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -728,13 +753,30 @@ struct DraftPhotoSelection: Identifiable {
 }
 
 struct DraftPhotoButton<Label: View>: View {
+    let id: UUID
     let radius: CGFloat
     let open: (PhotoOrigin) -> Void
+    @Environment(\.photoStrip) private var strip
     @ViewBuilder var label: () -> Label
     @State private var origin = PhotoOrigin()
 
     var body: some View {
-        Button { PhotoOrigin.present { open(origin) } } label: { label() }
+        Button {
+            let captured = origin.capture()
+            let strip = self.strip
+            captured.selectPage = { [weak captured, weak strip] key in
+                guard let strip, let captured else { return }
+                strip.scroll?(key)
+                captured.refreshTarget = { [weak captured, weak strip] in
+                    guard let source = strip?.sources[key], let captured else { return }
+                    captured.frame.origin.x = source.frame.minX
+                    captured.radius = source.radius
+                }
+            }
+            PhotoOrigin.present { open(captured) }
+        } label: { label() }
+            .onAppear { strip?.sources[id] = origin }
+            .onDisappear { strip?.sources[id] = nil }
             .photoSource(origin, radius: radius)
             .buttonStyle(CodegButtonStyle())
     }
@@ -752,6 +794,7 @@ struct DraftPhotoPreview: View {
             if !pages.isEmpty {
                 ImageGalleryLightbox(images: pages.map(\.image), titles: pages.map(\.item.name),
                     initialIndex: pages.firstIndex { $0.item.id == selection?.id } ?? 0,
+                    onPage: { index in selection?.origin.selectPage?(pages[index].item.id) },
                     onEditImageAt: { index, image in edit(pages[index].item, image) },
                     onDeleteImageAt: { index in
                         let id = pages[index].item.id

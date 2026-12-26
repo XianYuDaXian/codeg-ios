@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct OverviewCanvas<Card: View>: View {
     @Environment(\.codegPalette) private var palette
@@ -9,6 +10,7 @@ struct OverviewCanvas<Card: View>: View {
     let layoutRevision: Int
     let openPreview: (OverviewNode, CGRect) -> Void
     let focused: String?
+    @Binding var keyboardLift: CGFloat
     let close: (OverviewNode) -> Void
     @ViewBuilder let card: (OverviewNode, @escaping () -> Void) -> Card
     @State private var layout: [String: OverviewPlacement] = [:]
@@ -19,6 +21,8 @@ struct OverviewCanvas<Card: View>: View {
     @State private var pinch: CGFloat = 1
     @State private var dragOrigin: OverviewPlacement?
     @State private var scaleOrigin: CGFloat?
+    @State private var keyboardOverlap: CGFloat = 0
+    @State private var keyboardDuration = 0.25
 
     private var factor: CGFloat { OverviewPan.scale(zoom, pinch) }
     private var motion: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.21) }
@@ -186,6 +190,8 @@ struct OverviewCanvas<Card: View>: View {
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
+            let focusedHeight = focused.flatMap { layout[$0] }.map { cardSize.height * $0.scale * factor } ?? 0
+            let lift = OverviewKeyboard.lift(height: size.height, overlap: keyboardOverlap, cardHeight: focusedHeight)
             let frames = Dictionary(uniqueKeysWithValues: ids.map { ($0, rect($0, size: size)) })
             let margin = OverviewPan.overscan
             let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -margin, dy: -margin)
@@ -197,11 +203,13 @@ struct OverviewCanvas<Card: View>: View {
                         ForEach(nodes) { node in
                             if let frame = frames[node.id], !frame.isNull,
                                frame.intersects(viewport) || focused == node.id || front == node.id && dragOrigin != nil {
-                                tile(node, frame: frame, origin: origin)
+                                tile(node, frame: frame, origin: CGPoint(x: origin.x, y: origin.y - lift))
                             }
                         }
                     }.frame(width: size.width, height: size.height)
                 }
+                .offset(y: -lift)
+                .animation(reduceMotion ? nil : .easeInOut(duration: keyboardDuration), value: lift)
                 VStack {
                     Spacer()
                     HStack {
@@ -229,6 +237,13 @@ struct OverviewCanvas<Card: View>: View {
                     pan = CGSize(width: -p.center.x * zoom, height: -p.center.y * zoom)
                 }
             }
+            .onChange(of: lift) { _, next in keyboardLift = next }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+                keyboardDuration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+                let viewport = geo.frame(in: .global)
+                keyboardOverlap = end.intersects(viewport) && end.maxY >= viewport.maxY ? viewport.intersection(end).height : 0
+            }
             .onChange(of: focused) { _, key in
                 guard let key, let p = layout[key] else { return }
                 front = key
@@ -236,6 +251,15 @@ struct OverviewCanvas<Card: View>: View {
             }
             .onDisappear { board.placements = layout; board.pan = pan; board.zoom = zoom }
         }.clipped()
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+    }
+}
+
+enum OverviewKeyboard {
+    static func lift(height: CGFloat, overlap: CGFloat, cardHeight: CGFloat) -> CGFloat {
+        guard cardHeight > 0, overlap > 0 else { return 0 }
+        // On short screens keep the composer above the keyboard even when the title is clipped.
+        return max(overlap / 2, (cardHeight - height) / 2 + overlap + 12)
     }
 }
 

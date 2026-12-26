@@ -1057,7 +1057,7 @@ struct ComposerBar: View {
     private func compactAttachmentPill(_ item: PromptAttachment) -> some View {
         HStack(spacing: 5) {
             if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
-                DraftPhotoButton(radius: 6) { origin in
+                DraftPhotoButton(id: item.id, radius: 6) { origin in
                     previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     Image(uiImage: thumb)
@@ -1103,7 +1103,7 @@ struct ComposerBar: View {
     private func attachmentCard(_ item: PromptAttachment) -> some View {
         if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
             ZStack(alignment: .topTrailing) {
-                DraftPhotoButton(radius: 12) { origin in
+                DraftPhotoButton(id: item.id, radius: 12) { origin in
                     previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     ZStack(alignment: .bottomTrailing) {

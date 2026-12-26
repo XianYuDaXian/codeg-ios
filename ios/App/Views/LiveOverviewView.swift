@@ -72,6 +72,15 @@ struct LiveOverviewView: View {
     @State private var layoutRevision = 0
     @State private var preview = OverviewPreviewState()
     @State private var sourceFrame: CGRect = .zero
+    @State private var boardKeyboardLift: CGFloat = 0
+    @State private var returnFrame: CGRect = .zero
+    @State private var flightKey: String?
+    @State private var detailExpanded = false
+    @State private var detailDrag = CGSize.zero
+    @State private var returning = false
+    @State private var scrollTarget = OverviewScrollTarget()
+    @GestureState private var touchingDetail = false
+    @State private var draggingDetail: Bool?
     @State private var selectedServerId: UUID? = nil
     @State private var drafts: [String: String] = [:]
     @State private var voiceTargetKey: String? = nil
@@ -107,14 +116,18 @@ struct LiveOverviewView: View {
 
     var body: some View {
         contentArea
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay(alignment: .top) { topHeader }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.background.ignoresSafeArea())
         .environment(\.overviewPreferences, settings)
         .coordinateSpace(name: "overview-page")
-        .allowsHitTesting(preview.selected == nil)
-        .accessibilityHidden(preview.selected != nil)
+        .allowsHitTesting(flightKey == nil)
+        .accessibilityHidden(flightKey != nil)
         .overlay { previewLayer }
+        .onChange(of: preview.selected) { _, key in
+            if key == nil { flightKey = nil; detailExpanded = false; returning = false; detailDrag = .zero }
+        }
         .task(id: preview.selected) {
             let key = preview.selected
             guard key != preview.mounted else { return }
@@ -146,6 +159,7 @@ struct LiveOverviewView: View {
             guard let key = voiceTargetKey, voiceID == voiceUI.recordingID, let candidate, !candidate.isEmpty else { return }
             let original = mergeVoiceText(base: voiceBaseText, addition: voiceUI.speechTranscript)
             let polished = mergeVoiceText(base: voiceBaseText, addition: candidate)
+            guard polished != original else { voiceTargetKey = nil; return }
             guard drafts[key] == original else { return }
             withAnimation(voiceAnimation) {
                 voiceVersions[key] = SpeechVersions(original: original, polished: polished)
@@ -243,65 +257,144 @@ struct LiveOverviewView: View {
         if filteredNodes.isEmpty {
             emptyState
         } else {
-            OverviewCanvas(board: board, nodes: filteredNodes, layoutRevision: layoutRevision, openPreview: openPreview, focused: focusedCardKey, close: { node in
+            OverviewCanvas(board: board, nodes: filteredNodes, layoutRevision: layoutRevision, openPreview: openPreview, focused: focusedCardKey, keyboardLift: $boardKeyboardLift, close: { node in
                 releaseVoice(node.id)
                 drafts[node.id] = nil
                 board.close(node)
             }) { node, open in
-                OverviewNodeBody(node: node, expanded: false, open: open) { item in
-                    cardView(for: item, node: node, expanded: false, open: open)
-                }
+                overviewCard(node, open: open)
             }
         }
     }
 
+    private func overviewCard(_ node: OverviewNode, open: @escaping () -> Void) -> some View {
+        OverviewNodeBody(node: node, expanded: false, open: open) { item in
+            cardView(for: item, node: node, expanded: false, open: open)
+        }
+    }
+
+    private var returnMotion: Animation {
+        reduceMotion ? .linear(duration: 0.12) : .spring(duration: 0.34, bounce: 0.08)
+    }
+
     private func openPreview(_ node: OverviewNode, frame: CGRect) {
-        focusedCardKey = nil
+        guard flightKey == nil else { return }
+        // End keyboard avoidance before computing the destination on the resting board.
         sourceFrame = frame
+        returnFrame = frame.offsetBy(dx: 0, dy: boardKeyboardLift)
+        focusedCardKey = nil
+        flightKey = node.id
         preview.open(node.id)
+        DispatchQueue.main.async {
+            guard flightKey == node.id, !returning else { return }
+            withAnimation(returnMotion) { detailExpanded = true }
+        }
     }
 
     private func dismissPreview() {
+        guard !returning, let key = flightKey else { return }
+        returning = true
+        sourceFrame = returnFrame
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        preview.close()
+        withAnimation(returnMotion, completionCriteria: .removed) {
+            detailDrag = .zero
+            detailExpanded = false
+        } completion: {
+            if flightKey == key { preview.close() }
+        }
+    }
+
+    private func returnGesture(_ size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named("overview-page"))
+            .updating($touchingDetail) { _, active, _ in active = true }
+            .onChanged { value in
+                guard detailExpanded, !returning else { return }
+                if draggingDetail == nil {
+                    let scroll = scrollTarget.scroll
+                    let atTop = scroll.map { $0.contentOffset.y <= -$0.adjustedContentInset.top + 1 } ?? false
+                    let fromTop = value.startLocation.y < 56
+                    let down = value.translation.height > abs(value.translation.width)
+                    draggingDetail = fromTop || (atTop && down && value.startLocation.y < size.height - 110)
+                }
+                if draggingDetail == true { detailDrag = value.translation }
+            }
+            .onEnded { value in
+                defer { draggingDetail = nil }
+                guard draggingDetail == true else { return }
+                let drag = PhotoDrag(offset: value.translation, viewport: size)
+                if drag.dismiss(velocity: CGPoint(x: value.velocity.width, y: value.velocity.height)) {
+                    dismissPreview()
+                } else {
+                    withAnimation(returnMotion) { detailDrag = .zero }
+                }
+            }
     }
 
     private var previewLayer: some View {
         GeometryReader { geo in
-            let visible = preview.selected != nil
-            let ready = visible && preview.selected == preview.mounted
             let size = geo.size
+            let active = flightKey != nil
+            let expanded = active && detailExpanded
+            let ready = expanded && preview.selected == preview.mounted
+            let drag = PhotoDrag(offset: detailDrag, viewport: size)
+            let card = OverviewPlacement.card
+            let full = expanded || reduceMotion
+            let widthScale = max(0.001, sourceFrame.width / max(1, size.width))
+            let cardScale = max(1, size.width) / card.width
+            let cropHeight = full ? size.height : sourceFrame.height / widthScale
             ZStack {
-                // Animate the cheap surface only. The board never changes size or identity.
-                RoundedRectangle(cornerRadius: visible ? 0 : 23, style: .continuous)
-                    .fill(palette.background)
-                    .scaleEffect(x: visible || reduceMotion ? 1 : sourceFrame.width / max(1, size.width),
-                                 y: visible || reduceMotion ? 1 : sourceFrame.height / max(1, size.height))
-                    .offset(x: visible || reduceMotion ? 0 : sourceFrame.midX - size.width / 2,
-                            y: visible || reduceMotion ? 0 : sourceFrame.midY - size.height / 2)
-                    .opacity(visible ? 1 : 0)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.20), value: visible)
-                if let key = preview.mounted, let node = board.nodes.first(where: { $0.id == key }) {
-                    OverviewDetail(node: node, dismiss: dismissPreview, onNewChat: onNewChat,
-                                   onOpenPersonalAgent: onOpenPersonalAgent)
-                        .id(key)
-                        .opacity(ready ? 1 : 0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: ready)
-                        .allowsHitTesting(ready)
-                        .accessibilityHidden(!ready)
+                Color.black.opacity(expanded ? 0.45 * drag.shade : 0).ignoresSafeArea()
+                ZStack {
+                    palette.background
+                    if let key = flightKey, let node = board.nodes.first(where: { $0.id == key }), !ready {
+                        overviewCard(node, open: {})
+                            .frame(width: card.width, height: card.height)
+                            .background(palette.appearance == .paper ? palette.surface : palette.userBubble)
+                            .scaleEffect(cardScale)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                            .transition(.opacity)
+                    }
+                    if let key = preview.mounted, let node = board.nodes.first(where: { $0.id == key }) {
+                        OverviewDetail(node: node, dismiss: dismissPreview, onNewChat: onNewChat,
+                                       onOpenPersonalAgent: onOpenPersonalAgent)
+                            .environment(\.overviewScrollTarget, scrollTarget)
+                            .id(key)
+                            .opacity(ready ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.14), value: ready)
+                            .allowsHitTesting(ready)
+                            .accessibilityHidden(!ready)
+                    }
+                    if active && preview.mounted != flightKey && !returning {
+                        Button(action: dismissPreview) {
+                            Image(systemName: "xmark").frame(width: 44, height: 44)
+                        }.accessibilityLabel("返回全览")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .padding(.horizontal, 10)
+                    }
                 }
-                if visible && !ready {
-                    ProgressView().tint(palette.accent)
-                    Button(action: dismissPreview) {
-                        Image(systemName: "xmark").frame(width: 44, height: 44)
-                    }.accessibilityLabel("返回全览")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .padding(.horizontal, 10)
+                .frame(width: size.width, height: size.height)
+                .mask {
+                    RoundedRectangle(cornerRadius: expanded ? 22 * (1 - drag.chrome) : 23 * cardScale, style: .continuous)
+                        .frame(height: cropHeight)
+                }
+                .scaleEffect(full ? 1 : widthScale)
+                .scaleEffect(reduceMotion ? 1 : drag.scale)
+                .offset(x: full ? (reduceMotion ? 0 : detailDrag.width) : sourceFrame.midX - size.width / 2,
+                        y: full ? (reduceMotion ? 0 : detailDrag.height) : sourceFrame.midY - size.height / 2)
+                .opacity(active && (!reduceMotion || expanded) ? 1 : 0)
+                .simultaneousGesture(returnGesture(size))
+                .onChange(of: touchingDetail) { _, touching in
+                    if !touching && !returning {
+                        draggingDetail = nil
+                        withAnimation(returnMotion) { detailDrag = .zero }
+                    }
                 }
             }
             .frame(width: size.width, height: size.height)
-            .allowsHitTesting(visible)
-        }.allowsHitTesting(preview.selected != nil)
+            .allowsHitTesting(active && !returning)
+        }
+        .allowsHitTesting(flightKey != nil)
+        .accessibilityHidden(flightKey == nil)
     }
 
     private var emptyState: some View {

@@ -108,7 +108,12 @@ final class UpstreamVoiceTests: XCTestCase {
         XCTAssertNil(review.readyText(voice))
         voice.isPolishingSpeech = false
         XCTAssertEqual(review.readyText(voice), "你是用 MCP 查的吧")
-        voice.polishedSpeechCandidate = "你是用 MCP 查的吧？"
+        voice.acceptPolish(voice.speechTranscript)
+        XCTAssertTrue(review.canTogglePolish(voice))
+        review.showOriginal = true
+        XCTAssertEqual(review.readyText(voice), voice.speechTranscript)
+        review.showOriginal = false
+        voice.acceptPolish("你是用 MCP 查的吧？")
         XCTAssertEqual(review.readyText(voice), "你是用 MCP 查的吧？")
         review.showOriginal = true
         XCTAssertEqual(review.readyText(voice), voice.speechTranscript)

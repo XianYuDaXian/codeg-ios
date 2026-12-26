@@ -1772,7 +1772,16 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     }
 }
 
+final class OverviewScrollTarget {
+    weak var scroll: UIScrollView?
+}
+
+extension EnvironmentValues {
+    @Entry var overviewScrollTarget: OverviewScrollTarget? = nil
+}
+
 private struct ChatScrollViewFinder: UIViewRepresentable {
+    @Environment(\.overviewScrollTarget) private var overviewTarget
     let controller: ChatScrollController
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
@@ -1784,6 +1793,7 @@ private struct ChatScrollViewFinder: UIViewRepresentable {
         DispatchQueue.main.async {
             if let sv = Self.findScrollView(from: uiView) {
                 controller.attach(to: sv)
+                overviewTarget?.scroll = sv
             }
         }
     }
