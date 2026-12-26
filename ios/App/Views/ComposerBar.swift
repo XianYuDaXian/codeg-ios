@@ -524,7 +524,7 @@ struct ComposerBar: View {
                 dispatchBuiltInCommandPayload(payload)
             }
         }
-        .fullScreenCover(item: $previewAttachment) { selected in
+        .photoOverlay(item: $previewAttachment) { selected in
             DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEditedAttachment)
                 .environment(\.photoOrigin, selected.origin)
         }

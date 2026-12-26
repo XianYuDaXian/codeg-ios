@@ -2313,7 +2313,7 @@ struct PlanBlock: View {
 
 extension View {
     func chatPhotoCover(_ gallery: Binding<ImageGalleryPayload?>) -> some View {
-        fullScreenCover(item: gallery) { payload in
+        photoOverlay(item: gallery) { payload in
             Group {
                 if payload.images.count == 1, let only = payload.images.first {
                     ImageAttachmentLightbox(image: only, title: payload.titles.first ?? "图片",
@@ -2564,140 +2564,130 @@ struct ImageGalleryLightbox: View {
 
     var body: some View {
         if activeImages.indices.contains(currentIndex) {
-            PhotoZoomStage(image: activeImages[currentIndex], onClose: onClose) { drag in
-                ZoomableImageScrollView(image: activeImages[currentIndex]) { offset, velocity in
-                    // A quick, nearly horizontal flick pages; diagonal or slow drags dismiss.
-                    let next = currentIndex + (offset.width < 0 ? 1 : -1)
-                    if let velocity, abs(offset.width) > 24, abs(offset.width) > 4 * abs(offset.height),
-                       abs(velocity.x) > 650, velocity.x * offset.width > 0, activeImages.indices.contains(next) {
-                        drag(.zero, .zero)
-                        currentIndex = next
-                    } else {
-                        drag(offset, velocity)
-                    }
-                }
-            } controls: { close in
-                galleryControls(close: close)
+            PhotoBrowserView(images: activeImages, currentIndex: $currentIndex, onClose: onClose) { close in
+                galleryTopBar(close: close)
+            } bottomChrome: { _ in
+                galleryBottomStrip
             }
+            .ignoresSafeArea()
             .onChange(of: currentIndex) { _, index in onPage?(index) }
+            .fullScreenCover(isPresented: $showEditor) {
+                if activeImages.indices.contains(currentIndex) {
+                    let targetIdx = currentIndex
+                    ImageAnnotationEditorSheet(
+                        sourceImage: activeImages[targetIdx],
+                        onSave: { edited in
+                            if activeImages.indices.contains(targetIdx) {
+                                activeImages[targetIdx] = edited
+                            }
+                            showEditor = false
+                            onEditImageAt?(targetIdx, edited)
+                        },
+                        onCancel: {
+                            showEditor = false
+                        }
+                    )
+                }
+            }
         }
     }
 
-    private func galleryControls(close: @escaping () -> Void) -> some View {
-        VStack {
-            HStack(spacing: 12) {
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(.white.opacity(0.16), in: Circle())
-                }
-
-                Spacer()
-
-                if activeImages.count > 1 {
-                    Text("\(min(currentIndex + 1, activeImages.count)) / \(activeImages.count)")
-                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.14), in: Capsule())
-                } else if let title = titles.first, !title.isEmpty {
-                    Text(title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                if let onDeleteImageAt, activeImages.indices.contains(currentIndex) {
-                    Button { onDeleteImageAt(currentIndex) } label: {
-                        Image(systemName: "trash").font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.white).frame(width: 40, height: 40)
-                            .background(.white.opacity(0.16), in: Circle())
-                    }
-                    .accessibilityLabel("移除当前图片")
-                    .accessibilityIdentifier("draft.deletePhoto")
-                }
-                if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
-                    Button {
-                        showEditor = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "pencil.tip.crop.circle")
-                                .font(.system(size: 14, weight: .semibold))
-                            Text("编辑")
-                                .font(.system(size: 13.5, weight: .semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(.white.opacity(0.18), in: Capsule())
-                    }
-                } else {
-                    Color.clear.frame(width: 38, height: 38)
-                }
+    private func galleryTopBar(close: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.16), in: Circle())
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
 
             Spacer()
 
             if activeImages.count > 1 {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, img in
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        currentIndex = idx
-                                    }
-                                } label: {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 48, height: 48)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.25), lineWidth: idx == currentIndex ? 2 : 0.7)
-                                        )
-                                        .opacity(idx == currentIndex ? 1.0 : 0.58)
-                                }
-                                .id(idx)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                Text("\(min(currentIndex + 1, activeImages.count)) / \(activeImages.count)")
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.white.opacity(0.14), in: Capsule())
+            } else if let title = titles.first, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if let onDeleteImageAt, activeImages.indices.contains(currentIndex) {
+                Button { onDeleteImageAt(currentIndex) } label: {
+                    Image(systemName: "trash").font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.white).frame(width: 40, height: 40)
+                        .background(.white.opacity(0.16), in: Circle())
+                }
+                .accessibilityLabel("移除当前图片")
+                .accessibilityIdentifier("draft.deletePhoto")
+            }
+            if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
+                Button {
+                    showEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil.tip.crop.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("编辑")
+                            .font(.system(size: 13.5, weight: .semibold))
                     }
-                    .background(.black.opacity(0.52))
-                    .onChange(of: currentIndex) { _, next in
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(next, anchor: .center)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(.white.opacity(0.18), in: Capsule())
+                }
+            } else {
+                Color.clear.frame(width: 38, height: 38)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var galleryBottomStrip: some View {
+        if activeImages.count > 1 {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, img in
+                            Button {
+                                currentIndex = idx
+                            } label: {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.25), lineWidth: idx == currentIndex ? 2 : 0.7)
+                                    )
+                                    .opacity(idx == currentIndex ? 1.0 : 0.58)
+                            }
+                            .id(idx)
                         }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .background(.black.opacity(0.52))
+                .onChange(of: currentIndex) { _, next in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(next, anchor: .center)
                     }
                 }
             }
         }
-        .fullScreenCover(isPresented: $showEditor) {
-            if activeImages.indices.contains(currentIndex) {
-                let targetIdx = currentIndex
-                ImageAnnotationEditorSheet(
-                    sourceImage: activeImages[targetIdx],
-                    onSave: { edited in
-                        if activeImages.indices.contains(targetIdx) {
-                            activeImages[targetIdx] = edited
-                        }
-                        showEditor = false
-                        onEditImageAt?(targetIdx, edited)
-                    },
-                    onCancel: {
-                        showEditor = false
-                    }
-                )
-            }
-        }
     }
+
 }

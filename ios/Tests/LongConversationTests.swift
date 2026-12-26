@@ -65,6 +65,35 @@ final class LongConversationTests: XCTestCase {
         XCTAssertEqual(restored.chrome, 1)
     }
 
+    func testPhotoDragAnchorKeepsFingerPinnedAndRoutesHorizontalPaging() {
+        let bounds = CGSize(width: 390, height: 844)
+        let offset = CGSize(width: 48, height: 110)
+        let drag = PhotoDrag(offset: offset, viewport: bounds)
+        let anchor = CGPoint(x: -90, y: -180)
+        let anchored = drag.anchoredTranslation(anchorOffset: anchor)
+        // After scaling around center and translating by `anchored`, the grabbed point lands at anchor + offset.
+        XCTAssertEqual(anchor.x * drag.scale + anchored.width, anchor.x + offset.width, accuracy: 0.001)
+        XCTAssertEqual(anchor.y * drag.scale + anchored.height, anchor.y + offset.height, accuracy: 0.001)
+
+        // Multi-photo galleries yield horizontal swipes to UICollectionView paging.
+        XCTAssertFalse(PhotoDrag.shouldBeginDismiss(velocity: CGPoint(x: -600, y: 80), allowsHorizontalPaging: true))
+        XCTAssertFalse(PhotoDrag.shouldBeginDismiss(velocity: CGPoint(x: 420, y: -120), allowsHorizontalPaging: true))
+        XCTAssertTrue(PhotoDrag.shouldBeginDismiss(velocity: CGPoint(x: 80, y: 420), allowsHorizontalPaging: true))
+        XCTAssertTrue(PhotoDrag.shouldBeginDismiss(velocity: CGPoint(x: -60, y: -380), allowsHorizontalPaging: true))
+
+        // Single-photo previews allow dragging in every direction.
+        XCTAssertTrue(PhotoDrag.shouldBeginDismiss(velocity: CGPoint(x: 500, y: 0), allowsHorizontalPaging: false))
+        XCTAssertFalse(PhotoDrag.shouldBeginDismiss(velocity: .zero, allowsHorizontalPaging: false))
+
+        let clamped = PhotoDrag.springVelocity(
+            from: CGPoint(x: 5000, y: -5000),
+            currentCenter: CGPoint(x: 195, y: 422),
+            targetCenter: CGPoint(x: 205, y: 432)
+        )
+        XCTAssertEqual(clamped.dx, 10, accuracy: 0.001)
+        XCTAssertEqual(clamped.dy, -10, accuracy: 0.001)
+    }
+
     func testOverviewKeyboardLiftClearsComposerOnShortScreens() {
         XCTAssertEqual(OverviewKeyboard.lift(height: 760, overlap: 300, cardHeight: 260), 150)
         XCTAssertEqual(OverviewKeyboard.lift(height: 760, overlap: 0, cardHeight: 260), 0)

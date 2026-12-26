@@ -36,6 +36,32 @@ struct PhotoDrag {
         let outward = (offset.width * velocity.x + offset.height * velocity.y) / distance
         return shouldClose || distance + max(0, outward) * 0.12 >= threshold
     }
+
+    /// Keeps the initial touch point anchored under the finger while scaling around center.
+    func anchoredTranslation(anchorOffset: CGPoint) -> CGSize {
+        let factor = 1 - scale
+        return CGSize(
+            width: offset.width + anchorOffset.x * factor,
+            height: offset.height + anchorOffset.y * factor
+        )
+    }
+
+    /// Routes horizontal swipes to native paging when multiple images are present.
+    static func shouldBeginDismiss(velocity: CGPoint, allowsHorizontalPaging: Bool) -> Bool {
+        if !allowsHorizontalPaging {
+            return hypot(velocity.x, velocity.y) > 0
+        }
+        return abs(velocity.y) > abs(velocity.x) * 0.85
+    }
+
+    /// Maps gesture release velocity into UIKit spring initial velocity without overshoot spikes.
+    static func springVelocity(from velocity: CGPoint, currentCenter: CGPoint, targetCenter: CGPoint) -> CGVector {
+        let dx = targetCenter.x - currentCenter.x
+        let dy = targetCenter.y - currentCenter.y
+        let vx = abs(dx) > 4 ? min(10, max(-10, velocity.x / dx)) : 0
+        let vy = abs(dy) > 4 ? min(10, max(-10, velocity.y / dy)) : 0
+        return CGVector(dx: vx, dy: vy)
+    }
 }
 
 // Each presentation owns its original bounds. Resigning the keyboard can move the live source.
@@ -94,13 +120,327 @@ private extension UIView {
 
 private struct PhotoMarker: UIViewRepresentable {
     let origin: PhotoOrigin
-    func makeUIView(context: Context) -> UIView { UIView() }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
     func updateUIView(_ view: UIView, context: Context) { origin.marker = view }
+}
+
+// MARK: - Non-Blocking Passthrough Overlay Window
+
+final class PhotoOverlayWindow: UIWindow {
+    var acceptsTouches = true
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard acceptsTouches else { return nil }
+        return super.hitTest(point, with: event)
+    }
+}
+
+@MainActor
+final class PhotoOverlaySession {
+    enum State {
+        case active
+        case dismissing
+        case finished
+    }
+
+    let id: AnyHashable
+    let window: PhotoOverlayWindow
+    weak var hostWindow: UIWindow?
+    private(set) var state: State = .active
+    var onDismissedExternally: (() -> Void)?
+    var onReleaseBinding: (() -> Void)?
+    private var origin: PhotoOrigin?
+
+    init(id: AnyHashable, window: PhotoOverlayWindow, hostWindow: UIWindow?) {
+        self.id = id
+        self.window = window
+        self.hostWindow = hostWindow
+    }
+
+    func attachOrigin(_ origin: PhotoOrigin?) {
+        self.origin = origin
+    }
+
+    /// Immediately passes all touches through to the underlying page while the return flight runs.
+    func beginDismissFlight() {
+        guard state == .active else { return }
+        state = .dismissing
+        releaseWindowInteraction()
+        origin?.restoreFocus()
+        PhotoOverlayManager.shared.trackReturning(self)
+        let release = onReleaseBinding
+        onReleaseBinding = nil
+        release?()
+    }
+
+    func finishDismissFlight() {
+        guard state != .finished else { return }
+        state = .finished
+        releaseWindowInteraction()
+        window.isHidden = true
+        window.rootViewController = nil
+        PhotoOverlayManager.shared.removeReturning(self)
+    }
+
+    /// Called when SwiftUI clears the selection externally (for example after deleting the active draft photo).
+    func dismissExternally(animated: Bool) {
+        guard state == .active else { return }
+        state = .dismissing
+        releaseWindowInteraction()
+        origin?.restoreFocus()
+        onReleaseBinding = nil
+        if animated {
+            PhotoOverlayManager.shared.trackReturning(self)
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                self.window.alpha = 0
+            } completion: { _ in
+                self.finishDismissFlight()
+            }
+        } else {
+            finishDismissFlight()
+        }
+    }
+
+    private func releaseWindowInteraction() {
+        window.acceptsTouches = false
+        window.isUserInteractionEnabled = false
+        window.accessibilityElementsHidden = true
+        if window.isKeyWindow {
+            hostWindow?.makeKey()
+        }
+    }
+}
+
+@MainActor
+final class PhotoOverlayManager {
+    static let shared = PhotoOverlayManager()
+    private var returning: [ObjectIdentifier: PhotoOverlaySession] = [:]
+
+    func cancelReturningFlights() {
+        let active = Array(returning.values)
+        returning.removeAll()
+        for session in active {
+            session.finishDismissFlight()
+        }
+    }
+
+    func trackReturning(_ session: PhotoOverlaySession) {
+        returning[ObjectIdentifier(session)] = session
+    }
+
+    func removeReturning(_ session: PhotoOverlaySession) {
+        returning[ObjectIdentifier(session)] = nil
+    }
+}
+
+private final class PhotoOverlayAnchorView: UIView {
+    var onWindowReady: ((UIWindow) -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let window {
+            onWindowReady?(window)
+        }
+    }
+}
+
+private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIViewRepresentable {
+    @Binding var item: Item?
+    let content: (Item) -> OverlayContent
+    let palette: CodegPalette
+    let colorScheme: ColorScheme
+    let reduceMotion: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = PhotoOverlayAnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onWindowReady = { [weak coordinator] window in
+            coordinator?.hostWindow = window
+            coordinator?.syncIfPending()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let coordinator = context.coordinator
+        if let window = uiView.window {
+            coordinator.hostWindow = window
+        }
+        coordinator.sync(
+            item: item,
+            clearBinding: {
+                if item != nil {
+                    PhotoOrigin.present { item = nil }
+                }
+            },
+            build: content,
+            palette: palette,
+            colorScheme: colorScheme,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostWindow: UIWindow?
+        private var session: PhotoOverlaySession?
+        private var pendingPresent: (() -> Void)?
+
+        func syncIfPending() {
+            guard hostWindow != nil, let pending = pendingPresent else { return }
+            pendingPresent = nil
+            pending()
+        }
+
+        func sync(
+            item: Item?,
+            clearBinding: @escaping () -> Void,
+            build: @escaping (Item) -> OverlayContent,
+            palette: CodegPalette,
+            colorScheme: ColorScheme,
+            reduceMotion: Bool
+        ) {
+            guard let item else {
+                pendingPresent = nil
+                if let current = session {
+                    session = nil
+                    if current.state == .active {
+                        current.dismissExternally(animated: true)
+                    }
+                }
+                return
+            }
+
+            let targetID = AnyHashable(item.id)
+            if let current = session, current.id == targetID, current.state == .active {
+                if let hosting = current.window.rootViewController as? UIHostingController<AnyView> {
+                    hosting.rootView = makeRootView(
+                        item: item,
+                        session: current,
+                        build: build,
+                        palette: palette,
+                        colorScheme: colorScheme,
+                        reduceMotion: reduceMotion
+                    )
+                }
+                return
+            }
+
+            let presentAction = { [weak self] in
+                self?.present(
+                    item: item,
+                    targetID: targetID,
+                    clearBinding: clearBinding,
+                    build: build,
+                    palette: palette,
+                    colorScheme: colorScheme,
+                    reduceMotion: reduceMotion
+                )
+            }
+
+            if hostWindow == nil {
+                pendingPresent = presentAction
+                return
+            }
+            pendingPresent = nil
+            presentAction()
+        }
+
+        private func present(
+            item: Item,
+            targetID: AnyHashable,
+            clearBinding: @escaping () -> Void,
+            build: (Item) -> OverlayContent,
+            palette: CodegPalette,
+            colorScheme: ColorScheme,
+            reduceMotion: Bool
+        ) {
+            guard let hostWindow, let scene = hostWindow.windowScene else { return }
+
+            if let previous = session {
+                session = nil
+                previous.finishDismissFlight()
+            }
+            PhotoOverlayManager.shared.cancelReturningFlights()
+
+            hostWindow.endEditing(true)
+
+            let overlayWindow = PhotoOverlayWindow(windowScene: scene)
+            overlayWindow.frame = hostWindow.bounds
+            overlayWindow.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 1)
+            overlayWindow.backgroundColor = .clear
+            overlayWindow.isOpaque = false
+            overlayWindow.acceptsTouches = true
+
+            let newSession = PhotoOverlaySession(id: targetID, window: overlayWindow, hostWindow: hostWindow)
+            newSession.onReleaseBinding = { [weak self, weak newSession] in
+                if let self, let newSession, self.session === newSession {
+                    self.session = nil
+                }
+                clearBinding()
+            }
+
+            let root = makeRootView(
+                item: item,
+                session: newSession,
+                build: build,
+                palette: palette,
+                colorScheme: colorScheme,
+                reduceMotion: reduceMotion
+            )
+            let hosting = UIHostingController(rootView: root)
+            hosting.view.backgroundColor = .clear
+            hosting.view.isOpaque = false
+            overlayWindow.rootViewController = hosting
+            overlayWindow.makeKeyAndVisible()
+
+            session = newSession
+        }
+
+        private func makeRootView(
+            item: Item,
+            session: PhotoOverlaySession,
+            build: (Item) -> OverlayContent,
+            palette: CodegPalette,
+            colorScheme: ColorScheme,
+            reduceMotion: Bool
+        ) -> AnyView {
+            AnyView(
+                build(item)
+                    .environment(\.photoOverlaySession, session)
+                    .environment(\.codegPalette, palette)
+                    .environment(\.colorScheme, colorScheme)
+                    .environment(\.accessibilityReduceMotion, reduceMotion)
+            )
+        }
+
+        func teardown() {
+            pendingPresent = nil
+            if let current = session {
+                session = nil
+                current.dismissExternally(animated: false)
+            }
+        }
+    }
 }
 
 extension EnvironmentValues {
     @Entry var photoOrigin: PhotoOrigin? = nil
     @Entry var photoStrip: PhotoStrip? = nil
+    @Entry var photoOverlaySession: PhotoOverlaySession? = nil
 }
 
 extension View {
@@ -111,134 +451,32 @@ extension View {
                 source.radius = radius
             }
     }
-}
 
-// Interpolate the crop window, not the bitmap's aspect ratio.
-private struct PhotoFlight: View, Animatable {
-    let image: UIImage
-    var rect: CGRect
-    var radius: CGFloat
-    typealias Pair = AnimatablePair<CGFloat, CGFloat>
-    var animatableData: AnimatablePair<AnimatablePair<Pair, Pair>, CGFloat> {
-        get { .init(.init(.init(rect.midX, rect.midY), .init(rect.width, rect.height)), radius) }
-        set {
-            let center = newValue.first.first, size = newValue.first.second
-            rect = CGRect(x: center.first - size.first / 2, y: center.second - size.second / 2,
-                          width: size.first, height: size.second)
-            radius = newValue.second
-        }
-    }
-    var body: some View {
-        Image(uiImage: image).resizable().scaledToFill()
-            .frame(width: max(1, rect.width), height: max(1, rect.height))
-            .clipShape(RoundedRectangle(cornerRadius: max(0, radius), style: .continuous))
-            .position(x: rect.midX, y: rect.midY)
+    func photoOverlay<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        @ViewBuilder content: @escaping (Item) -> Content
+    ) -> some View {
+        modifier(PhotoOverlayModifier(item: item, overlayContent: content))
     }
 }
 
-struct PhotoZoomStage<Detail: View, Controls: View>: View {
-    let image: UIImage
-    let onClose: () -> Void
-    @ViewBuilder let detail: (@escaping (CGSize, CGPoint?) -> Void) -> Detail
-    @ViewBuilder let controls: (@escaping () -> Void) -> Controls
-    @Environment(\.photoOrigin) private var origin
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var expanded = false
-    @State private var interactive = false
-    @State private var closing = false
-    @State private var zoomedFrame: CGRect?
-    @State private var translation = CGSize.zero
-    @State private var backgroundVisible = false
-    @State private var toolsVisible = false
-    @State private var landed = false
+private struct PhotoOverlayModifier<Item: Identifiable, OverlayContent: View>: ViewModifier {
+    @Binding var item: Item?
+    let overlayContent: (Item) -> OverlayContent
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        ZStack {
-            GeometryReader { geometry in
-                let screen = geometry.frame(in: .global)
-                let source = origin?.frame ?? .zero
-                let zoom = !reduced && !source.isEmpty && screen.intersects(source)
-                let target = zoomedFrame ?? PhotoGeometry.fit(image.size, in: screen)
-                let frame = expanded || !zoom ? target : source
-                let drag = PhotoDrag(offset: translation, viewport: screen.size)
-                Color.black.opacity(backgroundVisible ? drag.shade : 0)
-                detail { offset, velocity in
-                    update(offset, velocity: velocity, size: screen.size)
-                }
-                .frame(width: screen.width, height: screen.height)
-                .scaleEffect(reduced ? 1 : drag.scale)
-                .offset(reduced ? .zero : translation)
-                .opacity(interactive ? 1 : 0)
-                .allowsHitTesting(interactive && !closing)
-                if !interactive {
-                    PhotoFlight(image: image, rect: frame.offsetBy(dx: -screen.minX, dy: -screen.minY),
-                                radius: expanded ? 0 : origin?.radius ?? 0)
-                        .opacity(!landed && (zoom || expanded) ? 1 : 0)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }
-            }
-            .ignoresSafeArea()
-            GeometryReader { geometry in
-                let drag = PhotoDrag(offset: translation, viewport: geometry.size)
-                controls(close)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .opacity(toolsVisible ? drag.chrome : 0)
-                    .allowsHitTesting(interactive && translation == .zero && !closing)
-                    .accessibilityHidden(!interactive || closing)
-            }
-        }
-        .ignoresSafeArea(.keyboard)
-        .presentationBackground(.clear)
-        .interactiveDismissDisabled()
-        .onDisappear { if closing { origin?.restoreFocus() } }
-        .accessibilityAction(.escape) { close() }
-        .onAppear {
-            DispatchQueue.main.async {
-                guard !expanded, !closing else { return }
-                withAnimation(.easeOut(duration: reduced ? 0.14 : 0.28)) { backgroundVisible = true }
-                withAnimation(reduced ? .linear(duration: 0.14) : .spring(duration: 0.38, bounce: 0.08), completionCriteria: .removed) {
-                    expanded = true
-                } completion: {
-                    if !closing { interactive = true }
-                }
-                withAnimation(.easeOut(duration: 0.2).delay(reduced ? 0 : 0.18)) { toolsVisible = true }
-            }
-        }
-    }
-
-    private func update(_ offset: CGSize, velocity: CGPoint?, size: CGSize) {
-        guard interactive, !closing else { return }
-        guard let velocity else { translation = offset; return }
-        if PhotoDrag(offset: offset, viewport: size).dismiss(velocity: velocity) {
-            close()
-        } else {
-            withAnimation(reduced ? .linear(duration: 0.12) : .spring(duration: 0.34, bounce: 0.12)) {
-                translation = .zero
-            }
-        }
-    }
-
-    private func close() {
-        guard interactive, !closing else { return }
-        closing = true
-        origin?.refreshTarget?()
-        if let view = origin?.detail, view.window != nil, view.image === image {
-            zoomedFrame = view.convert(PhotoGeometry.fit(image.size, in: view.bounds), to: nil)
-        }
-        interactive = false
-        withAnimation(.easeOut(duration: 0.12)) { toolsVisible = false }
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: reduced ? 0.14 : 0.34)) { backgroundVisible = false }
-            withAnimation(reduced ? .linear(duration: 0.14) : .spring(duration: 0.30, bounce: 0.02), completionCriteria: .removed) {
-                expanded = false
-            } completion: {
-                withAnimation(.linear(duration: 0.08), completionCriteria: .removed) {
-                    landed = true
-                } completion: {
-                    PhotoOrigin.present(onClose)
-                    DispatchQueue.main.async { origin?.restoreFocus() }
-                }
-            }
-        }
+    func body(content: Content) -> some View {
+        content.background(
+            PhotoOverlayHost(
+                item: $item,
+                content: overlayContent,
+                palette: palette,
+                colorScheme: colorScheme,
+                reduceMotion: reduceMotion
+            )
+            .allowsHitTesting(false)
+        )
     }
 }

@@ -121,4 +121,16 @@ final class OverviewPresentationTests: XCTestCase {
         XCTAssertLessThan(spreadFit.zoom, OverviewPan.minZoom)
         XCTAssertEqual(OverviewPan.scale(spreadFit.zoom, 1), spreadFit.zoom, accuracy: 0.0001)
     }
+
+    func testOverviewCardAnchorShiftsBothCoordinateSpacesOnKeyboardDismiss() {
+        let anchor = OverviewCardAnchor(
+            pageFrame: CGRect(x: 27, y: 120, width: 336, height: 412),
+            globalFrame: CGRect(x: 27, y: 179, width: 336, height: 412),
+            cornerRadius: 23
+        )
+        let resting = anchor.shiftedY(150)
+        XCTAssertEqual(resting.pageFrame, CGRect(x: 27, y: 270, width: 336, height: 412))
+        XCTAssertEqual(resting.globalFrame, CGRect(x: 27, y: 329, width: 336, height: 412))
+        XCTAssertEqual(resting.cornerRadius, 23)
+    }
 }

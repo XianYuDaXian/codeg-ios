@@ -2805,7 +2805,7 @@ private struct PersonalAgentComposerBar: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             importFiles(result)
         }
-        .fullScreenCover(item: $previewAttachment) { selected in
+        .photoOverlay(item: $previewAttachment) { selected in
             DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEdited)
                 .environment(\.photoOrigin, selected.origin)
         }

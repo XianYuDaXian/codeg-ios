@@ -8,7 +8,7 @@ struct OverviewCanvas<Card: View>: View {
     @ObservedObject var board: OverviewBoard
     let nodes: [OverviewNode]
     let layoutRevision: Int
-    let openPreview: (OverviewNode, CGRect) -> Void
+    let openPreview: (OverviewNode, OverviewCardAnchor) -> Void
     let focused: String?
     @Binding var keyboardLift: CGFloat
     let close: (OverviewNode) -> Void
@@ -150,9 +150,14 @@ struct OverviewCanvas<Card: View>: View {
             .accessibilityHidden(true)
     }
 
-    private func tile(_ node: OverviewNode, frame: CGRect, origin: CGPoint) -> some View {
+    private func tile(_ node: OverviewNode, frame: CGRect, origin: CGPoint, globalOrigin: CGPoint) -> some View {
         let open: () -> Void = {
-            openPreview(node, frame.offsetBy(dx: origin.x, dy: origin.y))
+            let anchor = OverviewCardAnchor(
+                pageFrame: frame.offsetBy(dx: origin.x, dy: origin.y),
+                globalFrame: frame.offsetBy(dx: globalOrigin.x, dy: globalOrigin.y),
+                cornerRadius: 23 * (frame.width / cardSize.width)
+            )
+            openPreview(node, anchor)
         }
         return card(node, open)
         .frame(width: cardSize.width, height: cardSize.height)
@@ -196,6 +201,7 @@ struct OverviewCanvas<Card: View>: View {
             let margin = OverviewPan.overscan
             let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -margin, dy: -margin)
             let origin = geo.frame(in: .named("overview-page")).origin
+            let globalOrigin = geo.frame(in: .global).origin
             ZStack {
                 OverviewPanLayer(bucket: $scroll, pan: $pan, zoom: $zoom, pinch: $pinch) {
                     ZStack {
@@ -203,7 +209,12 @@ struct OverviewCanvas<Card: View>: View {
                         ForEach(nodes) { node in
                             if let frame = frames[node.id], !frame.isNull,
                                frame.intersects(viewport) || focused == node.id || front == node.id && dragOrigin != nil {
-                                tile(node, frame: frame, origin: CGPoint(x: origin.x, y: origin.y - lift))
+                                tile(
+                                    node,
+                                    frame: frame,
+                                    origin: CGPoint(x: origin.x, y: origin.y - lift),
+                                    globalOrigin: CGPoint(x: globalOrigin.x, y: globalOrigin.y - lift)
+                                )
                             }
                         }
                     }.frame(width: size.width, height: size.height)

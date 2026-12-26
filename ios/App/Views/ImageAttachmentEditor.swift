@@ -2,122 +2,6 @@ import CoreImage
 import SwiftUI
 import UIKit
 
-// MARK: - Native 120Hz UIScrollView Pinch-to-Zoom + Double-Tap Image Viewer
-
-struct ZoomableImageScrollView: UIViewRepresentable {
-    let image: UIImage
-    var drag: (CGSize, CGPoint?) -> Void
-    @Environment(\.photoOrigin) private var origin
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
-        scrollView.delegate = context.coordinator
-        scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 6.0
-        scrollView.bouncesZoom = true
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.backgroundColor = .clear
-        scrollView.contentInsetAdjustmentBehavior = .never
-
-        let imageView = UIImageView(image: image)
-        imageView.contentMode = .scaleAspectFit
-        imageView.isUserInteractionEnabled = true
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.addSubview(imageView)
-
-        NSLayoutConstraint.activate([
-            imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
-            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
-            imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
-            imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
-        ])
-
-        context.coordinator.imageView = imageView
-        context.coordinator.scrollView = scrollView
-
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        scrollView.addGestureRecognizer(doubleTap)
-        scrollView.alwaysBounceVertical = true
-        scrollView.alwaysBounceHorizontal = true
-        scrollView.bounces = true
-        scrollView.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.drag(_:)))
-
-        return scrollView
-    }
-
-    func updateUIView(_ uiView: UIScrollView, context: Context) {
-        context.coordinator.update = drag
-        origin?.detail = context.coordinator.imageView
-        if context.coordinator.imageView?.image !== image {
-            context.coordinator.imageView?.image = image
-            uiView.setZoomScale(1.0, animated: false)
-        }
-    }
-
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var imageView: UIImageView?
-        weak var scrollView: UIScrollView?
-        var update: ((CGSize, CGPoint?) -> Void)?
-        private var tracking = false
-        private var zoomedPan = false
-
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            if scrollView.zoomScale == 1, !scrollView.isZooming, scrollView.contentOffset != .zero {
-                scrollView.contentOffset = .zero
-            }
-        }
-
-        @objc func drag(_ pan: UIPanGestureRecognizer) {
-            guard let scrollView else { return }
-            if pan.state == .began {
-                tracking = pan.numberOfTouches == 1
-                zoomedPan = scrollView.zoomScale > 1.01
-            }
-            guard tracking else { return }
-            if pan.numberOfTouches > 1 || scrollView.isZooming || pan.state == .cancelled || pan.state == .failed {
-                tracking = false
-                update?(.zero, .zero)
-                return
-            }
-            let delta = pan.translation(in: scrollView.window)
-            let ended = pan.state == .ended
-            if ended { tracking = false }
-            if zoomedPan {
-                // Keep panning a magnified photo; a deliberate long vertical throw still exits.
-                guard ended, abs(delta.y) > scrollView.bounds.height * 0.25,
-                      abs(delta.y) > abs(delta.x) * 2 else { return }
-            }
-            update?(CGSize(width: delta.x, height: delta.y), ended ? pan.velocity(in: scrollView.window) : nil)
-        }
-
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
-        }
-
-        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let scrollView, let imageView else { return }
-            if scrollView.zoomScale > 1.05 {
-                scrollView.setZoomScale(1.0, animated: true)
-            } else {
-                let point = gesture.location(in: imageView)
-                let targetScale: CGFloat = 2.8
-                let w = scrollView.bounds.width / targetScale
-                let h = scrollView.bounds.height / targetScale
-                let rect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
-                scrollView.zoom(to: rect, animated: true)
-            }
-        }
-    }
-}
-
 // MARK: - Fullscreen Image Lightbox (Zoom + Optional Temp Editor Entry)
 
 struct ImageAttachmentLightbox: View {
@@ -128,6 +12,7 @@ struct ImageAttachmentLightbox: View {
 
     @State private var showEditor = false
     @State private var activeImage: UIImage
+    @State private var currentIndex = 0
 
     init(image: UIImage, title: String, onEditImage: ((UIImage) -> Void)? = nil, onClose: @escaping () -> Void) {
         self.image = image
@@ -138,55 +23,53 @@ struct ImageAttachmentLightbox: View {
     }
 
     var body: some View {
-        PhotoZoomStage(image: activeImage, onClose: onClose) { drag in
-            ZoomableImageScrollView(image: activeImage, drag: drag)
-        } controls: { close in
-            VStack {
-                HStack(spacing: 12) {
-                    Button(action: close) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(.white.opacity(0.16), in: Circle())
-                    }
-
-                    Text(title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer()
-
-                    if onEditImage != nil {
-                        Button {
-                            showEditor = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "pencil.tip.crop.circle")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("编辑")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
-                        }
-                    }
+        PhotoBrowserView(images: [activeImage], currentIndex: $currentIndex, onClose: onClose) { close in
+            HStack(spacing: 12) {
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(.white.opacity(0.16), in: Circle())
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
+
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
                 Spacer()
 
-                Text("双指捏合或双击缩放 · 上下拖动退出")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.5))
-                    .padding(.bottom, 16)
+                if onEditImage != nil {
+                    Button {
+                        showEditor = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "pencil.tip.crop.circle")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("编辑")
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(Color(red: 0.88, green: 0.48, blue: 0.32), in: Capsule())
+                    }
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+        } bottomChrome: { _ in
+            Text("双指捏合或双击缩放 · 上下拖动退出")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
         }
+        .ignoresSafeArea()
         .fullScreenCover(isPresented: $showEditor) {
             ImageAnnotationEditorSheet(
                 sourceImage: activeImage,
@@ -696,7 +579,7 @@ struct PreviewablePhoto<Thumbnail: View>: View {
             .photoSource(origin, radius: radius, fit: fitted ? image.size : nil)
             .buttonStyle(.plain)
             .accessibilityLabel("预览图片 \(title)")
-            .fullScreenCover(item: $selection) { captured in
+            .photoOverlay(item: $selection) { captured in
                 ImageAttachmentLightbox(image: image, title: title, onClose: { selection = nil })
                     .environment(\.photoOrigin, captured)
             }
@@ -768,8 +651,17 @@ struct DraftPhotoButton<Label: View>: View {
                 guard let strip, let captured else { return }
                 strip.scroll?(key)
                 captured.refreshTarget = { [weak captured, weak strip] in
-                    guard let source = strip?.sources[key], let captured else { return }
-                    captured.frame.origin.x = source.frame.minX
+                    guard let source = strip?.sources[key], let captured, !source.frame.isEmpty else { return }
+                    if captured.responder == nil {
+                        captured.frame = source.frame
+                    } else {
+                        captured.frame = CGRect(
+                            x: source.frame.minX,
+                            y: captured.frame.minY,
+                            width: source.frame.width,
+                            height: source.frame.height
+                        )
+                    }
                     captured.radius = source.radius
                 }
             }
@@ -787,30 +679,51 @@ struct DraftPhotoPreview: View {
     @Binding var selection: DraftPhotoSelection?
     let edit: (PromptAttachment, UIImage) -> Void
     // Freeze the page-to-ID mapping while uploads finish or the draft changes.
-    @State private var pages: [(item: PromptAttachment, image: UIImage)] = []
+    @State private var pages: [(item: PromptAttachment, image: UIImage)]
+
+    init(
+        items: Binding<[PromptAttachment]>,
+        selection: Binding<DraftPhotoSelection?>,
+        edit: @escaping (PromptAttachment, UIImage) -> Void
+    ) {
+        self._items = items
+        self._selection = selection
+        self.edit = edit
+        let built = items.wrappedValue.compactMap { item -> (item: PromptAttachment, image: UIImage)? in
+            guard item.isImage, let data = item.previewData, let image = UIImage(data: data) else { return nil }
+            return (item, image)
+        }
+        self._pages = State(initialValue: built)
+    }
 
     var body: some View {
         Group {
-            if !pages.isEmpty {
-                ImageGalleryLightbox(images: pages.map(\.image), titles: pages.map(\.item.name),
-                    initialIndex: pages.firstIndex { $0.item.id == selection?.id } ?? 0,
-                    onPage: { index in selection?.origin.selectPage?(pages[index].item.id) },
-                    onEditImageAt: { index, image in edit(pages[index].item, image) },
+            if !pages.isEmpty, let initial = pages.firstIndex(where: { $0.item.id == selection?.id }) {
+                ImageGalleryLightbox(
+                    images: pages.map(\.image),
+                    titles: pages.map(\.item.name),
+                    initialIndex: initial,
+                    onPage: { index in
+                        guard pages.indices.contains(index) else { return }
+                        selection?.origin.selectPage?(pages[index].item.id)
+                    },
+                    onEditImageAt: { index, image in
+                        guard pages.indices.contains(index) else { return }
+                        edit(pages[index].item, image)
+                    },
                     onDeleteImageAt: { index in
+                        guard pages.indices.contains(index) else { return }
                         let id = pages[index].item.id
                         items.removeAll { $0.id == id }
                         PhotoOrigin.present { selection = nil }
-                    }, onClose: { selection = nil })
+                    },
+                    onClose: { selection = nil }
+                )
             } else {
                 Color.clear.ignoresSafeArea().onAppear {
-                    pages = items.compactMap { item in
-                        guard item.isImage, let data = item.previewData, let image = UIImage(data: data) else { return nil }
-                        return (item, image)
-                    }
-                    if !pages.contains(where: { $0.item.id == selection?.id }) { PhotoOrigin.present { selection = nil } }
+                    PhotoOrigin.present { selection = nil }
                 }
             }
         }
-        .presentationBackground(.clear)
     }
 }
