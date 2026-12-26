@@ -201,6 +201,20 @@ final class CodegProtocolTests: XCTestCase {
         XCTAssertEqual(blocks[2]["uri"] as? String, "file:///tmp/report.pdf")
     }
 
+    @MainActor
+    func testLargeSnapshotLimitAppliesToInitialConnectionAndReconnect() throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(CodegEventSocket.eventsURL(baseURL: "https://example.invalid"))
+        for _ in 0..<2 {
+            let task = CodegEventSocket.eventTask(session: session, request: URLRequest(url: url))
+            XCTAssertEqual(task.state, .suspended)
+            XCTAssertGreaterThanOrEqual(task.maximumMessageSize, 8_836_283)
+            XCTAssertEqual(task.maximumMessageSize, 64 * 1024 * 1024)
+            task.cancel()
+        }
+    }
+
     func testEventSocketProtocols() {
         XCTAssertEqual(
             CodegEventSocket.protocols(token: "secret/token+value"),

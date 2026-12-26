@@ -31,7 +31,8 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     private var generation = 0
     private var reconnectToken = UUID()
     private var budget = ChatRetryBudget()
-    private var handshakeTimeout: Task<Void, Never>?
+    private var connectionDeadline: Task<Void, Never>?
+    private var awaitingSubscription = false
     private var heartbeatTask: Task<Void, Never>?
     private var lastReceivedAt = Date()
     var limitRetries = false
@@ -83,6 +84,12 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     }
 
     func attach(subscriptionId: String, connectionId: String, sinceSeq: Int?) {
+        guard state == .open else { return }
+        // A replay or snapshot may take much longer than the WebSocket handshake.
+        awaitingSubscription = true
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        armDeadline(seconds: 90)
         var payload: [String: Any] = [
             "action": "attach",
             "subscription_id": subscriptionId,
@@ -135,6 +142,24 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    static func eventTask(session: URLSession, request: URLRequest) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        // One attach snapshot is one message, including long tool outputs.
+        task.maximumMessageSize = 64 * 1024 * 1024
+        return task
+    }
+
+    private func armDeadline(seconds: Int) {
+        connectionDeadline?.cancel()
+        let ticket = generation
+        connectionDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard !Task.isCancelled, let self, self.generation == ticket else { return }
+            ClientLog.shared.record("socket", self.awaitingSubscription ? "snapshot timeout" : "handshake timeout")
+            self.handleDrop()
+        }
+    }
+
     private func openSocket() {
         tearDown()
         guard let url = Self.eventsURL(baseURL: baseURL) else {
@@ -152,16 +177,11 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let task = session.webSocketTask(with: request)
-        task.maximumMessageSize = 8_000_000
+        let task = Self.eventTask(session: session, request: request)
         self.session = session
         self.task = task
         task.resume()
-        handshakeTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard !Task.isCancelled, let self, self.generation == ticket else { return }
-            self.handleDrop()
-        }
+        armDeadline(seconds: 12)
         readTask = Task { [weak self] in
             await self?.readLoop(ticket)
         }
@@ -177,6 +197,8 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
                 deliver(message)
             } catch {
                 guard generation == ticket else { return }
+                let failure = error as NSError
+                ClientLog.shared.record("socket", "receive failed domain=\(failure.domain) code=\(failure.code) limit=\(task.maximumMessageSize)")
                 handleDrop()
                 return
             }
@@ -211,9 +233,11 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
     private func markOpen() {
         guard wanted, state != .open else { return }
         lastReceivedAt = Date()
-        if !limitRetries { confirmSubscription() }
+        connectionDeadline?.cancel()
+        connectionDeadline = nil
+        if !limitRetries { budget = ChatRetryBudget() }
         setState(.open)
-        startHeartbeatIfEnabled()
+        if !awaitingSubscription { startHeartbeatIfEnabled() }
     }
 
     private func startHeartbeatIfEnabled() {
@@ -242,7 +266,13 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     func confirmSubscription() {
         budget = ChatRetryBudget()
-        handshakeTimeout?.cancel()
+        connectionDeadline?.cancel()
+        connectionDeadline = nil
+        if awaitingSubscription {
+            awaitingSubscription = false
+            lastReceivedAt = Date()
+            startHeartbeatIfEnabled()
+        }
     }
 
     private func handleDrop() {
@@ -273,8 +303,9 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func tearDown() {
         generation += 1
-        handshakeTimeout?.cancel()
-        handshakeTimeout = nil
+        awaitingSubscription = false
+        connectionDeadline?.cancel()
+        connectionDeadline = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         readTask?.cancel()

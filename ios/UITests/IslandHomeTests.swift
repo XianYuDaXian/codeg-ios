@@ -38,9 +38,9 @@ final class IslandHomeTests: XCTestCase {
             app.activate()
             return XCTFail("Compact activity did not open Codeg: \(app.debugDescription.prefix(5000))")
         }
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        guard stop.waitForExistence(timeout: 15) else { return XCTFail(app.debugDescription) }
         let background = app.descendants(matching: .any).matching(identifier: "lab.backgroundFrame").firstMatch
-        guard background.waitForExistence(timeout: 4) else { return XCTFail(app.debugDescription) }
+        guard background.waitForExistence(timeout: 15) else { return XCTFail(app.debugDescription) }
         let label = background.label
         print("Background ActivityKit readback: \(label)")
         XCTAssertTrue((4...9).contains { label.hasPrefix("1.\($0)") }, app.debugDescription)

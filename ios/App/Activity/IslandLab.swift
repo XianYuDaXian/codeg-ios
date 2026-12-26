@@ -193,6 +193,10 @@ final class IslandLab: ObservableObject {
                 try? await Task.sleep(for: .seconds(step.seconds))
             }
             guard !Task.isCancelled else { return }
+            #if DEBUG && targetEnvironment(simulator)
+            // Keep the final frame alive until XCTest returns from SpringBoard and taps Stop.
+            if ProcessInfo.processInfo.arguments.contains("-testIslandLab") { return }
+            #endif
             if self.watcher == nil { self.stop("本轮测试结束") }
             else { self.status = "第 \(version) 版已结束，等待文件变化" }
         }
