@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 struct CodegAPIError: Error, LocalizedError, Equatable {
     let code: String?
@@ -10,6 +11,7 @@ struct CodegAPIError: Error, LocalizedError, Equatable {
 
 @MainActor
 final class CodegClient {
+    lazy var assistantWebStore = WKWebsiteDataStore.nonPersistent()
     let baseURL: String
     let token: String
     private let session: URLSession

@@ -8,6 +8,7 @@ final class OverviewNode: ObservableObject, Identifiable {
     @Published var item: LiveActivitySnapshot
     @Published var outgoing: String?
     @Published var agent: SubagentItem?
+    @Published var assistant: PersonalAgentRosterEntry?
     weak var session: ChatSession?
     var nativeProvider: String?
     var parent: String?
@@ -41,6 +42,14 @@ final class OverviewBoard: ObservableObject {
     var zoom: CGFloat = 1
     var drafts: [String: String] = [:]
 
+    func insertAssistant(_ node: OverviewNode) { nodes.append(node) }
+
+    func removeAssistant(_ node: OverviewNode) {
+        nodes.removeAll { $0.id == node.id }
+        placements[node.id] = nil
+        for child in nodes where child.parent == node.id { child.parent = nil }
+    }
+
     func close(_ node: OverviewNode) {
         if active.contains(node.id) || node.agent != nil { hidden.insert(node.id) }
         nodes.removeAll { $0.id == node.id }
@@ -59,7 +68,7 @@ final class OverviewBoard: ObservableObject {
     }
 
     func finish(_ item: LiveActivitySnapshot) {
-        guard let node = nodes.first(where: { $0.id == item.key }) else { return }
+        guard !item.sessionId.hasPrefix("pa:"), let node = nodes.first(where: { $0.id == item.key }) else { return }
         if let chat = node.session {
             node.capture(chat)
             updateAgents(chat.subagents, tasks: chat.asyncTasks, parent: node, chat: chat)
@@ -70,7 +79,18 @@ final class OverviewBoard: ObservableObject {
     }
 
     func sync(_ items: [LiveActivitySnapshot], model: AppModel) {
-        sync(items, parentID: model.liveParentConversationId(for:), session: model.liveChatSession(for:))
+        sync(items.filter { !$0.sessionId.hasPrefix("pa:") }, parentID: model.liveParentConversationId(for:), session: model.liveChatSession(for:))
+        if visible {
+            model.syncOverviewAssistants()
+            for parent in nodes where parent.item.serverId != model.activeServerId {
+                guard let bot = parent.assistant else { continue }
+                for work in bot.currentWork {
+                    if let id = work.conversationId, let child = nodes.first(where: { $0.item.serverId == parent.item.serverId && $0.item.conversationId == id }) {
+                        link(child, to: parent.id)
+                    }
+                }
+            }
+        }
     }
 
     func sync(_ items: [LiveActivitySnapshot], parentID: (LiveActivitySnapshot) -> Int?,
@@ -118,7 +138,7 @@ final class OverviewBoard: ObservableObject {
                     self?.updateAgents(agents, tasks: tasks, parent: node, chat: chat)
                 }.store(in: &node.subscriptions)
         }
-        let real = nodes.filter { $0.agent == nil }
+        let real = nodes.filter { $0.agent == nil && $0.assistant == nil }
         let byKey = Dictionary(uniqueKeysWithValues: real.map { ($0.id, $0) })
         for group in LiveOverviewGrouping.build(items: real.map(\.item), parentLookup: parentID) {
             for child in group.children {

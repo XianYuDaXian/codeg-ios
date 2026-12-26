@@ -569,7 +569,7 @@ struct MarkdownText: View {
                             streamingMarkdownBlocks(md)
                         }
                     case .spec(let spec):
-                        JsonRenderSpecView(specText: spec)
+                        JsonRenderSpecView(specText: spec, streaming: isStreaming)
                     case .pendingSpec:
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.mini).tint(palette.accent)
@@ -618,7 +618,7 @@ struct MarkdownText: View {
                     case .markdown(_, let md):
                         sections(md)
                     case .spec(_, let spec):
-                        JsonRenderSpecView(specText: spec)
+                        JsonRenderSpecView(specText: spec, streaming: isStreaming)
                     }
                 }
             }

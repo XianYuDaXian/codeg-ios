@@ -450,11 +450,14 @@ final class PersonalAgentSession: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.stopped else { return }
-                let intervalNs: UInt64 = self.isTurnActive ? 1_800_000_000 : 8_000_000_000
+                let intervalNs: UInt64 = self.isTurnActive || (self.snapshot?.status.dispatchRunning ?? 0) > 0 ? 1_800_000_000 : 8_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled, !self.stopped else { return }
                 await self.refreshSnapshotOnly()
                 await self.syncTimelineChanges()
+                if self.dispatchesById.values.contains(where: \.activeWork) {
+                    await self.refreshDispatchesForRows()
+                }
                 if self.isTurnActive {
                     await self.refreshTurnSteps()
                 }
@@ -726,6 +729,8 @@ struct PersonalAgentView: View {
     @State private var session: PersonalAgentSession?
     @State private var auxController = PAAuxController()
     @State private var showSearch = false
+    @State private var showRoster = false
+    @State private var workspace: AssistantPage?
     @State private var scrollTargetRowId: Int?
     @State private var replyToRow: PATimelineRow?
     @State private var selectingTextItem: ShareTextItem?
@@ -783,6 +788,16 @@ struct PersonalAgentView: View {
         .onDisappear {
             auxController.close()
             session?.stop()
+        }
+        .sheet(item: $workspace, onDismiss: {
+            Task {
+                await model.refreshPersonalBots()
+                if let botId, !model.personalBots.contains(where: { $0.id == botId }) { onSwitchBot(nil); return }
+                await session?.refreshSnapshotOnly()
+                await session?.syncTimelineChanges()
+            }
+        }) { page in
+            AssistantWorkspace(page: page, bot: botId).presentationDetents([.large])
         }
         .sheet(isPresented: $showSearch) {
             if let session {
@@ -854,34 +869,11 @@ struct PersonalAgentView: View {
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel("打开侧栏")
 
-            Menu {
-                ForEach(model.personalBots.filter { !$0.hidden || $0.apiBotId == botId }) { bot in
-                    Button {
-                        onSwitchBot(bot.apiBotId)
-                    } label: {
-                        HStack {
-                            Text(bot.isPrimary ? "\(bot.displayName) ★" : bot.displayName)
-                            if bot.apiBotId == botId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button {
-                    onCreateBot()
-                } label: {
-                    Label("新建个人助手", systemImage: "plus")
-                }
-            } label: {
+            Button { showRoster = true } label: {
                 HStack(spacing: 7) {
-                    PersonalAgentAvatarView(
-                        avatar: session?.snapshot?.agent?.avatar ?? currentBotEntry?.avatar ?? PABotAvatar(),
-                        name: session?.displayName ?? currentBotEntry?.displayName ?? "个人助手",
-                        isPrimary: session?.isPrimary ?? (botId == nil),
-                        size: 24,
-                        isWorking: session?.isTurnActive == true
-                    )
+                    AssistantFace(avatar: currentBotEntry?.avatar ?? session?.snapshot?.agent?.avatar ?? PABotAvatar(),
+                                  name: currentBotEntry?.displayName ?? "个人助手", star: botId == nil,
+                                  size: 24, live: currentBotEntry?.live, working: session?.isTurnActive == true)
                     Text(session?.displayName ?? currentBotEntry?.displayName ?? "个人助手")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(palette.text)
@@ -896,8 +888,37 @@ struct PersonalAgentView: View {
                 .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
             }
 
+            .buttonStyle(.plain)
+            .popover(isPresented: $showRoster) {
+                VStack(spacing: 10) {
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 12) {
+                            ForEach(model.personalBots.filter { !$0.hidden && !$0.roster.hidden || $0.apiBotId == botId }) { bot in
+                                Button {
+                                    showRoster = false
+                                    onSwitchBot(bot.apiBotId)
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        AssistantFace(avatar: bot.avatar, name: bot.displayName, star: bot.isPrimary,
+                                                      size: 54, live: bot.live)
+                                        Text(bot.displayName).font(CodegTheme.caption).lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                    .background(bot.apiBotId == botId ? palette.surface : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 14))
+                                }.buttonStyle(CodegButtonStyle())
+                            }
+                        }.padding(.top, 12)
+                    }.frame(height: CGFloat(min(3, max(1, (model.personalBots.count + 2) / 3))) * 115)
+                    Divider()
+                    Button("新建助手", systemImage: "plus") { showRoster = false; onCreateBot() }
+                    Button("管理所有助手", systemImage: "person.2") { showRoster = false; workspace = .roster }
+                }.padding(14).frame(width: 304).foregroundStyle(palette.text)
+                .presentationCompactAdaptation(.popover)
+            }
+
             if let session {
-                PATopStatusLabel(session: session)
+                PATopStatusLabel(session: session).lineLimit(1).layoutPriority(-1)
             }
 
             Spacer(minLength: 4)
@@ -914,6 +935,8 @@ struct PersonalAgentView: View {
                 }
                 .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("搜索助手记录")
+
+                AssistantMenu(page: $workspace).foregroundStyle(palette.text)
 
                 Button {
                     auxController.open(tab: .activity)
@@ -1001,6 +1024,7 @@ private struct PersonalAgentContent: View {
     var onShareText: (String) -> Void
     var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
+    @StateObject private var noLiveWork = LiveBlocksStore()
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
 
@@ -1338,10 +1362,10 @@ private struct PersonalAgentContent: View {
                                         }
                                     )
                                     .id(groupRows.first?.id ?? 0)
-                                case .replySegment(_, let replyRow, let segText, let isConclusion, let isStreaming):
+                                case .replySegment(let key, let replyRow, let segText, let isConclusion, let isStreaming):
                                     PATimelineRowView(
                                         row: replyRow,
-                                        quotedRow: nil,
+                                        quotedRow: key.hasSuffix("-0") ? replyRow.replyTo.flatMap { rowsById[$0] } : nil,
                                         liveOverrideText: segText,
                                         forceOverrideBody: true,
                                         showReplyActions: isConclusion,
@@ -1502,6 +1526,7 @@ private struct PersonalAgentContent: View {
                     )
                 }
 
+                activeWorkLine
                 PersonalAgentComposerBar(
                     session: session,
                     voiceUI: voiceUI,
@@ -1512,6 +1537,18 @@ private struct PersonalAgentContent: View {
             .padding(.top, 6)
             .padding(.bottom, 8)
             .background(palette.background.ignoresSafeArea(edges: .bottom))
+        }
+    }
+
+    @ViewBuilder private var activeWorkLine: some View {
+        let roster = model.personalBots.first { $0.apiBotId == session.botId }
+        let jobs = session.dispatchesById.values.filter { $0.activeWork && completedDispatchStates[$0.id] == nil }
+        let current = roster?.currentWork.first(where: { completedDispatchStates[$0.id] == nil }) ?? jobs.max(by: { $0.id < $1.id })
+        if let job = current, let id = job.conversationId ?? dispatchConversationIds[job.id] {
+            AssistantWorkLine(job: job, fallback: roster?.latestAction ?? "运行中",
+                              live: model.sidebarSession(id)?.liveStore ?? noLiveWork) {
+                onOpenConversation(id, job.title, job.agentType)
+            }
         }
     }
 
@@ -1535,12 +1572,8 @@ private struct PersonalAgentContent: View {
 
     private var emptyPersonalAgentState: some View {
         VStack(spacing: 14) {
-            PersonalAgentAvatarView(
-                avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(),
-                name: session.displayName,
-                isPrimary: session.isPrimary,
-                size: 62
-            )
+            AssistantFace(avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(), name: session.displayName,
+                          star: session.isPrimary, size: 62, live: model.personalBots.first { $0.apiBotId == session.botId }?.live)
             Text(session.displayName)
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(palette.text)
@@ -1637,13 +1670,7 @@ private struct PAStatusLineBar: View {
                     }
                 } label: {
                     HStack(spacing: 7) {
-                        PersonalAgentAvatarView(
-                            avatar: avatar,
-                            name: name,
-                            isPrimary: false,
-                            size: 18,
-                            isWorking: isTurnActive
-                        )
+                        AssistantFace(avatar: avatar, name: name, star: false, size: 18, live: nil, working: isTurnActive)
 
                         Image(systemName: PAStepFormatter.iconName(for: isTurnActive ? activityKind : steps.last?.kind))
                             .font(.system(size: 11.5, weight: .medium))
@@ -1972,6 +1999,7 @@ private struct PATimelineRowView: View {
     @State private var copied = false
     @State private var noticeExpanded = false
     @State private var handoffExpanded = false
+    @State private var showQuote = false
 
     /// Port of Web `turn-texts.ts`: combines ALL intermediate `data.texts` runs in order with the final `row.body`
     /// so every progress update the assistant spoke during the turn stays visible (not just the final paragraph).
@@ -2485,18 +2513,32 @@ private struct PATimelineRowView: View {
     }
 
     private func quoteHeaderPreview(_ target: PATimelineRow) -> some View {
-        HStack(spacing: 6) {
-            Capsule()
-                .fill(palette.accent)
-                .frame(width: 2.5, height: 14)
-            Text(CodegPlainText.cleanSummary(target.body, maxChars: 60))
-                .font(CodegTheme.micro)
-                .foregroundStyle(palette.textTertiary)
-                .lineLimit(1)
+        let dispatch = target.dispatchId ?? target.data?["dispatch_id"]?.intValue
+        let work = dispatch.flatMap { dispatchesById[$0] }
+        let title = target.kind == "owner" ? "我" : (target.kind == "result" ? "工作汇报" : "引用消息")
+        let excerpt = work?.title ?? target.data?["title"]?.stringValue ?? target.body
+        return Button { showQuote = true } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "quote.opening").foregroundStyle(palette.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(CodegTheme.micro.weight(.semibold)).foregroundStyle(palette.accent)
+                    Text(verbatim: CodegPlainText.cleanSummary(excerpt, maxChars: 180))
+                        .font(CodegTheme.caption).foregroundStyle(palette.textSecondary).lineLimit(3)
+                }
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(palette.textTertiary)
+            }.padding(10).background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain)
+        .sheet(isPresented: $showQuote) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let work { Text(work.title).font(.headline) }
+                        MarkdownText(target.body).textSelection(.enabled)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { showQuote = false } }
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(palette.surface, in: Capsule())
     }
 
     private func shortTime(_ iso: String) -> String? {
@@ -3192,6 +3234,8 @@ struct PersonalAgentSessionPreviewSheet: View {
     let initialAgentType: String?
     var onEnterConversation: (Int) -> Void
 
+    @State private var observed: ChatSession?
+    @StateObject private var emptyLive = LiveBlocksStore()
     @State private var detail: DbConversationDetail?
     @State private var loading = true
     @State private var error: String?
@@ -3239,71 +3283,11 @@ struct PersonalAgentSessionPreviewSheet: View {
                     .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    let turns = detail?.turns ?? []
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 16) {
-                                // Session summary strip
-                                HStack(spacing: 8) {
-                                    if let agentLabel {
-                                        Text(agentLabel)
-                                            .font(CodegTheme.micro.weight(.semibold))
-                                            .foregroundStyle(palette.accent)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(palette.accentSoft, in: Capsule())
-                                    }
-                                    if let modelName = detail?.summary.model, !modelName.isEmpty {
-                                        Text(modelName)
-                                            .font(CodegTheme.micro)
-                                            .foregroundStyle(palette.textSecondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if detail?.summary.status == "in_progress" {
-                                        HStack(spacing: 5) {
-                                            ProgressView().controlSize(.mini).tint(palette.accent)
-                                            Text("运行中")
-                                                .font(CodegTheme.micro.weight(.semibold))
-                                                .foregroundStyle(palette.accent)
-                                        }
-                                    } else {
-                                        Text("#\(conversationId)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(palette.textTertiary)
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
-
-                                if turns.isEmpty {
-                                    Text("该会话暂无消息记录")
-                                        .font(CodegTheme.secondary)
-                                        .foregroundStyle(palette.textTertiary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 40)
-                                } else {
-                                    ForEach(turns) { turn in
-                                        TurnView(turn: turn)
-                                            .id(turn.id)
-                                    }
-                                }
-
-                                Color.clear.frame(height: 1).id("preview-bottom")
-                            }
-                            .padding(14)
-                        }
-                        .refreshable {
-                            await loadDetail()
-                        }
-                        .onChange(of: turns.count) { oldCount, newCount in
-                            if oldCount == 0 && newCount > 0 {
-                                proxy.scrollTo("preview-bottom", anchor: .bottom)
-                            }
-                        }
-                    }
+                    let start = observed?.turnStartedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                    ExecutionTimeline(turns: detail?.turns ?? [],
+                                      running: detail?.summary.status == "in_progress" || observed?.isPrompting == true,
+                                      started: start ?? detail?.turns.last(where: { $0.role == "user" }).flatMap { ChineseTime.parseDate($0.timestamp) },
+                                      live: observed?.liveStore ?? emptyLive)
                     .environment(\.messageActions, MessageInteractionActions(
                         onQuote: nil,
                         onAsk: nil,
@@ -3314,7 +3298,7 @@ struct PersonalAgentSessionPreviewSheet: View {
                 }
             }
             .background(palette.background.ignoresSafeArea())
-            .navigationTitle(displayTitle)
+            .navigationTitle(agentLabel ?? displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -3326,7 +3310,7 @@ struct PersonalAgentSessionPreviewSheet: View {
                         onEnterConversation(conversationId)
                     } label: {
                         HStack(spacing: 4) {
-                            Text("进入子会话")
+                            Text("打开会话")
                                 .font(.system(size: 14, weight: .semibold))
                             Image(systemName: "arrow.up.right.square")
                                 .font(.system(size: 13, weight: .semibold))
@@ -3341,7 +3325,7 @@ struct PersonalAgentSessionPreviewSheet: View {
         .task {
             await loadDetail()
             while !Task.isCancelled {
-                guard detail?.summary.status == "in_progress" else { break }
+                guard detail?.summary.status == "in_progress" || observed?.isPrompting == true else { break }
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 if Task.isCancelled { break }
                 await loadDetail()
@@ -3364,6 +3348,8 @@ struct PersonalAgentSessionPreviewSheet: View {
         defer { loading = false }
         do {
             let loaded = try await client.getFolderConversation(conversationId: conversationId, tailTurns: 60)
+            guard !Task.isCancelled, model.apiClient === client else { return }
+            observed = model.sidebarSession(conversationId)
             detail = loaded
         } catch let api as CodegAPIError {
             error = api.message

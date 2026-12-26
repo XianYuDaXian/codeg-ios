@@ -388,13 +388,9 @@ private struct PersonalAgentAuxPanelView: View {
             }
 
             VStack(spacing: 8) {
-                PersonalAgentAvatarView(
-                    avatar: session.snapshot?.agent?.avatar ?? botEntry?.avatar ?? PABotAvatar(),
-                    name: session.displayName,
-                    isPrimary: session.isPrimary,
-                    size: 56,
-                    isWorking: session.isTurnActive
-                )
+                AssistantFace(avatar: botEntry?.avatar ?? session.snapshot?.agent?.avatar ?? PABotAvatar(),
+                              name: session.displayName, star: session.isPrimary, size: 56,
+                              live: botEntry?.live, working: session.isTurnActive)
                 Button {
                     renameDraft = session.displayName
                     showRenameAlert = true

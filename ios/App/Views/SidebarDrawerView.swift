@@ -666,13 +666,8 @@ struct SidebarDrawerView: View {
             onSelectPersonalBot(bot)
         } label: {
             HStack(spacing: 10) {
-                PersonalAgentAvatarView(
-                    avatar: bot.avatar,
-                    name: bot.displayName,
-                    isPrimary: bot.isPrimary,
-                    size: 36,
-                    isWorking: isWorking
-                )
+                AssistantFace(avatar: bot.avatar, name: bot.displayName, star: bot.isPrimary,
+                              size: 36, live: bot.live, working: isWorking)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {

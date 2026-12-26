@@ -361,6 +361,7 @@ struct PreparedAssistant {
 }
 
 struct TurnView: View {
+    @Environment(\.executionPreview) private var executionPreview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.messageActions) private var messageActions
@@ -488,7 +489,7 @@ struct TurnView: View {
                 if let status = section.status { CompactionDivider(status: status) }
             }
             let changedFiles = content.changedFiles
-            if !changedFiles.isEmpty {
+            if !executionPreview && !changedFiles.isEmpty {
                 TurnChangedFilesCard(files: changedFiles)
             }
             if !messageChecks.isEmpty {
@@ -496,7 +497,7 @@ struct TurnView: View {
                     messageActions.onOpenCheckDetail?(check, checkTargetText, previousUserText)
                 }
             }
-            if hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
+            if !executionPreview && hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
                 assistantFooterRow(showDurationInFooter: totalStepGroups != 1)
             }
         }
@@ -1149,6 +1150,7 @@ private struct StepCollapseRailButtonStyle: ButtonStyle {
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
 /// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
+    @Environment(\.executionPreview) private var executionPreview
     static func headerScrollId(for groupId: String) -> String {
         "steps-header-\(groupId)"
     }
@@ -1210,15 +1212,27 @@ struct TurnStepsCollapseGroup: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            collapsedRow
-                .id(headerScrollId)
-                .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
-            if expanded {
-                expandedSteps
+        if executionPreview {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(steps) { piece in
+                    if case .toolGroup(let tools) = piece.body {
+                        ForEach(tools) { tool in ActivityToolRow(tool: tool) }
+                    } else { stepPieceView(piece) }
+                }
             }
+            .padding(.leading, 28)
+            .background(alignment: .leading) { Rectangle().fill(palette.border).frame(width: 1).padding(.leading, 10) }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                collapsedRow
+                    .id(headerScrollId)
+                    .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
+                if expanded {
+                    expandedSteps
+                }
+            }
+            .animation(nil, value: expanded)
         }
-        .animation(nil, value: expanded)
     }
 
     private var collapsedRow: some View {

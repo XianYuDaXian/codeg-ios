@@ -210,7 +210,9 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var agents: [AcpAgentInfo] = []
     @Published private(set) var assistants: [AssistantInfo] = []
-    @Published private(set) var personalBots: [PersonalAgentRosterEntry] = []
+    @Published private(set) var personalBots: [PersonalAgentRosterEntry] = [] {
+        didSet { if overviewBoard.visible { syncOverviewAssistants() } }
+    }
     @Published private(set) var conversationTags: [ConversationTagInfo] = []
     @Published private(set) var ksRulesByAgent: [String: KsRulesResponse] = [:]
     @Published var pendingInsertText: String?
@@ -1412,6 +1414,22 @@ final class AppModel: ObservableObject {
         let trimmed = excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         pendingQuoteText = trimmed
+    }
+
+    func refreshOverviewAssistants() async {
+        await refreshPersonalBots()
+        for server in displayServers where server.id != activeServerId {
+            guard !Task.isCancelled, overviewBoard.visible else { return }
+            guard let client = clientForServer(server.id.uuidString),
+                  let bots = try? await client.listPersonalAgentBots(), !Task.isCancelled,
+                  clientForServer(server.id.uuidString) === client, server.id != activeServerId else { continue }
+            overviewBoard.syncAssistants(bots, server: server.id, name: server.name)
+        }
+    }
+
+    func syncOverviewAssistants() {
+        guard let server = activeServer else { return }
+        overviewBoard.syncAssistants(personalBots, server: server.id, name: server.name)
     }
 
     func refreshPersonalBots() async {

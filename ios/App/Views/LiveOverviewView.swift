@@ -143,6 +143,12 @@ struct LiveOverviewView: View {
             if let encoded = try? JSONEncoder().encode(value) { UserDefaults.standard.set(encoded, forKey: OverviewPreferences.storageKey) }
         }
         .onAppear { drafts = board.drafts }
+        .task(id: model.activeServerId) {
+            while !Task.isCancelled {
+                await model.refreshOverviewAssistants()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
         .onDisappear {
             board.drafts = drafts
             if let key = voiceTargetKey { releaseVoice(key) }
@@ -264,13 +270,24 @@ struct LiveOverviewView: View {
     }
 
     private func overviewCard(_ node: OverviewNode, open: @escaping () -> Void) -> some View {
-        OverviewNodeBody(node: node, expanded: false, open: open) { item in
-            cardView(for: item, node: node, expanded: false, open: open)
+        Group {
+            if let bot = node.assistant {
+                AssistantOverviewTile(node: node, initial: bot, open: open)
+            } else {
+                OverviewNodeBody(node: node, expanded: false, open: open) { item in
+                    cardView(for: item, node: node, expanded: false, open: open)
+                }
+            }
         }
     }
 
     private func openPreview(_ node: OverviewNode, anchor: OverviewCardAnchor) {
         guard flightKey == nil || returning else { return }
+        if let bot = node.assistant {
+            if node.item.serverId == model.activeServerId { onOpenPersonalAgent(bot.apiBotId) }
+            else { model.queueOpen(sessionId: node.item.sessionId, serverId: node.item.serverId.uuidString) }
+            return
+        }
         // Capture the already-rendered card (including L-grips and exact text) before any overlay appears.
         if !(returning && flightKey == node.id && openTileSnapshot != nil) {
             openTileSnapshot = OverviewSnapshot.captureTile(globalFrame: anchor.globalFrame)

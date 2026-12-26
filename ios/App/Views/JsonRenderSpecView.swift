@@ -252,7 +252,10 @@ struct JsonRenderSpecView: View {
     @State private var localTabs: [String: String] = [:]
     @State private var expandedIds: Set<String> = []
 
-    init(specText: String) {
+    let streaming: Bool
+
+    init(specText: String, streaming: Bool = false) {
+        self.streaming = streaming
         self.specText = specText
         let parsed = JsonRenderSpecDocument.parse(specText)
         _doc = State(initialValue: parsed)
@@ -415,6 +418,14 @@ struct JsonRenderSpecView: View {
             return AnyView(renderCollapsible(el, in: doc, scope: scope, depth: depth))
         case "Carousel":
             return AnyView(renderCarousel(el, in: doc, scope: scope, depth: depth))
+        case "AreaChart", "BarChart", "LineChart", "PieChart", "RadarChart", "RadialChart", "ScatterChart":
+            var props = el.props.compactMapValues { resolveValue($0, scope: scope) }
+            let height = min(600, max(120, resolvedNumber(props["height"], scope: scope) ?? 250))
+            props["height"] = height
+            let extra = ["PieChart", "RadarChart", "RadialChart"].contains(el.type) && props["legend"] as? Bool == true
+            let chart: [String: Any] = ["type": el.type, "props": props, "streaming": streaming]
+            return AnyView(AssistantRenderer(payload: ["chart": chart])
+                .frame(maxWidth: .infinity).frame(height: CGFloat(height) + (extra ? 50 : 0)))
         case "Table":
             return AnyView(renderTable(el, scope: scope))
         default:
