@@ -10,6 +10,28 @@ final class OverviewBoardTests: XCTestCase {
     }
 
     @MainActor
+    func testDelegationReceiptDoesNotAddAThirdCard() async throws {
+        let server = UUID()
+        let parent = sample(server, 193), child = sample(server, 333)
+        let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                               serverId: server, agentType: "grok", agentDisplayName: "Grok",
+                               conversation: nil, folder: nil)
+        let board = OverviewBoard()
+        board.visible = true
+        board.sync([parent, child], parentID: { $0.key == child.key ? 193 : nil },
+                   session: { $0.key == parent.key ? chat : nil })
+        chat.apply(["type": "tool_call", "tool_call_id": "delegate", "title": "delegate_to_agent",
+                    "status": "running", "raw_input": ["prompt": "ETA"]])
+        chat.apply(["type": "tool_call_update", "tool_call_id": "delegate", "status": "completed",
+                    "raw_output": ["kind": "text", "content": "Delegation successful.\n" + #"{"child_conversation_id":333,"status":"running"}"#]])
+        XCTAssertEqual(chat.visibleSubagents.first?.childConversationId, 333)
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(board.nodes.map(\.id), [parent.key, child.key])
+        XCTAssertEqual(board.nodes.last?.parent, parent.key)
+        chat.stop()
+    }
+
+    @MainActor
     func testChildBeforeParentAndTerminalRetention() throws {
         let board = OverviewBoard()
         let server = UUID(), other = UUID()

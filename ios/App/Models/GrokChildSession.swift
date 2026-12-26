@@ -102,6 +102,9 @@ struct GrokChildIndex {
 
 extension ChatSession {
     var childIndex: GrokChildIndex { GrokChildIndex(agents: subagents, tasks: asyncTasks) }
-    var visibleSubagents: [SubagentItem] { agentType == "grok" ? childIndex.items : subagents }
+    var visibleSubagents: [SubagentItem] {
+        let rows = SubagentItem.resolved(subagents)
+        return agentType == "grok" ? GrokChildIndex(agents: rows, tasks: asyncTasks).items : rows
+    }
     var backgroundTasks: [AsyncTaskRecord] { agentType == "grok" ? childIndex.background : asyncTasks }
 }

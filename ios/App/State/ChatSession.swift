@@ -145,7 +145,7 @@ final class ChatSession: ObservableObject {
     private(set) var folderId: Int?
     private(set) var folderName: String?
     private(set) var folderPath: String?
-    private(set) var title: String?
+    @Published private(set) var title: String?
     private(set) var parentConversationId: Int?
 
     @Published private(set) var phase: Phase = .idle
@@ -660,43 +660,24 @@ final class ChatSession: ObservableObject {
         guard !stopped, let id = conversationId else { return }
         guard let children = try? await client.listChildConversations(parentConversationId: id) else { return }
         guard !stopped, conversationId == id else { return }
-        for child in children {
-            let itemId = "conv-\(child.id)"
-            let label = (child.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? "\(child.agentType.capitalized) 子会话 #\(child.id)"
-            let status: String
-            switch (child.status ?? "").lowercased() {
-            case "running", "in_progress", "prompting":
-                status = isPrompting ? "running" : "completed"
-            case "failed", "error":
-                status = "failed"
-            case "cancelled", "stopped":
-                status = "cancelled"
-            default:
-                status = "completed"
-            }
-            if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
-                subagents[idx].title = label
-                subagents[idx].status = status
-                if child.agentType == "grok", let nativeId = GrokChildReference.clean(child.externalId) {
-                    subagents[idx].childSessionId = nativeId
-                }
-            } else {
-                subagents.append(SubagentItem(
-                    id: itemId,
-                    source: .childConversation(conversationId: child.id),
-                    title: label,
-                    agentName: child.agentType.capitalized,
-                    prompt: nil,
-                    status: status,
-                    thinkingText: "",
-                    outputText: "",
-                    toolCalls: [],
-                    childConversationId: child.id,
-                    childSessionId: child.agentType == "grok" ? GrokChildReference.clean(child.externalId) : nil
-                ))
-            }
+        var agents = subagents.filter { agent in
+            if case .childConversation = agent.source { return false }
+            return true
         }
+        for child in children where child.parentId == nil || child.parentId == id {
+            let label = child.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let status = SubagentItem.normalizedStatus(child.status)
+            agents.append(SubagentItem(
+                id: "conv-\(child.id)", source: .childConversation(conversationId: child.id),
+                title: label.isEmpty ? "\(child.agentType.capitalized) 子会话 #\(child.id)" : label,
+                agentName: child.agentType.capitalized, prompt: nil, status: status,
+                thinkingText: "", outputText: "", toolCalls: [], childConversationId: child.id,
+                childSessionId: child.agentType == "grok" ? GrokChildReference.clean(child.externalId) : nil,
+                parentToolUseId: child.parentToolUseId,
+                activityDate: ChineseTime.parseDate(child.updatedAt) ?? ChineseTime.parseDate(child.createdAt)
+            ))
+        }
+        if subagents != agents { subagents = agents }
     }
 
     func loadGrokChildTurns(sessionId: String) async throws -> [MessageTurn] {
@@ -2674,6 +2655,7 @@ final class ChatSession: ObservableObject {
                 let output = matched?.0 ?? ""
                 if let idx = updated.firstIndex(where: { $0.id == itemId }) {
                     if let childId { updated[idx].childSessionId = childId }
+                    if updated[idx].activityDate == nil { updated[idx].activityDate = ChineseTime.parseDate(turn.timestamp) }
                     updated[idx].title = parsed.title
                     updated[idx].agentName = parsed.agentName
                     if updated[idx].prompt == nil { updated[idx].prompt = parsed.prompt }
@@ -2693,7 +2675,7 @@ final class ChatSession: ObservableObject {
                         outputText: output,
                         toolCalls: [],
                         childConversationId: nil,
-                        childSessionId: childId
+                        childSessionId: childId, activityDate: ChineseTime.parseDate(turn.timestamp)
                     ))
                 }
             }
@@ -2726,7 +2708,7 @@ final class ChatSession: ObservableObject {
             outputText: out,
             toolCalls: [],
             childConversationId: nil,
-            childSessionId: info.childSessionId
+            childSessionId: info.childSessionId, activityDate: Date()
         ))
     }
 
@@ -2801,7 +2783,7 @@ final class ChatSession: ObservableObject {
             thinkingText: thinking ? text : "",
             outputText: thinking ? "" : text,
             toolCalls: [],
-            childConversationId: nil
+            childConversationId: nil, activityDate: Date()
         ))
     }
 

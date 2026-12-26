@@ -125,7 +125,7 @@ final class OverviewBoard: ObservableObject {
             }
         }
         for child in nodes where child.agent != nil {
-            guard let cid = child.item.conversationId, let parent = child.parent,
+            guard let cid = child.agent?.childConversationId ?? child.item.conversationId, let parent = child.parent,
                   let joined = real.first(where: { $0.item.serverId == child.item.serverId && $0.item.conversationId == cid }) else { continue }
             link(joined, to: parent)
             close(child)
@@ -149,7 +149,14 @@ final class OverviewBoard: ObservableObject {
         let tools = Set((chat.liveBlocks.isEmpty ? parent.frozen : chat.liveBlocks).compactMap { block -> String? in
             if case .toolCall(let info) = block.kind { return info.id }; return nil
         })
-        for agent in agents {
+        let resolved = SubagentItem.resolved(agents)
+        let ids = Set(resolved.map(\.id))
+        for node in nodes where node.parent == parent.id && node.agent != nil {
+            if let agent = node.agent, !ids.contains(agent.id), agents.contains(where: { $0.id == agent.id }) {
+                close(node)
+            }
+        }
+        for agent in resolved {
             let source = parent.item
             let key = parent.id + "/agent/" + agent.id
             let existing = nodes.first { $0.id == key }
@@ -158,6 +165,11 @@ final class OverviewBoard: ObservableObject {
                 $0.agent == nil && $0.item.serverId == source.serverId && $0.item.conversationId == cid
             }) {
                 link(real, to: parent.id)
+                if let existing { close(existing) }
+                continue
+            }
+            // A delegation receipt represents a real child, never an additional inline session.
+            if agent.childConversationId != nil {
                 if let existing { close(existing) }
                 continue
             }

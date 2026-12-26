@@ -59,11 +59,12 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let pinnedAt: String?
     let source: String?
     let parentId: Int?
+    let parentToolUseId: String?
     let searchSnippet: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, folderId, title, agentType, status, kind, model, gitBranch
-        case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, searchSnippet
+        case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, parentToolUseId, searchSnippet
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +84,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
         pinnedAt = try container.decodeIfPresent(String.self, forKey: .pinnedAt)
         source = try container.decodeIfPresent(String.self, forKey: .source)
         parentId = try container.decodeIfPresent(Int.self, forKey: .parentId)
+        parentToolUseId = try container.decodeIfPresent(String.self, forKey: .parentToolUseId)
         searchSnippet = try container.decodeIfPresent(String.self, forKey: .searchSnippet)
     }
 }
@@ -750,6 +752,8 @@ struct SubagentItem: Identifiable, Equatable {
     var childConversationId: Int?
     var childSessionId: String? = nil
     var stopTaskId: String? = nil
+    var parentToolUseId: String? = nil
+    var activityDate: Date? = nil
 
     var isRunning: Bool {
         status == "running" || status == "in_progress" || status == "pending" || status == "queued"

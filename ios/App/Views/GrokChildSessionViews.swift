@@ -117,7 +117,7 @@ struct GrokChildPanelLink: View {
     }
 }
 
-private struct ChildTranscriptSheet: View {
+struct ChildTranscriptSheet: View {
     @ObservedObject var session: ChatSession
     let childId: String
     @Environment(\.dismiss) private var dismiss

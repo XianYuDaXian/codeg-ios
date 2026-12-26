@@ -2949,6 +2949,23 @@ private struct ChatTopModelPill: View {
         return opt.currentDisplayLabel
     }
 
+    private var conversationTitle: String? {
+        guard !session.isDraft, let title = session.title else { return nil }
+        let single = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return single.isEmpty ? nil : single
+    }
+
+    private func fadingLine(_ value: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(verbatim: value).fixedSize(horizontal: true, vertical: false)
+            Text(verbatim: value).fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .clipped()
+                .mask(LinearGradient(stops: [.init(color: .white, location: 0.84), .init(color: .clear, location: 1)],
+                                     startPoint: .leading, endPoint: .trailing))
+        }.lineLimit(1)
+    }
+
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 6) {
@@ -2958,26 +2975,33 @@ private struct ChatTopModelPill: View {
                         Circle().fill(session.isConnected || session.isPrompting ? palette.accent : palette.warning)
                             .frame(width: 5, height: 5).offset(x: 1, y: 1)
                     }
-                Text(session.agentDisplayName)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                if let sub = modelLabel, !sub.isEmpty {
-                    Text(sub)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(1)
+                if let title = conversationTitle {
+                    VStack(alignment: .leading, spacing: 1) {
+                        fadingLine(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(palette.text)
+                        fadingLine([session.agentDisplayName, modelLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 10.5, weight: .medium)).foregroundStyle(palette.textSecondary)
+                    }
+                } else {
+                    Text(session.agentDisplayName).font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.text).lineLimit(1)
+                    if let sub = modelLabel, !sub.isEmpty {
+                        fadingLine(sub).font(.system(size: 12.5, weight: .medium)).foregroundStyle(palette.textSecondary)
+                    }
                 }
                 Image(systemName: "chevron.down")
+                    .fixedSize()
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.textTertiary)
             }
             .padding(.horizontal, 12)
-            .frame(height: 34)
+            .frame(height: conversationTitle == nil ? 34 : 40)
             .background(palette.elevated, in: Capsule())
             .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
         }
         .buttonStyle(CodegButtonStyle())
+        .frame(maxWidth: 360)
+        .accessibilityLabel([conversationTitle, session.agentDisplayName, modelLabel].compactMap { $0 }.joined(separator: "，"))
+        .accessibilityHint("打开会话设置")
     }
 }
 
