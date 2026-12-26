@@ -335,8 +335,9 @@ private struct PhotoOverlayHost<Item: Identifiable, OverlayContent: View>: UIVie
                 return
             }
 
-            let presentAction = { [weak self] in
-                self?.present(
+            let presentAction: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.present(
                     item: item,
                     targetID: targetID,
                     clearBinding: clearBinding,
