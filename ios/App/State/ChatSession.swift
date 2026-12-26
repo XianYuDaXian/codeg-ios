@@ -223,7 +223,7 @@ final class ChatSession: ObservableObject {
 
     private(set) var historyOffset = 0
     @Published private(set) var loadingEarlier = false
-    private func cacheKey(_ id: Int) -> NSString { "\(serverId):\(id)" as NSString }
+    private func cacheKey(_ id: Int) -> NSString { HistoryWindow.key(server: serverId, conversation: id) }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
     /// Turns above the loaded history window (message navigator outline).
@@ -3212,6 +3212,11 @@ extension ChatSession {
         let chat = ChatSession(client: client, serverId: UUID(), agentType: "grok", agentDisplayName: "Grok",
                                conversation: nil, folder: nil)
         chat.conversationId = long ? 270 : 110
+        if ProcessInfo.processInfo.arguments.contains("-testSideAnswer") {
+            let body = String(repeating: "- 长文本与 `inline_code` 混排，检查列表换行和完整阅读。\n", count: 18)
+            chat.grokInteractions = [GrokInteractionResult(id: "answer", kind: "btw", status: "completed",
+                text: body + "\nANSWER_END")]
+        }
         chat.isLoadingHistory = true
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))

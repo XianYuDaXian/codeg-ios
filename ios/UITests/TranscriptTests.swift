@@ -2,6 +2,27 @@ import XCTest
 
 final class TranscriptTests: XCTestCase {
     @MainActor
+    func testSideAnswerScrollAndExpand() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-testTranscript", "-testSideAnswer"]
+        app.launch()
+        let expand = app.buttons["查看全文"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 15))
+        expand.tap()
+        let done = app.buttons["完成"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        let reader = app.scrollViews["chat.answer.reader"]
+        let end = reader.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ANSWER_END")).firstMatch
+        for _ in 0..<6 where !end.isHittable { reader.swipeUp() }
+        XCTAssertTrue(end.isHittable)
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        let inline = app.scrollViews["chat.interactions"]
+        inline.swipeUp()
+        XCTAssertFalse(expand.isHittable)
+    }
+
+    @MainActor
     func testTailVisibleWithoutSwipeAfterOpenResizeSwitchAndFocus() {
         let app = XCUIApplication()
         app.launchArguments = ["-testTranscript"]

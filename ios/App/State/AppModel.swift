@@ -764,6 +764,29 @@ final class AppModel: ObservableObject {
         activity.handle("activity.sync", id: UUID().uuidString, payload: [:])
     }
 
+    func prefetchOverview(_ nodes: [OverviewNode]) async {
+        var seen = Set<BackgroundChatKey>()
+        for node in nodes {
+            if Task.isCancelled { return }
+            let item = node.item, server = item.serverId
+            guard let id = item.conversationId,
+                  seen.insert(BackgroundChatKey(serverId: server, conversationId: id)).inserted,
+                  chat(serverId: server, id: id) == nil,
+                  let client = clientForServer(server.uuidString) else { continue }
+            var row = liveConversationSummary(serverId: server, conversationId: id)
+            do {
+                // Remote observers already fetch history when attached.
+                if remoteActivities.session(server: server, id: id) == nil {
+                    row = try await client.prefetchOverviewTail(server: server, id: id, known: row)
+                }
+                guard let row, !Task.isCancelled else { continue }
+                if server != activeServerId || !folders.contains(where: { $0.id == row.folderId }) {
+                    _ = try await client.overviewFolder(row.folderId)
+                }
+            } catch { continue } // Opening the card retries through the normal foreground path.
+        }
+    }
+
     private weak var overviewChat: ChatSession?
 
     // A preview borrows the foreground or retained session. It never replaces the active route.
@@ -793,13 +816,13 @@ final class AppModel: ObservableObject {
             session = warm
         } else {
             let row: DbConversationSummary
-            if let cached = liveConversationSummary(serverId: server, conversationId: id) { row = cached }
+            if let cached = liveConversationSummary(serverId: server, conversationId: id) ?? client.overviewSummary(id) { row = cached }
             else { row = try await client.getFolderConversation(conversationId: id, tailTurns: 1).summary }
             let folder: FolderDetail?
             if server == activeServerId, let local = folders.first(where: { $0.id == row.folderId }) {
                 folder = local
             } else {
-                folder = try await client.listAllFolderDetails().first { $0.id == row.folderId }
+                folder = try await client.overviewFolder(row.folderId)
             }
             guard row.id == id, store.server(server) != nil, !Task.isCancelled else { throw URLError(.cancelled) }
             if let warm = chat(serverId: server, id: id) { session = warm }

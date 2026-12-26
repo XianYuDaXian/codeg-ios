@@ -14,6 +14,7 @@ struct ChatView: View {
     var onOpenConversation: (_ conversationId: Int) -> Void = { _ in }
 
     var overviewItem: LiveActivitySnapshot? = nil
+    @Environment(\.overviewScrollTarget) private var overviewTarget
     @State private var session: ChatSession?
     @State private var retainedRoute: ChatRoute?
     @State private var missing = false
@@ -221,6 +222,7 @@ struct ChatView: View {
                 Text("暂时无法打开会话")
                 Button("重试") { Task { await loadOverview(item) } }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear { overviewTarget?.showContent?() }
         } else if unavailable {
             ContentUnavailableView(
                 "尚未连接服务器",
@@ -1772,8 +1774,66 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     }
 }
 
+private struct InteractionViewport<Content: View>: View {
+    let height: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var measured: CGFloat = 0
+
+    var body: some View {
+        let limit = min(340, max(100, (height > 0 ? height : 720) * 0.36))
+        ScrollView(.vertical) {
+            VStack(spacing: 6) { content() }
+                .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { measured = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: measured > 0 ? min(measured, limit) : limit)
+        .accessibilityIdentifier("chat.interactions")
+    }
+}
+
+private struct SideAnswer: View {
+    let text: String
+    @State private var expanded = false
+    @Environment(\.codegPalette) private var palette
+
+    private var answer: some View {
+        MarkdownText(text)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+
+    var body: some View {
+        Button { expanded = true } label: {
+            Label("查看全文", systemImage: "arrow.up.left.and.arrow.down.right")
+                .font(CodegTheme.caption.weight(.medium))
+                .foregroundStyle(palette.accent)
+                .padding(.vertical, 5)
+        }
+        .sheet(isPresented: $expanded) {
+            NavigationStack {
+                ScrollView { answer.padding(16) }
+                    .accessibilityIdentifier("chat.answer.reader")
+                    .background(palette.background)
+                    .navigationTitle("旁问回答")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { expanded = false }
+                        }
+                    }
+            }
+        }
+        answer
+    }
+}
+
 final class OverviewScrollTarget {
     weak var scroll: UIScrollView?
+    var showContent: (() -> Void)?
 }
 
 extension EnvironmentValues {
@@ -1828,6 +1888,12 @@ struct ChatContent: View {
     var onOpenConversation: (_ conversationId: Int) -> Void
     @Binding var scrollTargetTurnId: String?
     var isOverview = false
+    @Environment(\.overviewScrollTarget) private var overviewTarget
+
+    private var canRevealOverview: Bool {
+        if connectionMessage != nil || !session.turns.isEmpty || hasLiveTurn { return true }
+        return !session.isLoadingHistory && session.phase == .connected
+    }
 
     @StateObject private var review = DictationReview()
     @StateObject private var scrollController = ChatScrollController()
@@ -2266,6 +2332,9 @@ struct ChatContent: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
         }
+        .onChange(of: isOverview && canRevealOverview, initial: true) { _, ready in
+            if ready { overviewTarget?.showContent?() }
+        }
         .overlay { DictationOverlay(review: review, voice: model.voiceUI) }
         .background(
             GeometryReader { geo in
@@ -2552,7 +2621,7 @@ struct ChatContent: View {
             }
 
             if session.grokInteractions.contains(where: { $0.kind != "interject" }) {
-                VStack(spacing: 6) {
+                InteractionViewport(height: viewportHeight) {
                     ForEach(session.grokInteractions.filter { $0.kind != "interject" }) { item in
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: item.kind == "btw" ? "questionmark.circle.fill" : "scope")
@@ -2587,7 +2656,7 @@ struct ChatContent: View {
                                 }
                                 if let text = item.text, !text.isEmpty {
                                     if item.kind == "btw" && item.status == "completed" {
-                                        MarkdownText(text)
+                                        SideAnswer(text: text)
                                     } else {
                                         Text(text)
                                             .font(CodegTheme.caption)

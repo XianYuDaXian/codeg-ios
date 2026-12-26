@@ -131,17 +131,10 @@ struct LiveOverviewView: View {
                 openTileSnapshot = nil
             }
         }
-        .task(id: preview.selected) {
-            let key = preview.selected
-            guard key != preview.mounted else { return }
-            // Keep exactly one warm detail for quick round trips, then release it off the transition.
-            let delay = key == nil ? 8000 : (reduceMotion ? 20 : 180)
-            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
-            guard !Task.isCancelled else { return }
-            preview.settle(key)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            if preview.selected == nil { preview.settle(nil) }
+        .task(id: flightKey == nil ? filteredNodes.map(\.id) : []) {
+            guard flightKey == nil else { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            await model.prefetchOverview(filteredNodes)
         }
         .sheet(isPresented: $showSettings) {
             OverviewSettings(settings: $settings) { layoutRevision += 1 }
@@ -286,9 +279,11 @@ struct LiveOverviewView: View {
         returnAnchor = anchor.shiftedY(boardKeyboardLift)
         focusedCardKey = nil
         returning = false
+        scrollTarget = OverviewScrollTarget()
         flightID = UUID()
         flightKey = node.id
         preview.open(node.id)
+        preview.settle(node.id)
     }
 
     private func dismissPreview() {
@@ -299,6 +294,7 @@ struct LiveOverviewView: View {
     @ViewBuilder
     private var previewLayer: some View {
         if let key = flightKey, let node = board.nodes.first(where: { $0.id == key }) {
+            let openingID = flightID
             let cardBg = UIColor(palette.appearance == .paper ? palette.surface : palette.userBubble)
             let pageBg = UIColor(palette.background)
             OverviewZoomOverlay(
@@ -314,15 +310,16 @@ struct LiveOverviewView: View {
                 pageBackground: pageBg,
                 scrollTarget: scrollTarget,
                 onDismissBegin: { closingKey in
-                    guard flightKey == closingKey else { return }
+                    guard flightKey == closingKey, flightID == openingID else { return }
                     returning = true
                 },
                 onDismissFinish: { closingKey in
-                    guard flightKey == closingKey else { return }
+                    guard flightKey == closingKey, flightID == openingID else { return }
                     openTileSnapshot = nil
                     flightKey = nil
                     returning = false
                     preview.close()
+                    preview.settle(nil)
                 }
             ) {
                 OverviewDetail(
@@ -331,12 +328,14 @@ struct LiveOverviewView: View {
                     onNewChat: onNewChat,
                     onOpenPersonalAgent: onOpenPersonalAgent
                 )
+                .onAppear { if node.item.conversationId == nil { scrollTarget.showContent?() } }
                 .environmentObject(model)
                 .environment(\.codegPalette, palette)
                 .environment(\.overviewPreferences, settings)
                 .environment(\.overviewScrollTarget, scrollTarget)
                 .preferredColorScheme(model.appearance.colorScheme)
             }
+            .id(flightID)
             .allowsHitTesting(!returning)
             .accessibilityHidden(returning)
         }

@@ -17,6 +17,26 @@ final class HistoryWindowTests: XCTestCase {
         XCTAssertNil(HistoryWindow.extend("bad-seed", with: sample[...]))
     }
 
+    @MainActor
+    func testOverviewPrefetchReusesAuthenticatedTail() async throws {
+        let client = CodegClient(baseURL: "https://example.invalid", token: "")
+        let server = UUID()
+        let key = HistoryWindow.key(server: server, conversation: 42)
+        XCTAssertNotEqual(key, HistoryWindow.key(server: UUID(), conversation: 42))
+        let detail = try CodegJSON.decode(DbConversationDetail.self, from: Data("""
+        {"summary":{"id":42,"folderId":1,"agentType":"grok","messageCount":10},
+         "turnsOffset":8,"turnsTotal":10,"turns":[{"id":"9","role":"user"},{"id":"10","role":"assistant"}]}
+        """.utf8))
+        client.historyCache.setObject(HistoryWindow(detail: detail, bytes: 200), forKey: key)
+        let row = try await client.prefetchOverviewTail(server: server, id: 42, known: detail.summary)
+        XCTAssertEqual(row, detail.summary)
+        let chat = ChatSession(client: client, serverId: server, agentType: "grok", agentDisplayName: "Grok",
+                               conversation: detail.summary, folder: nil)
+        XCTAssertEqual(chat.turns.map(\.id), ["9", "10"])
+        XCTAssertEqual(chat.historyOffset, 8)
+        XCTAssertFalse(chat.isLoadingHistory)
+    }
+
     func testRetryBudget() {
         var budget = ChatRetryBudget()
         XCTAssertEqual([budget.next(), budget.next(), budget.next()], [1, 2, 4])

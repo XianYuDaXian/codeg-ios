@@ -20,6 +20,45 @@ final class CodegClient {
         return cache
     }()
 
+    // Scope previews to the authenticated client, just like transcript history.
+    private var overviewFolders: (date: Date, rows: [FolderDetail])?
+    private var overviewRows: [Int: (date: Date, row: DbConversationSummary)] = [:]
+
+    func overviewSummary(_ id: Int) -> DbConversationSummary? {
+        guard let entry = overviewRows[id], Date().timeIntervalSince(entry.date) < 60 else { return nil }
+        return entry.row
+    }
+
+    func overviewFolder(_ id: Int) async throws -> FolderDetail? {
+        if let cached = overviewFolders, Date().timeIntervalSince(cached.date) < 60 {
+            return cached.rows.first { $0.id == id }
+        }
+        let rows = try await listAllFolderDetails()
+        try Task.checkCancellation()
+        overviewFolders = (Date(), rows)
+        return rows.first { $0.id == id }
+    }
+
+    func prefetchOverviewTail(server: UUID, id: Int, known: DbConversationSummary?) async throws -> DbConversationSummary? {
+        let key = HistoryWindow.key(server: server, conversation: id)
+        let prior = historyCache.object(forKey: key)
+        if let prior, let row = known ?? overviewSummary(id), row.externalId == prior.externalId,
+           Date().timeIntervalSince(prior.validatedAt) < 60 { return row }
+        let (response, bytes) = try await history(["conversationId": id, "tailTurns": HistoryWindow.coldStart])
+        try Task.checkCancellation()
+        let detail = response.detail
+        guard detail.summary.id == id else { return nil }
+        if overviewRows.count >= 32 { overviewRows.removeAll(keepingCapacity: true) }
+        overviewRows[id] = (Date(), detail.summary)
+        // A foreground request may have filled the cache while the preview was in flight.
+        if bytes <= 2 * 1024 * 1024, detail.turns.count <= HistoryWindow.coldStart,
+           historyCache.object(forKey: key) === prior,
+           prior == nil || prior?.externalId != detail.summary.externalId || (prior?.turns.count ?? 0) <= detail.turns.count {
+            historyCache.setObject(HistoryWindow(detail: detail, bytes: bytes), forKey: key, cost: bytes)
+        }
+        return detail.summary
+    }
+
     func history(_ args: [String: Int]) async throws -> (ChatHistoryWithUsage, Int) {
         let data = try await perform("get_folder_conversation", args: args)
         return (try await Self.decodeBody(ChatHistoryWithUsage.self, data), data.count)

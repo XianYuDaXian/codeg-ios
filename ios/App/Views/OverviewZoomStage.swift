@@ -36,8 +36,28 @@ enum OverviewSnapshot {
     }
 }
 
-/// Drives Overview card open/drag/close in UIKit using frozen GPU snapshots so fast streaming output
-/// never causes layout stalls, L-grips stay continuous, and dismissing releases the board immediately.
+// Render once at the destination size. UIKit scales the backing layer during the flight.
+private final class ConversationSkeleton: UIView {
+    override func draw(_ rect: CGRect) {
+        let width = bounds.width
+        guard width > 80 else { return }
+        func bar(_ x: CGFloat, _ y: CGFloat, _ length: CGFloat, _ height: CGFloat, _ opacity: CGFloat) {
+            UIColor.label.withAlphaComponent(opacity).setFill()
+            UIBezierPath(roundedRect: CGRect(x: x, y: y, width: length, height: height),
+                         cornerRadius: min(15, height / 2)).fill()
+        }
+        bar(width * 0.30, 10, width * 0.40, 24, 0.07)
+        for y in stride(from: CGFloat(64), to: bounds.height, by: 242) {
+            bar(width * 0.32, y, width * 0.68 - 16, 54, 0.08)
+            bar(width * 0.32 + 12, y + 12, width * 0.49, 9, 0.12)
+            bar(width * 0.32 + 12, y + 31, width * 0.32, 9, 0.12)
+            for (index, fraction) in [CGFloat(0.46), 0.95, 0.88, 0.92, 0.76, 0.52].enumerated() {
+                bar(18, y + 78 + CGFloat(index) * 22, (width - 36) * fraction, 10, index == 0 ? 0.15 : 0.09)
+            }
+        }
+    }
+}
+
 struct OverviewZoomOverlay<Detail: View>: UIViewControllerRepresentable {
     let flightID: UUID
     let flightKey: String
@@ -73,12 +93,6 @@ struct OverviewZoomOverlay<Detail: View>: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: OverviewZoomOverlayController<Detail>, context: Context) {
         controller.update(
-            flightID: flightID,
-            flightKey: flightKey,
-            sourceAnchor: sourceAnchor,
-            returnAnchor: returnAnchor,
-            tileSnapshot: tileSnapshot,
-            detailReady: detailReady,
             dismissRequestCount: dismissRequestCount,
             reduceMotion: reduceMotion,
             cardBackground: cardBackground,
@@ -89,11 +103,11 @@ struct OverviewZoomOverlay<Detail: View>: UIViewControllerRepresentable {
 }
 
 final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGestureRecognizerDelegate {
-    private var flightID: UUID
-    private var flightKey: String
-    private var sourceAnchor: OverviewCardAnchor
-    private var returnAnchor: OverviewCardAnchor
-    private var tileSnapshot: UIView?
+    private let flightID: UUID
+    private let flightKey: String
+    private let sourceAnchor: OverviewCardAnchor
+    private let returnAnchor: OverviewCardAnchor
+    private let tileSnapshot: UIView?
     private var reduceMotion: Bool
     private var cardBackground: UIColor
     private var pageBackground: UIColor
@@ -104,7 +118,8 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
     private let backdropView = UIView()
     private let cardContainerView = UIView()
     private let snapshotLayerView = UIView()
-    private var mountedTileSnapshot: UIView?
+    private let skeleton = ConversationSkeleton()
+    private var revealed = false
     private var dragSnapshotView: UIView?
     private var detailHost: UIHostingController<Detail>?
     private lazy var fallbackCloseButton: UIButton = {
@@ -181,12 +196,20 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         cardContainerView.layer.cornerCurve = .continuous
         view.addSubview(cardContainerView)
 
+        snapshotLayerView.isUserInteractionEnabled = false
         snapshotLayerView.backgroundColor = .clear
         snapshotLayerView.clipsToBounds = true
         snapshotLayerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         snapshotLayerView.frame = cardContainerView.bounds
         cardContainerView.addSubview(snapshotLayerView)
 
+        skeleton.isUserInteractionEnabled = false
+        skeleton.isAccessibilityElement = true
+        skeleton.accessibilityLabel = "正在加载会话"
+        skeleton.backgroundColor = pageBackground
+        skeleton.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cardContainerView.insertSubview(skeleton, belowSubview: snapshotLayerView)
+        fallbackCloseButton.alpha = 0
         cardContainerView.addSubview(fallbackCloseButton)
         NSLayoutConstraint.activate([
             fallbackCloseButton.leadingAnchor.constraint(equalTo: cardContainerView.leadingAnchor, constant: 10),
@@ -225,12 +248,6 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
     }
 
     func update(
-        flightID: UUID,
-        flightKey: String,
-        sourceAnchor: OverviewCardAnchor,
-        returnAnchor: OverviewCardAnchor,
-        tileSnapshot: UIView?,
-        detailReady: Bool,
         dismissRequestCount: Int,
         reduceMotion: Bool,
         cardBackground: UIColor,
@@ -240,21 +257,6 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         self.reduceMotion = reduceMotion
         self.cardBackground = cardBackground
         self.pageBackground = pageBackground
-        self.returnAnchor = returnAnchor
-
-        // Reset cleanly whenever a new flight starts, including re-tapping the same card mid-return.
-        if flightID != self.flightID {
-            resetForNewFlight(
-                flightID: flightID,
-                flightKey: flightKey,
-                sourceAnchor: sourceAnchor,
-                returnAnchor: returnAnchor,
-                tileSnapshot: tileSnapshot,
-                dismissRequestCount: dismissRequestCount
-            )
-            return
-        }
-
         if dismissRequestCount != lastDismissRequestCount {
             lastDismissRequestCount = dismissRequestCount
             beginDismissFlight(velocity: .zero)
@@ -263,7 +265,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
 
         guard !isDismissing else { return }
 
-        if detailReady, let detailView {
+        if let detailView {
             if isExpanded {
                 pendingDetailView = nil
                 if !isDragging {
@@ -275,51 +277,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         }
     }
 
-    private func resetForNewFlight(
-        flightID: UUID,
-        flightKey: String,
-        sourceAnchor: OverviewCardAnchor,
-        returnAnchor: OverviewCardAnchor,
-        tileSnapshot: UIView?,
-        dismissRequestCount: Int
-    ) {
-        openAnimator?.stopAnimation(true)
-        openAnimator = nil
-        closeAnimator?.stopAnimation(true)
-        closeAnimator = nil
-
-        self.flightID = flightID
-        self.flightKey = flightKey
-        self.sourceAnchor = sourceAnchor
-        self.returnAnchor = returnAnchor
-        self.tileSnapshot = tileSnapshot
-        self.lastDismissRequestCount = dismissRequestCount
-
-        isDismissing = false
-        isExpanded = false
-        isDragging = false
-        didStartOpen = false
-        pendingDetailView = nil
-        view.isUserInteractionEnabled = true
-
-        dragSnapshotView?.removeFromSuperview()
-        dragSnapshotView = nil
-        teardownDetailHost()
-
-        cardContainerView.transform = .identity
-        cardContainerView.alpha = 1
-        cardContainerView.backgroundColor = cardBackground
-        backdropView.alpha = 0
-        snapshotLayerView.alpha = 1
-        fallbackCloseButton.isHidden = false
-
-        installTileSnapshot(tileSnapshot, aspectSize: sourceAnchor.pageFrame.size)
-        view.setNeedsLayout()
-    }
-
     private func installTileSnapshot(_ snapshot: UIView?, aspectSize: CGSize) {
-        mountedTileSnapshot?.removeFromSuperview()
-        mountedTileSnapshot = nil
         guard let snapshot else { return }
         snapshot.translatesAutoresizingMaskIntoConstraints = false
         snapshot.isUserInteractionEnabled = false
@@ -331,7 +289,6 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
             snapshot.trailingAnchor.constraint(equalTo: snapshotLayerView.trailingAnchor),
             snapshot.heightAnchor.constraint(equalTo: snapshot.widthAnchor, multiplier: ratio),
         ])
-        mountedTileSnapshot = snapshot
     }
 
     private func mountOrUpdateDetail(_ detailView: Detail) {
@@ -340,42 +297,52 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
             return
         }
 
+        let id = flightID
+        scrollTarget.showContent = { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.revealContent(for: id) }
+        }
         let host = UIHostingController(rootView: detailView)
         addChild(host)
         host.view.backgroundColor = pageBackground
         host.view.frame = cardContainerView.bounds
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        host.view.alpha = 0
-        cardContainerView.insertSubview(host.view, aboveSubview: snapshotLayerView)
-        host.didMove(toParent: self)
+        host.view.accessibilityElementsHidden = true
+        host.view.isUserInteractionEnabled = false
+        cardContainerView.insertSubview(host.view, belowSubview: skeleton)
         detailHost = host
-        fallbackCloseButton.isHidden = true
-
-        UIView.animate(withDuration: reduceMotion ? 0.08 : 0.14, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-            host.view.alpha = 1
-            self.snapshotLayerView.alpha = 0
-            self.cardContainerView.backgroundColor = self.pageBackground
+        host.didMove(toParent: self)
+        // Keep retry controls reachable even if a connection never reports a final state.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.revealContent(for: id)
         }
     }
 
-    private func teardownDetailHost() {
-        guard let host = detailHost else { return }
-        host.willMove(toParent: nil)
-        host.view.removeFromSuperview()
-        host.removeFromParent()
-        detailHost = nil
+    private func revealContent(for id: UUID) {
+        guard id == flightID, !revealed, !isDismissing, let host = detailHost else { return }
+        revealed = true
+        host.view.accessibilityElementsHidden = false
+        host.view.isUserInteractionEnabled = true
+        fallbackCloseButton.isHidden = true
+        UIView.animate(withDuration: reduceMotion ? 0.1 : 0.22, delay: 0,
+                       options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
+            self.skeleton.alpha = 0
+        }
     }
 
     // MARK: - Open Flight
 
     private func runOpenFlight() {
+        skeleton.backgroundColor = pageBackground
         let startFrame = sourceAnchor.pageFrame
         let canZoom = !reduceMotion && !startFrame.isEmpty && view.bounds.intersects(startFrame)
 
         guard canZoom else {
             cardContainerView.frame = view.bounds
+            skeleton.frame = cardContainerView.bounds
             cardContainerView.layer.cornerRadius = 0
             cardContainerView.alpha = 0
+            snapshotLayerView.alpha = 0
+            fallbackCloseButton.alpha = 1
             isExpanded = true
             if let pending = pendingDetailView {
                 pendingDetailView = nil
@@ -390,6 +357,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
 
         cardContainerView.transform = .identity
         cardContainerView.frame = startFrame
+        skeleton.frame = cardContainerView.bounds
         cardContainerView.layer.cornerRadius = sourceAnchor.cornerRadius
         cardContainerView.layoutIfNeeded()
 
@@ -413,12 +381,18 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         }
         openAnimator = animator
         animator.startAnimation()
+        UIView.animate(withDuration: 0.17, delay: 0.045, options: [.curveEaseInOut, .allowUserInteraction]) {
+            self.snapshotLayerView.alpha = 0
+        }
+        UIView.animate(withDuration: 0.1, delay: 0.18, options: [.curveEaseOut, .allowUserInteraction]) {
+            self.fallbackCloseButton.alpha = 1
+        }
     }
 
     // MARK: - Interactive 120Hz Drag-to-Dismiss
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === dismissPan, isExpanded, !isDismissing else { return false }
+        guard gestureRecognizer === dismissPan, isExpanded, revealed, !isDismissing else { return false }
         let location = dismissPan.location(in: view)
         let velocity = dismissPan.velocity(in: view)
         let fromTop = location.y < 60
@@ -502,7 +476,7 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
     }
 
     private func freezeDetailForMotion() {
-        guard dragSnapshotView == nil, let hostView = detailHost?.view, !hostView.isHidden else { return }
+        guard revealed, dragSnapshotView == nil, let hostView = detailHost?.view, !hostView.isHidden else { return }
         let hostSize = hostView.bounds.size
         guard hostSize.width > 0, hostSize.height > 0 else { return }
         if let frozen = hostView.snapshotView(afterScreenUpdates: false) {
@@ -579,7 +553,9 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         cardContainerView.layoutIfNeeded()
 
         // Cross-fade from frozen detail back to the frozen on-screen card (with L-grips) as it lands.
-        snapshotLayerView.alpha = dragSnapshotView == nil ? 1 : 0
+        UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+            self.snapshotLayerView.alpha = 1
+        }
 
         let initialVelocity = PhotoDrag.springVelocity(
             from: velocity,
@@ -606,7 +582,6 @@ final class OverviewZoomOverlayController<Detail: View>: UIViewController, UIGes
         if let dragSnapshotView {
             UIView.animate(withDuration: 0.16, delay: 0.03, options: [.curveEaseOut, .beginFromCurrentState]) {
                 dragSnapshotView.alpha = 0
-                self.snapshotLayerView.alpha = 1
             }
         }
         UIView.animate(withDuration: 0.07, delay: 0.21, options: [.curveEaseIn, .beginFromCurrentState]) {
