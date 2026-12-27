@@ -1309,9 +1309,16 @@ struct TurnStepsCollapseGroup: View {
         .padding(.trailing, 4)
         .padding(.top, 6)
         .padding(.bottom, 4)
-        .background(alignment: .leading) {
-            Capsule().fill(palette.border).frame(width: 2).padding(.leading, 12)
-                .allowsHitTesting(false)
+        .overlay(alignment: .leading) {
+            // Keep the tap target inside the 30 pt gutter and leave pans to the transcript.
+            Capsule().fill(palette.border).frame(width: 2)
+                .frame(width: 20)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { collapse(fromSideRail: true) }
+                .accessibilityLabel("轻点竖线收起步骤")
+                .accessibilityAddTraits(.isButton)
+                .padding(.leading, 3)
         }
         Button { collapse(fromSideRail: true) } label: {
             Label("收起步骤", systemImage: "chevron.up").font(CodegTheme.caption)
