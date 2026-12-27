@@ -348,17 +348,18 @@ enum CodegJSONRead {
         let raw = object(value)
         guard !raw.isEmpty else { return nil }
         let options = array(raw["options"]).compactMap { item -> QuestionOption? in
+            if let label = item as? String, !label.isEmpty { return QuestionOption(label: label) }
             let option = object(item)
-            guard !option.isEmpty else { return nil }
-            return QuestionOption(label: string(option["label"]) ?? "", description: string(option["description"]))
+            guard let label = string(option["label"]), !label.isEmpty else { return nil }
+            return QuestionOption(label: label, description: string(option["description"]))
         }
         return QuestionSpec(
             id: string(raw["id"]) ?? "",
             question: string(raw["question"]) ?? "",
             header: string(raw["header"]),
-            multiSelect: bool(raw["multi_select"]) ?? false,
+            multiSelect: ["multi_select", "multiSelect", "is_multi_select", "isMultiSelect"].contains { bool(raw[$0]) == true },
             options: options,
-            isSecret: bool(raw["is_secret"])
+            isSecret: bool(raw["is_secret"]) == true || bool(raw["isSecret"]) == true
         )
     }
 

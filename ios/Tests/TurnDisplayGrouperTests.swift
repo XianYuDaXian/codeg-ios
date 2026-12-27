@@ -75,7 +75,7 @@ final class TurnDisplayGrouperTests: XCTestCase {
         XCTAssertEqual(display[3].memberIds, ["a3", "a4"])
     }
 
-    func testQuestionToolSplitsStepsBeforeAndAfterInOrder() {
+    func testQuestionToolKeepsStepsBeforeAndAfterInOrder() {
         let qInput = #"{"questions":[{"question":"要部署吗？"}]}"#
         let qOutput = #"{"answers":[{"selected":["部署"]}],"declined":false}"#
         let turns = [
@@ -97,22 +97,49 @@ final class TurnDisplayGrouperTests: XCTestCase {
         let display = TurnDisplayGrouper.group(turns)
         XCTAssertEqual(display.count, 1)
         let prepared = PreparedAssistant(display[0].turn.blocks)
-        XCTAssertEqual(prepared.groups.count, 2)
-
-        // Segment 0: pre-question tools + question card (with paired answer from next sub-turn)
-        XCTAssertEqual(prepared.groups[0].steps.count, 1)
-        guard case .question(let card) = prepared.groups[0].finalOutputs.first?.body else {
-            return XCTFail("Expected question card in first segment outputs")
+        XCTAssertEqual(prepared.groups.count, 1)
+        XCTAssertEqual(prepared.groups[0].steps.count, 3)
+        guard prepared.groups[0].steps.count == 3,
+              case .toolGroup(let before) = prepared.groups[0].steps[0].body,
+              case .question(let card) = prepared.groups[0].steps[1].body,
+              case .toolGroup(let after) = prepared.groups[0].steps[2].body,
+              case .text(let reply) = prepared.groups[0].finalOutputs.first?.body else {
+            return XCTFail("Question must stay between its adjacent tools")
         }
+        XCTAssertEqual(before.first?.toolCallId, "t1")
+        XCTAssertEqual(after.first?.toolCallId, "t2")
         XCTAssertEqual(card.prompt, "要部署吗？")
         XCTAssertEqual(card.answer, "部署")
-
-        // Segment 1: post-question tools + final answer
-        XCTAssertEqual(prepared.groups[1].steps.count, 1)
-        guard case .text(let reply) = prepared.groups[1].finalOutputs.first?.body else {
-            return XCTFail("Expected final reply in second segment outputs")
-        }
         XCTAssertEqual(reply, "已部署。")
+    }
+
+    func testQuestionSnapshotKeepsInputOrderAndSelections() throws {
+        let input = #"{"arguments":{"questions":[{"id":"build","question":"打包吗？","options":[{"label":"直接打包 258 (Recommended)","description":"生成安装包"},"暂存"]},{"id":"type","question":"格式？","multi_select":true,"options":["IPA","DEB"]}]}}"#
+        let output = #"{"kind":"json","value":{"result":{"Ok":{"structuredContent":{"answers":[{"id":"type","selected":["IPA","DEB"]},{"id":"build","selected":["直接打包 258 (Recommended)"]}]}}}}}"#
+        let card = try XCTUnwrap(QuestionPresentation.parse(name: "mcp__codeg-mcp__ask_user_question", input: input, output: output))
+        XCTAssertEqual(card.questions.map(\.spec.question), ["打包吗？", "格式？"])
+        XCTAssertEqual(card.questions.first?.spec.options.first?.description, "生成安装包")
+        XCTAssertEqual(card.questions.first?.selected, ["直接打包 258 (Recommended)"])
+        XCTAssertEqual(card.questions.last?.selected, ["IPA", "DEB"])
+        XCTAssertTrue(card.questions.last?.spec.multiSelect == true)
+        XCTAssertNil(QuestionPresentation.parse(name: "Search ask_user_question", input: #"{"pattern":"ask_user_question"}"#, output: "found 10 matches"))
+        let pieces = [TurnPiece(id: "1", body: .thinking("before")), TurnPiece(id: "2", body: .question(card)),
+                      TurnPiece(id: "3", body: .thinking("after")), TurnPiece(id: "4", body: .text("done"))]
+        let split = TurnView.splitTurnPieces(pieces)
+        XCTAssertEqual(split.steps.map(\.id), ["1", "2", "3"])
+        XCTAssertEqual(split.finalOutputs.map(\.id), ["4"])
+    }
+
+    func testQuestionTextFallbackAndPrivateAnswers() throws {
+        let input = #"{"questions":[{"id":"a","question":"打包吗？","options":["继续","取消"]}]}"#
+        let body = #"User has answered your questions: "打包吗？"="继续". You can now continue with the user's answers in mind."#
+        XCTAssertEqual(QuestionPresentation.parse(name: "ask_user_question", input: input, output: "{}", content: body)?.answer, "继续")
+        let secret = #"{"questions":[{"id":"k","question":"密钥","is_secret":true},{"id":"a","question":"打包吗？"}]}"#
+        let result = #"{"answers":{"a":{"answers":["继续"]},"k":{"answers":["sensitive"]}}}"#
+        let card = try XCTUnwrap(QuestionPresentation.parse(name: "request_user_input", input: secret, output: result))
+        XCTAssertTrue(card.questions.first?.selected.isEmpty == true)
+        XCTAssertFalse(String(describing: card).contains("sensitive"))
+        XCTAssertEqual(card.questions.last?.selected, ["继续"])
     }
 
     func testInterruptedToolAndTurnErrorSplitStepsIntoSeparateGroups() {

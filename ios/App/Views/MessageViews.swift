@@ -937,8 +937,7 @@ struct TurnView: View {
     }
 
     /// Splits a compaction section into chronological step-group segments.
-    /// Tools/thinking stay in a single continuous group unless separated by a user question,
-    /// an error, or an interrupted/cancelled tool call.
+    /// Questions stay at their tool position. Only errors and interrupted tools end a group.
     nonisolated static func splitTurnSegments(_ pieces: [TurnPiece]) -> [TurnStepSegment] {
         guard !pieces.isEmpty else { return [TurnStepSegment(steps: [], finalOutputs: [])] }
 
@@ -979,7 +978,7 @@ struct TurnView: View {
         for (index, piece) in normalized.enumerated() {
             current.append(piece)
             switch piece.body {
-            case .question, .error:
+            case .error:
                 flushCurrent()
             case .toolGroup(let tools) where tools.last?.isCancelled == true:
                 let nextIsError: Bool
@@ -1004,7 +1003,7 @@ struct TurnView: View {
         var lastStepIdx = -1
         for (idx, piece) in pieces.enumerated() {
             switch piece.body {
-            case .thinking, .toolGroup, .plan, .note:
+            case .thinking, .toolGroup, .plan, .note, .question:
                 lastStepIdx = idx
             default:
                 break
@@ -1013,14 +1012,7 @@ struct TurnView: View {
         guard lastStepIdx >= 0 else {
             return ([], pieces)
         }
-        var steps: [TurnPiece] = []
-        var finals: [TurnPiece] = []
-        for (index, piece) in pieces.enumerated() {
-            if case .question = piece.body { finals.append(piece) }
-            else if index <= lastStepIdx { steps.append(piece) }
-            else { finals.append(piece) }
-        }
-        return (steps, finals)
+        return (Array(pieces.prefix(lastStepIdx + 1)), Array(pieces.dropFirst(lastStepIdx + 1)))
     }
 
     static func latestActionSummary(from steps: [TurnPiece], isLive: Bool) -> String {
@@ -1043,6 +1035,8 @@ struct TurnView: View {
                     return "更新了计划 · \(first.content) (\(done)/\(entries.count))"
                 }
                 return "更新了计划 (\(done)/\(entries.count))"
+            case .question(let card):
+                return "提问 · " + CodegPlainText.cleanSummary(card.answer ?? card.prompt, maxChars: 60)
             case .text(let text):
                 let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
                 if !cleaned.isEmpty { return cleaned }
@@ -1229,6 +1223,10 @@ struct TurnStepsCollapseGroup: View {
                     .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
                 if expanded {
                     expandedSteps
+                } else {
+                    ForEach(steps.filter { if case .question = $0.body { return true }; return false }) { piece in
+                        stepPieceView(piece)
+                    }
                 }
             }
             .animation(nil, value: expanded)
@@ -1543,7 +1541,7 @@ private struct LiveAssistantSegment: View, Equatable {
             case .steering:
                 break
             case .toolCall(let info):
-                if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput ?? info.content) {
+                if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput, content: info.content) {
                     flush(index)
                     result.append(TurnPiece(id: "question-\(info.id)", body: .question(card)))
                 } else {

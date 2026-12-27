@@ -1,47 +1,171 @@
 import Foundation
 
 struct QuestionPresentation {
-    let prompt: String
-    let answer: String?
+    struct Item {
+        let spec: QuestionSpec
+        let allowOther: Bool
+        var selected: [String] = []
 
-    static func parse(name: String, input: String?, output: String?) -> Self? {
-        let key = name.lowercased().filter { $0.isLetter }
-        guard ["askuserquestion", "askuser", "requestuserinput", "question", "提问", "询问用户"].contains(where: { key.hasSuffix($0) }) else { return nil }
-        func object(_ text: String?) -> Any? {
-            guard let text else { return nil }
-            return try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
+        var other: [String] {
+            selected.filter { value in !spec.options.contains { $0.label == value } }
         }
-        let root = object(input) as? [String: Any]
-        let items = root?["questions"] as? [[String: Any]] ?? root.map { [$0] } ?? []
-        let prompts = items.compactMap { $0["question"] as? String }
-        let prompt = prompts.isEmpty ? "智能体提问" : prompts.joined(separator: "\n")
-        if items.contains(where: { ($0["isSecret"] as? Bool) == true || ($0["is_secret"] as? Bool) == true }) {
-            return Self(prompt: prompt, answer: output == nil ? nil : "已隐藏私密回答")
+    }
+
+    let questions: [Item]
+    let answer: String?
+    var prompt: String { questions.map(\.spec.question).filter { !$0.isEmpty }.joined(separator: "\n") }
+
+    static func optionTitle(_ label: String) -> String {
+        let title = label.replacingOccurrences(of: #"(?i)^\s*\(recommended\)\s*|\s*\(recommended\)\s*$"#, with: "", options: .regularExpression)
+        return title.isEmpty ? label : title
+    }
+
+    private typealias Object = [String: Any]
+    private static let names: Set<String> = ["ask_user_question", "askuserquestion", "ask_user", "askuser",
+                                              "request_user_input", "requestuserinput", "question", "提问", "询问用户"]
+
+    private static func isQuestion(_ name: String) -> Bool {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if names.contains(key) { return true }
+        guard !key.contains(where: \.isWhitespace), key.hasPrefix("mcp__") || key.hasPrefix("codeg-mcp") || key.hasPrefix("functions.") else { return false }
+        let base = key.components(separatedBy: "__").last ?? key
+        return names.contains(base.components(separatedBy: CharacterSet(charactersIn: "/.:")).last ?? "")
+    }
+
+    private static func decoded(_ value: Any?) -> Any? {
+        guard let string = value as? String else { return value }
+        let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.first == "{" || text.first == "[" else { return text }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) ?? text
+    }
+
+    static func parse(name: String, input: String?, output: String?, content: String? = nil) -> Self? {
+        guard isQuestion(name) else { return nil }
+        let root = decoded(input) as? Object ?? [:]
+        let args = root["questions"] == nil ? (decoded(root["arguments"]) as? Object ?? root) : root
+        let raw = args["questions"] as? [Object] ?? [args]
+        var items = raw.compactMap { object -> Item? in
+            guard let spec = CodegJSONRead.question(object),
+                  !spec.question.isEmpty || !spec.options.isEmpty || spec.isSecret == true else { return nil }
+            return Item(spec: spec, allowOther: (object["allowOther"] ?? object["allow_other"]) as? Bool != false)
         }
-        guard let output, !output.isEmpty else { return Self(prompt: prompt, answer: nil) }
-        if let result = object(output) as? [String: Any], result["declined"] as? Bool == true {
-            return Self(prompt: prompt, answer: "已跳过")
-        }
-        func labels(_ value: Any, depth: Int) -> [String] {
-            guard depth < 6 else { return [] }
-            if let text = value as? String {
-                if let nested = object(text), nested is [Any] || nested is [String: Any] { return labels(nested, depth: depth + 1) }
-                return [text]
-            }
-            if let array = value as? [Any] { return array.flatMap { labels($0, depth: depth + 1) } }
-            if let dict = value as? [String: Any] {
-                for key in ["answers", "labels", "answer", "selected", "label", "text", "content"] {
-                    if let nested = dict[key] { return labels(nested, depth: depth + 1) }
+        guard !items.isEmpty else { return nil }
+        let sources = [output, content].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !sources.isEmpty else { return Self(questions: items, answer: nil) }
+        if items.allSatisfy({ $0.spec.isSecret == true }) { return Self(questions: items, answer: "已隐藏私密回答") }
+        for source in sources {
+            if let outcome = resolve(source, items: items, depth: 0) {
+                if outcome.declined { return Self(questions: items, answer: "已跳过") }
+                for index in items.indices where items[index].spec.isSecret != true {
+                    items[index].selected = outcome.picks[index] ?? []
                 }
-                return items.enumerated().flatMap { index, item -> [String] in
-                    let id = item["id"] as? String ?? "question_\(index)"
-                    guard let nested = dict[id] ?? dict[item["question"] as? String ?? ""] else { return [] }
-                    return labels(nested, depth: depth + 1)
+                let summary = items.flatMap { item in item.spec.isSecret == true ? ["已隐藏私密回答"] : item.selected }
+                return Self(questions: items, answer: summary.isEmpty ? "未选择" : summary.joined(separator: "、"))
+            }
+        }
+        return Self(questions: items, answer: "未记录答案")
+    }
+
+    private struct Outcome {
+        var declined = false
+        var picks: [Int: [String]] = [:]
+    }
+
+    private static func resolve(_ value: Any, items: [Item], depth: Int) -> Outcome? {
+        guard depth < 9 else { return nil }
+        let body = decoded(value)
+        if let object = body as? Object {
+            if object["declined"] as? Bool == true { return Outcome(declined: true) }
+            if let answers = object["answers"] as? Object {
+                var result = Outcome()
+                for (i, item) in items.enumerated() {
+                    let spec = item.spec
+                    let id = spec.id.isEmpty ? "question_\(i)" : spec.id
+                    if let answer = answers[id] ?? answers[spec.question] {
+                        result.picks[i] = labels(answer, spec: spec)
+                    }
+                }
+                if !result.picks.isEmpty { return result }
+                if answers.isEmpty && object["note"] != nil { return Outcome(declined: true) }
+            }
+            if let answers = object["answers"] as? [Any] {
+                var result = Outcome()
+                if let strings = answers as? [String], items.count == 1 {
+                    return Outcome(picks: [0: labels(strings, spec: items[0].spec)])
+                }
+                for (offset, answer) in answers.enumerated() {
+                    let fields = answer as? Object
+                    let id = fields?["id"] as? String ?? fields?["question_id"] as? String ?? ""
+                    let question = fields?["question"] as? String ?? ""
+                    let header = fields?["header"] as? String ?? ""
+                    let index: Int?
+                    if !id.isEmpty && items.contains(where: { !$0.spec.id.isEmpty }) {
+                        index = items.firstIndex { $0.spec.id == id }
+                    } else if !question.isEmpty {
+                        index = items.indices.first { i in
+                            result.picks[i] == nil && items[i].spec.question == question && (header.isEmpty || items[i].spec.header == header)
+                        }
+                    } else { index = offset }
+                    guard let index, items.indices.contains(index) else { continue }
+                    result.picks[index] = labels(answer, spec: items[index].spec)
+                }
+                if !result.picks.isEmpty || answers.isEmpty { return result }
+            }
+            for key in ["structuredContent", "structured_content", "value", "result", "Ok", "ok", "metadata", "content", "text", "output"] {
+                if let nested = object[key], let outcome = resolve(nested, items: items, depth: depth + 1) { return outcome }
+            }
+            if items.count == 1 {
+                let selected = labels(object, spec: items[0].spec)
+                if !selected.isEmpty { return Outcome(picks: [0: selected]) }
+            }
+        } else if let array = body as? [Any] {
+            for child in array {
+                if let outcome = resolve(child, items: items, depth: depth + 1) { return outcome }
+            }
+        } else if let text = body as? String {
+            let text = text.replacingOccurrences(of: "\r\n", with: "\n")
+            if text.hasPrefix("Wall time:"), let range = text.range(of: "Output:\n") {
+                return resolve(String(text[range.upperBound...]), items: items, depth: depth + 1)
+            }
+            if text.hasPrefix("The user did not answer") || text.hasPrefix("The user dismissed") || text.hasPrefix("The user has indicated they have provided enough answers") || text == "(No answer provided)" { return Outcome(declined: true) }
+            if text.hasPrefix("User has answered your questions:") || text.hasPrefix("Your questions have been answered:") {
+                var result = Outcome()
+                for (i, item) in items.enumerated() {
+                    guard let key = text.range(of: "\"\(item.spec.question)\"=\"") else { continue }
+                    let rest = text[key.upperBound...]
+                    let end = ["\", \"", "\". You can", "\" notes:", "\" selected preview:"].compactMap { rest.range(of: $0)?.lowerBound }.min() ?? rest.lastIndex(of: "\"") ?? rest.endIndex
+                    result.picks[i] = labels(String(rest[..<end]), spec: item.spec)
+                }
+                return result.picks.isEmpty ? nil : result
+            }
+            let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            var result = Outcome()
+            for i in lines.indices where i > 0 && lines[i].hasPrefix("→") {
+                if let index = items.indices.first(where: { lines[i - 1].hasSuffix(items[$0].spec.question) }) {
+                    result.picks[index] = labels(String(lines[i].dropFirst()), spec: items[index].spec)
                 }
             }
-            return []
+            if !result.picks.isEmpty { return result }
+            if items.count == 1, !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("["), text != "null" {
+                return Outcome(picks: [0: labels(text, spec: items[0].spec)])
+            }
         }
-        let result = labels(output, depth: 0).joined(separator: "、")
-        return Self(prompt: prompt, answer: result.isEmpty ? "已处理提问" : result)
+        return nil
+    }
+
+    private static func labels(_ value: Any, spec: QuestionSpec) -> [String] {
+        guard spec.isSecret != true else { return [] }
+        let object = value as? Object
+        let picks = ["selected", "labels", "answers", "answer", "label"].compactMap { object?[$0] }.first ?? value
+        var values = picks as? [String] ?? []
+        if let raw = picks as? String {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            values = spec.multiSelect && !spec.options.contains(where: { $0.label == text }) ? text.components(separatedBy: ", ") : [text]
+        }
+        if values.contains(where: { $0.hasPrefix("user_note: ") }) {
+            values = values.filter { $0 != "None of the above" }.map { $0.hasPrefix("user_note: ") ? String($0.dropFirst(11)) : $0 }
+        }
+        if let custom = object?["custom"] as? String { values += custom.components(separatedBy: "\n") }
+        return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && $0 != "(no selection)" }
     }
 }

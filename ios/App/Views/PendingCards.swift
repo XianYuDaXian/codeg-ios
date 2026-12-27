@@ -315,17 +315,82 @@ struct ChipWrap: Layout {
 
 struct AnsweredQuestionCard: View {
     let card: QuestionPresentation
+    @Environment(\.codegPalette) private var palette
+    @State private var expanded = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(card.prompt, systemImage: "questionmark.bubble")
-                .font(CodegTheme.secondary.weight(.semibold))
-            if let answer = card.answer {
-                Label(answer, systemImage: answer == "已跳过" ? "forward.end" : "checkmark.circle")
-                    .font(CodegTheme.body).foregroundStyle(CodegTheme.textSecondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "questionmark.bubble")
+                    Text(card.answer == nil ? "提问" : "提问回答").fontWeight(.semibold)
+                    Text(verbatim: card.answer ?? card.prompt).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
+                }
+                .font(CodegTheme.secondary).foregroundStyle(palette.textSecondary)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityHint(expanded ? "收起问题和选项" : "展开问题和选项")
+            if expanded {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(card.questions.indices, id: \.self) { index in
+                        question(card.questions[index], index: index)
+                    }
+                }
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border, lineWidth: 0.7))
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(CodegTheme.muted, in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func question(_ item: QuestionPresentation.Item, index: Int) -> some View {
+        let spec = item.spec
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if card.questions.count > 1 { Text("第 \(index + 1) 题") }
+                Text(spec.options.isEmpty ? "填写" : spec.multiSelect ? "多选" : "单选")
+                if let header = spec.header, !header.isEmpty { Text(verbatim: header) }
+            }.font(CodegTheme.caption).foregroundStyle(palette.textSecondary)
+            Text(verbatim: spec.question).font(CodegTheme.body.weight(.medium)).foregroundStyle(palette.text)
+            ForEach(spec.options.indices, id: \.self) { index in
+                let choice = spec.options[index]
+                option(choice.label, description: choice.description,
+                       selected: item.selected.contains(choice.label), multiple: spec.multiSelect)
+            }
+            if spec.isSecret == true {
+                Label("已隐藏私密回答", systemImage: "lock.fill").font(CodegTheme.caption)
+            } else if !item.other.isEmpty || (item.allowOther && !spec.options.isEmpty) {
+                option(spec.options.isEmpty ? "回答" : "其他", description: item.other.joined(separator: "\n"),
+                       selected: !item.other.isEmpty, multiple: spec.multiSelect)
+            }
+        }
+    }
+
+    private func option(_ label: String, description: String?, selected: Bool, multiple: Bool) -> some View {
+        let title = QuestionPresentation.optionTitle(label)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: multiple ? (selected ? "checkmark.square.fill" : "square") :
+                    (selected ? "checkmark.circle.fill" : "circle"))
+                .foregroundStyle(selected ? palette.accent : palette.textTertiary)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: title).font(CodegTheme.secondary.weight(.semibold))
+                    if title != label { Text("推荐").font(CodegTheme.micro).foregroundStyle(palette.accent).fixedSize() }
+                }
+                if let description, !description.isEmpty {
+                    Text(verbatim: description).font(CodegTheme.caption).foregroundStyle(palette.textSecondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(palette.text).padding(10)
+        .background(selected ? palette.accentSoft : palette.elevated, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? palette.accent : palette.border, lineWidth: 0.7))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
