@@ -143,10 +143,14 @@ struct LiveOverviewView: View {
             if let encoded = try? JSONEncoder().encode(value) { UserDefaults.standard.set(encoded, forKey: OverviewPreferences.storageKey) }
         }
         .onAppear { drafts = board.drafts }
-        .task(id: model.activeServerId) {
-            while !Task.isCancelled {
-                await model.refreshOverviewAssistants()
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        .background {
+            ForEach(model.displayServers, id: \.id) { server in
+                Color.clear.task(id: model.activeServerId) {
+                    while !Task.isCancelled {
+                        await model.refreshOverviewAssistants(server: server.id)
+                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    }
+                }
             }
         }
         .onDisappear {
@@ -282,7 +286,7 @@ struct LiveOverviewView: View {
     }
 
     private func openPreview(_ node: OverviewNode, anchor: OverviewCardAnchor) {
-        guard flightKey == nil || returning else { return }
+        guard (flightKey == nil || returning), board.nodes.contains(where: { $0 === node }) else { return }
         if let bot = node.assistant {
             if node.item.serverId == model.activeServerId { onOpenPersonalAgent(bot.apiBotId) }
             else { model.queueOpen(sessionId: node.item.sessionId, serverId: node.item.serverId.uuidString) }
@@ -896,11 +900,8 @@ private struct LiveOverviewCardFrame: View {
                 .buttonStyle(CodegButtonStyle())
             } else if let planText = planApprovalText {
                 Group {
-                    Text(planText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.text)
+                    MarkdownText(planText)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
                         .padding(.trailing, 4)
                 }
 

@@ -1,4 +1,67 @@
 import SwiftUI
+import MarkdownUI
+
+enum OverviewMarkdownSource {
+    static func preview(_ raw: String, streaming: Bool) -> String {
+        let prefix = ReplyLayout.preview(raw, limit: 2048, lines: 48)
+        let source = (prefix ?? raw).replacingOccurrences(of: "\r\n", with: "\n")
+        let parts = StreamingMarkdownLayout.splitSpecAware(source, isStreaming: streaming || prefix != nil)
+        return parts.map { part in
+            switch part {
+            case .markdown(let text, let complete):
+                let md = text.replacingOccurrences(of: #"(?m)^[ \t]*\[\[quote:#\d+\]\][ \t]*"#, with: "", options: .regularExpression)
+                return complete ? md : StreamingMarkdownLayout.repairIncomplete(md)
+            case .spec: return "**卡片 · 点按查看**"
+            case .pendingSpec: return streaming && prefix == nil ? "正在生成卡片…" : "**卡片 · 点按查看**"
+            }
+        }.joined(separator: "\n\n").trimmingCharacters(in: .newlines)
+    }
+}
+
+struct OverviewMarkdown: View, Equatable {
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.overviewPreferences) private var settings
+    let text: String
+    let streaming: Bool
+    let lines: Int
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.streaming == rhs.streaming && lhs.lines == rhs.lines
+    }
+
+    private var theme: Theme {
+        let size = settings.font + 1
+        return Theme.codeg(palette: palette)
+            .text { FontSize(size); ForegroundColor(palette.text) }
+            .paragraph { $0.label.relativeLineSpacing(.em(0.15)).markdownMargin(top: 0, bottom: 4) }
+            .heading1 { $0.label.markdownTextStyle { FontSize(size + 3); FontWeight(.bold) }.markdownMargin(top: 4, bottom: 2) }
+            .heading2 { $0.label.markdownTextStyle { FontSize(size + 2); FontWeight(.bold) }.markdownMargin(top: 4, bottom: 2) }
+            .heading3 { $0.label.markdownTextStyle { FontSize(size + 1); FontWeight(.semibold) }.markdownMargin(top: 3, bottom: 2) }
+            .tableCell { cell in
+                cell.label.markdownTextStyle {
+                    FontSize(max(11, size - 2))
+                    if cell.row == 0 { FontWeight(.semibold) }
+                }.padding(.horizontal, 4).padding(.vertical, 3)
+            }
+            .codeBlock { block in
+                Text(verbatim: block.content).font(.system(size: size - 1, design: .monospaced))
+                    .padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 6))
+            }
+    }
+
+    var body: some View {
+        let source = OverviewMarkdownSource.preview(text, streaming: streaming)
+        let structured = source.contains("\n") && (source.contains("|") || source.contains("```"))
+        Markdown(source)
+            .markdownTheme(theme)
+            .lineLimit(structured && lines > 3 ? nil : lines)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, maxHeight: structured && lines > 3 ? nil : CGFloat(lines) * settings.rowHeight, alignment: .topLeading)
+            .clipped()
+            .allowsHitTesting(false)
+    }
+}
 
 struct OverviewHeading: View {
     @Environment(\.codegPalette) private var palette
@@ -87,20 +150,23 @@ struct OverviewOutput<Interaction: View>: View {
                     if let agent = node.agent {
                         if !agent.thinkingText.isEmpty { line("思考", agent.thinkingText) }
                         ForEach(agent.toolCalls) { tool in line("工具", tool.title) }
-                        if !agent.outputText.isEmpty { line("回复", agent.outputText) }
+                        if !agent.outputText.isEmpty {
+                            if expanded { line("回复", agent.outputText) }
+                            else { summary(agent.outputText, streaming: agent.isRunning) }
+                        }
                         if agent.thinkingText.isEmpty && agent.outputText.isEmpty && agent.toolCalls.isEmpty {
                             line("助手", agent.childSessionId != nil ? "点按查看子会话" : (agent.isRunning ? "等待子代理输出…" : "暂无输出"))
                         }
                     } else if blocks.isEmpty {
                         let steps = node.item.state.detail?.steps ?? []
                         ForEach(steps) { step in stepLine(step, age: step.id == steps.last?.id ? 0 : 2) }
-                        if steps.isEmpty || node.ended { summary(node.item.state.displayText) }
+                        if steps.isEmpty || node.ended { summary(node.item.state.displayText, streaming: !node.ended) }
                     } else {
                         ForEach(ToolPlanParser.projecting(blocks)) { block in
                             if case .steering(let note) = block.kind {
                                 if note.isVisible { userLine(note.text.isEmpty ? "[附件]" : note.text, interjection: true) }
-                            } else if node.ended, block.id == blocks.last?.id, case .text(let text) = block.kind {
-                                summary(text)
+                            } else if case .text(let text) = block.kind {
+                                summary(text, streaming: !node.ended && block.id == blocks.last?.id)
                             } else {
                                 OverviewStepRow(block: block, age: age(of: block.id), state: node.item.state)
                                     .equatable().onTapGesture(perform: open)
@@ -149,10 +215,14 @@ struct OverviewOutput<Interaction: View>: View {
         }
     }
 
-    private func summary(_ text: String) -> some View {
-        Text(verbatim: String(text.prefix(512)).split(whereSeparator: \.isWhitespace).joined(separator: " "))
-            .font(.system(size: settings.font + 1)).lineLimit(settings.summaryLines).lineSpacing(3)
-            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture(perform: open)
+    private func summary(_ text: String, streaming: Bool = false) -> some View {
+        OverviewMarkdown(text: text, streaming: streaming, lines: settings.summaryLines).equatable()
+            .background(Color.clear).contentShape(Rectangle()).onTapGesture(perform: open)
+    }
+
+    private func inlinePrompt(_ source: String) -> Text {
+        let value = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        return Text(value ?? AttributedString(source))
     }
 
     @ViewBuilder private func userLine(_ text: String, interjection: Bool = false) -> some View {
@@ -163,8 +233,8 @@ struct OverviewOutput<Interaction: View>: View {
                 ViewThatFits(in: .horizontal) {
                     let normalized = String(text.prefix(180)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
                     let compact = settings.limited(normalized)
-                    if compact == normalized { Text(verbatim: compact).fixedSize() }
-                    Text(verbatim: compact).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
+                    if compact == normalized { inlinePrompt(compact).fixedSize() }
+                    inlinePrompt(compact).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
                         .clipped().mask(LinearGradient(stops: [.init(color: .white, location: 0.85),
                                                               .init(color: .clear, location: 1)],
                                                      startPoint: .leading, endPoint: .trailing))

@@ -36,6 +36,22 @@ final class CodegClient {
         return entry.row
     }
 
+    private struct OverviewEnvelope: Decodable { let summary: DbConversationSummary }
+
+    func fetchOverviewSummary(_ id: Int) async throws -> DbConversationSummary? {
+        if let cached = overviewSummary(id) { return cached }
+        let response: OverviewEnvelope = try await call("get_folder_conversation", args: ["conversationId": id, "tailTurns": 1])
+        guard response.summary.id == id else { return nil }
+        rememberOverviewSummary(response.summary)
+        return response.summary
+    }
+
+    private func rememberOverviewSummary(_ row: DbConversationSummary) {
+        if overviewRows.count >= 128, overviewRows[row.id] == nil,
+           let oldest = overviewRows.min(by: { $0.value.date < $1.value.date })?.key { overviewRows[oldest] = nil }
+        overviewRows[row.id] = (Date(), row)
+    }
+
     func overviewFolder(_ id: Int) async throws -> FolderDetail? {
         if let cached = overviewFolders, Date().timeIntervalSince(cached.date) < 60 {
             return cached.rows.first { $0.id == id }
@@ -55,8 +71,6 @@ final class CodegClient {
         try Task.checkCancellation()
         let detail = response.detail
         guard detail.summary.id == id else { return nil }
-        if overviewRows.count >= 32 { overviewRows.removeAll(keepingCapacity: true) }
-        overviewRows[id] = (Date(), detail.summary)
         // A foreground request may have filled the cache while the preview was in flight.
         if bytes <= 2 * 1024 * 1024, detail.turns.count <= HistoryWindow.coldStart,
            historyCache.object(forKey: key) === prior,
@@ -68,7 +82,9 @@ final class CodegClient {
 
     func history(_ args: [String: Int]) async throws -> (ChatHistoryWithUsage, Int) {
         let data = try await perform("get_folder_conversation", args: args)
-        return (try await Self.decodeBody(ChatHistoryWithUsage.self, data), data.count)
+        let response = try await Self.decodeBody(ChatHistoryWithUsage.self, data)
+        if response.detail.summary.id == args["conversationId"] { rememberOverviewSummary(response.detail.summary) }
+        return (response, data.count)
     }
 
     private nonisolated static func decodeBody<T: Decodable>(_ type: T.Type, _ data: Data) async throws -> T {

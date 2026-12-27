@@ -42,23 +42,105 @@ final class OverviewBoard: ObservableObject {
     var zoom: CGFloat = 1
     var drafts: [String: String] = [:]
 
-    func insertAssistant(_ node: OverviewNode) { nodes.append(node) }
+    private var assistantIDs: [UUID: Set<Int>] = [:]
+    private var dismissedAssistants = Set<String>()
+    private var rosters: [UUID: [PersonalAgentRosterEntry]] = [:]
 
-    func removeAssistant(_ node: OverviewNode) {
-        nodes.removeAll { $0.id == node.id }
-        placements[node.id] = nil
-        for child in nodes where child.parent == node.id { child.parent = nil }
+    func syncAssistants(_ bots: [PersonalAgentRosterEntry], server: UUID, name: String,
+                        live: [LiveActivitySnapshot] = []) {
+        rosters[server] = bots
+        let sessions = Set(live.filter { $0.serverId == server }.map(\.sessionId))
+        let running = bots.filter { $0.needsOverview || sessions.contains($0.overviewSession) }
+        let current = Set(running.map(\.overviewSession))
+        let prefix = ActivityCoordinator.activityKey(serverId: server.uuidString, sessionId: "")
+        dismissedAssistants = dismissedAssistants.filter { !$0.hasPrefix(prefix) || current.contains(String($0.dropFirst(prefix.count))) }
+        let jobs = bots.flatMap { $0.live.workOnHand.compactMap(\.conversationId) }
+        if !jobs.isEmpty {
+            assistantIDs[server, default: []].formUnion(jobs)
+            purgeAssistantChats()
+        }
+        for node in nodes where node.item.serverId == server && node.assistant != nil && !current.contains(node.item.sessionId) {
+            remove(node)
+        }
+        guard visible else { return }
+        for bot in running {
+            let key = prefix + bot.overviewSession
+            guard !dismissedAssistants.contains(key) else { continue }
+            let existing = nodes.first { $0.id == key }
+            let waiting = bot.live.attention == "needs_you" || live.contains {
+                $0.serverId == server && $0.sessionId == bot.overviewSession && $0.isWaiting
+            }
+            if let existing, existing.assistant == bot, existing.item.serverName == name, existing.item.isWaiting == waiting { continue }
+            let now = Date().timeIntervalSince1970 * 1000
+            let state = CodegActivityAttributes.ContentState(turnId: bot.overviewSession,
+                activityState: waiting ? CodegActivityState.waiting : CodegActivityState.running,
+                startedAt: existing?.item.state.startedAt ?? now, updatedAt: now, sessionTitle: bot.displayName,
+                agentName: "个人助手", phaseLabel: waiting ? "等待确认" : "执行", summaryText: bot.latestAction)
+            let item = LiveActivitySnapshot(key: key, serverId: server, serverName: name, sessionId: bot.overviewSession,
+                conversationId: nil, sessionTitle: bot.displayName, state: state, relevanceScore: 0)
+            let node = existing ?? OverviewNode(item)
+            node.assistant = bot
+            node.item = item
+            if existing == nil { nodes.append(node) }
+        }
     }
 
-    func close(_ node: OverviewNode) {
-        if active.contains(node.id) || node.agent != nil { hidden.insert(node.id) }
+    // Assistant segments are omitted from list_all_conversations. Only a detail summary
+    // can reliably distinguish them from an ordinary user chat with the same title.
+    func chatItems(_ items: [LiveActivitySnapshot], summary: (UUID, Int) -> DbConversationSummary?) -> [LiveActivitySnapshot] {
+        var result: [LiveActivitySnapshot] = []
+        let existing = Set(nodes.filter { $0.agent == nil && !$0.ended }.map(\.id))
+        for item in items where !item.sessionId.hasPrefix("pa:") {
+            guard let id = item.conversationId else { result.append(item); continue }
+            let server = item.serverId
+            let row = summary(server, id)
+            var cursor: Int? = id
+            var visited = Set<Int>()
+            var internalChat = false
+            while let next = cursor, visited.insert(next).inserted {
+                if assistantIDs[server]?.contains(next) == true { internalChat = true; break }
+                guard let entry = next == id ? row : summary(server, next) else { break }
+                if ConversationListing.isAssistantConversation(entry) { internalChat = true; break }
+                cursor = entry.parentId
+            }
+            if internalChat { assistantIDs[server, default: []].formUnion(visited) }
+            else if row != nil || existing.contains(item.key) { result.append(item) }
+        }
+        return result
+    }
+
+    private func purgeAssistantChats() {
+        var removed = Set<String>()
+        for node in nodes {
+            if let id = node.item.conversationId, assistantIDs[node.item.serverId]?.contains(id) == true { removed.insert(node.id) }
+        }
+        guard !removed.isEmpty else { return }
+        var count: Int
+        repeat {
+            count = removed.count
+            for node in nodes where node.parent.map(removed.contains) == true { removed.insert(node.id) }
+        } while count != removed.count
+        for node in nodes where removed.contains(node.id) { remove(node) }
+    }
+
+    private func remove(_ node: OverviewNode) {
+        node.subscriptions.removeAll()
         nodes.removeAll { $0.id == node.id }
         placements[node.id] = nil
         drafts[node.id] = nil
     }
 
+    func close(_ node: OverviewNode) {
+        if active.contains(node.id) || node.agent != nil { hidden.insert(node.id) }
+        if node.assistant != nil { dismissedAssistants.insert(node.id) }
+        remove(node)
+    }
+
     func forget(server: UUID) {
         for node in nodes where node.item.serverId == server { close(node) }
+        assistantIDs[server] = nil
+        rosters[server] = nil
+        dismissedAssistants = dismissedAssistants.filter { !$0.hasPrefix(server.uuidString.lowercased() + "|") }
         hidden = hidden.filter { !$0.lowercased().hasPrefix(server.uuidString.lowercased() + "|") }
     }
 
@@ -79,16 +161,30 @@ final class OverviewBoard: ObservableObject {
     }
 
     func sync(_ items: [LiveActivitySnapshot], model: AppModel) {
-        sync(items.filter { !$0.sessionId.hasPrefix("pa:") }, parentID: model.liveParentConversationId(for:), session: model.liveChatSession(for:))
+        model.syncOverviewAssistants()
+        let chats = chatItems(items, summary: model.overviewSummary(server:id:))
+        purgeAssistantChats()
+        // Keep provenance across late terminal frames, but release it once activity and cards are gone.
+        let tracked = Dictionary(grouping: items + nodes.map(\.item), by: \.serverId)
+        for server in assistantIDs.keys {
+            let ids = (tracked[server] ?? []).compactMap(\.conversationId)
+            let jobs = (rosters[server] ?? []).flatMap { $0.live.workOnHand.compactMap(\.conversationId) }
+            assistantIDs[server]?.formIntersection(ids + jobs)
+        }
+        sync(chats, parentID: model.liveParentConversationId(for:), session: model.liveChatSession(for:))
+        let botKeys = Set(items.filter { $0.sessionId.hasPrefix("pa:") }.map(\.key)).union(rosters.flatMap { server, bots in
+            bots.filter(\.needsOverview).map { ActivityCoordinator.activityKey(serverId: server.uuidString, sessionId: $0.overviewSession) }
+        })
+        let waiting = items.contains(where: \.isWaiting) || rosters.values.contains { $0.contains { $0.live.attention == "needs_you" } }
+        let unresolved = items.filter { item in
+            guard let id = item.conversationId, assistantIDs[item.serverId]?.contains(id) != true else { return false }
+            return model.overviewSummary(server: item.serverId, id: id) == nil
+        }
+        let chatKeys = Set(chats.map(\.key)).union(unresolved.map(\.key))
+        model.overviewBadge.update(count: chatKeys.count + botKeys.count, waiting: waiting)
         if visible {
-            model.syncOverviewAssistants()
-            for parent in nodes where parent.item.serverId != model.activeServerId {
-                guard let bot = parent.assistant else { continue }
-                for work in bot.currentWork {
-                    if let id = work.conversationId, let child = nodes.first(where: { $0.item.serverId == parent.item.serverId && $0.item.conversationId == id }) {
-                        link(child, to: parent.id)
-                    }
-                }
+            for item in unresolved {
+                if let id = item.conversationId { model.resolveOverviewSummary(server: item.serverId, id: id) }
             }
         }
     }
@@ -96,6 +192,11 @@ final class OverviewBoard: ObservableObject {
     func sync(_ items: [LiveActivitySnapshot], parentID: (LiveActivitySnapshot) -> Int?,
               session: (LiveActivitySnapshot) -> ChatSession?) {
         guard visible || !nodes.isEmpty || !hidden.isEmpty else { return }
+        let items = items.filter { item in
+            guard !item.sessionId.hasPrefix("pa:") else { return false }
+            guard let id = item.conversationId else { return true }
+            return assistantIDs[item.serverId]?.contains(id) != true
+        }
         let keys = Set(items.map(\.key))
         hidden.subtract(active.subtracting(keys))
         active = keys
@@ -166,7 +267,7 @@ final class OverviewBoard: ObservableObject {
     }
 
     private func updateAgents(_ agents: [SubagentItem], tasks: [AsyncTaskRecord], parent: OverviewNode, chat: ChatSession) {
-        guard !agents.isEmpty || !tasks.isEmpty else { return }
+        guard nodes.contains(where: { $0 === parent }), !agents.isEmpty || !tasks.isEmpty else { return }
         let tools = Set((chat.liveBlocks.isEmpty ? parent.frozen : chat.liveBlocks).compactMap { block -> String? in
             if case .toolCall(let info) = block.kind { return info.id }; return nil
         })

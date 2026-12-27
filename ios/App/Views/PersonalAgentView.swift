@@ -1024,6 +1024,7 @@ private struct PersonalAgentContent: View {
     var onShareText: (String) -> Void
     var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
+    @StateObject private var review = DictationReview()
     @StateObject private var noLiveWork = LiveBlocksStore()
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
@@ -1530,6 +1531,7 @@ private struct PersonalAgentContent: View {
                 PersonalAgentComposerBar(
                     session: session,
                     voiceUI: voiceUI,
+                    review: review,
                     replyToRow: $replyToRow
                 )
             }
@@ -1538,6 +1540,7 @@ private struct PersonalAgentContent: View {
             .padding(.bottom, 8)
             .background(palette.background.ignoresSafeArea(edges: .bottom))
         }
+        .overlay { DictationOverlay(review: review, voice: voiceUI) }
     }
 
     @ViewBuilder private var activeWorkLine: some View {
@@ -2554,6 +2557,7 @@ private struct PATimelineRowView: View {
 private struct PersonalAgentComposerBar: View {
     @ObservedObject var session: PersonalAgentSession
     @ObservedObject var voiceUI: VoiceUIState
+    @ObservedObject var review: DictationReview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2589,9 +2593,41 @@ private struct PersonalAgentComposerBar: View {
         uploadCount == 0 && (!trimmed.isEmpty || !attachments.isEmpty)
     }
 
+    private var canSendDictation: Bool { trimmed.isEmpty && uploadCount == 0 && loadedDraftKey == paDraftKey }
+
+    private func handleDictationPress(_ press: DictationPress) {
+        review.handle(press, model: model, destination: paDraftKey, sessionId: nil, server: model.activeServerId) {
+            guard trimmed.isEmpty, loadedDraftKey == paDraftKey else { return false }
+            isFocused = false
+            morphTask?.cancel()
+            morphHighlightIndex = nil
+            morphDimmedSuffixCount = 0
+            applySpeech = false
+            speechRevision = nil
+            return true
+        }
+    }
+
+    private func commitDictation() {
+        guard let result = review.takeResult(voiceUI, destination: paDraftKey, canSend: canSendDictation) else { return }
+        speechBase = trimmed.isEmpty ? "" : text + " "
+        speechRevision = voiceUI.speechFinalRevisionToken
+        text = speechBase + result.text
+        if result.action == .send { sendNow() }
+        else { isFocused = true }
+    }
+
     var body: some View {
+        composer
+            .onChange(of: canSendDictation, initial: true) { _, allowed in review.canSend = allowed }
+            .onChange(of: review.action) { _, action in
+                if action != nil { commitDictation() }
+            }
+    }
+
+    private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if voiceUI.isRecording {
+            if voiceUI.isRecording && review.recording == nil {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
@@ -2689,6 +2725,7 @@ private struct PersonalAgentComposerBar: View {
                     isDark: palette.appearance != .paper,
                     dimmedSuffixCount: activeDimmedSuffixCount,
                     highlightCharIndex: morphHighlightIndex,
+                    onDictationPress: model.isSpeechInputAvailable ? handleDictationPress : nil,
                     onPastePayloads: { payloads in
                         uploadPasted(payloads)
                     }
@@ -2796,9 +2833,11 @@ private struct PersonalAgentComposerBar: View {
             handlePendingPAAction()
         }
         .onDisappear {
+            review.dismiss(model)
             persistCurrentDraft()
         }
         .onChange(of: paDraftKey) { _, _ in
+            review.dismiss(model)
             syncDraftForCurrentKey()
         }
         .onChange(of: text) { _, _ in

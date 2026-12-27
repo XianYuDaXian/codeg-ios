@@ -165,7 +165,7 @@ struct OverviewCanvas<Card: View>: View {
         .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous).strokeBorder(palette.borderStrong, lineWidth: 0.8))
         .contextMenu {
-            Button("打开会话", systemImage: "arrow.up.left.and.arrow.down.right", action: open)
+            Button(node.assistant == nil ? "打开会话" : "打开个人助手", systemImage: "arrow.up.left.and.arrow.down.right", action: open)
             Button("移除卡片", systemImage: "xmark", role: .destructive) { close(node) }
         }
         .accessibilityAction(named: "移除卡片") { close(node) }

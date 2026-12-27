@@ -290,7 +290,7 @@ struct RootView: View {
         }
         .onChange(of: model.activeServerId) { previous, next in
             guard previous != next, previous != nil else { return }
-            if model.pendingOpenConversationId != nil {
+            if model.pendingOpenPersonalBotId != nil || model.pendingOpenConversationId != nil {
                 _ = openPending()
             } else if model.pendingOpenExternalSessionId == nil {
                 if let saved = model.loadLastViewedDestination() {

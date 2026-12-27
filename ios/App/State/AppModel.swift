@@ -211,7 +211,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var agents: [AcpAgentInfo] = []
     @Published private(set) var assistants: [AssistantInfo] = []
     @Published private(set) var personalBots: [PersonalAgentRosterEntry] = [] {
-        didSet { if overviewBoard.visible { syncOverviewAssistants() } }
+        didSet { overviewBoard.sync(liveSessions, model: self) }
     }
     @Published private(set) var conversationTags: [ConversationTagInfo] = []
     @Published private(set) var ksRulesByAgent: [String: KsRulesResponse] = [:]
@@ -344,6 +344,7 @@ final class AppModel: ObservableObject {
     private weak var activeChatSession: ChatSession? {
         didSet { if oldValue !== activeChatSession { objectWillChange.send() } }
     }
+    private var overviewLookups = Set<BackgroundChatKey>()
     private var backgroundChats: [BackgroundChatKey: ChatSession] = [:]
     private let remoteActivities = RemoteActivityStreams()
 
@@ -518,7 +519,6 @@ final class AppModel: ObservableObject {
         activity.onSnapshotsChanged = { [weak self] items in
             guard let self else { return }
             self.liveSessions = items
-            self.overviewBadge.update(count: items.count, waiting: items.contains(where: \.isWaiting))
             self.overviewBoard.sync(items, model: self)
         }
         activity.onOverviewEnd = { [weak self] item in
@@ -757,12 +757,29 @@ final class AppModel: ObservableObject {
         return remoteActivities.cachedSummary(server: serverId, id: conversationId)
     }
 
+    func overviewSummary(server: UUID, id: Int) -> DbConversationSummary? {
+        let api = server == activeServerId ? client : remoteClients[server]?.client
+        return liveConversationSummary(serverId: server, conversationId: id) ?? api?.overviewSummary(id)
+    }
+
+    func resolveOverviewSummary(server: UUID, id: Int) {
+        let key = BackgroundChatKey(serverId: server, conversationId: id)
+        guard let api = clientForServer(server.uuidString), overviewLookups.insert(key).inserted else { return }
+        Task { [weak self] in
+            defer { self?.overviewLookups.remove(key) }
+            let row = try? await api.fetchOverviewSummary(id)
+            guard let self, row != nil, self.clientForServer(server.uuidString) === api,
+                  self.overviewBoard.visible else { return }
+            self.overviewBoard.sync(self.liveSessions, model: self)
+        }
+    }
+
     func liveParentConversationId(for item: LiveActivitySnapshot) -> Int? {
         if let parentId = liveChatSession(for: item)?.parentConversationId {
             return parentId
         }
         if let cid = item.conversationId {
-            return liveConversationSummary(serverId: item.serverId, conversationId: cid)?.parentId
+            return overviewSummary(server: item.serverId, id: cid)?.parentId
         }
         return nil
     }
@@ -1416,20 +1433,22 @@ final class AppModel: ObservableObject {
         pendingQuoteText = trimmed
     }
 
-    func refreshOverviewAssistants() async {
-        await refreshPersonalBots()
-        for server in displayServers where server.id != activeServerId {
-            guard !Task.isCancelled, overviewBoard.visible else { return }
-            guard let client = clientForServer(server.id.uuidString),
-                  let bots = try? await client.listPersonalAgentBots(), !Task.isCancelled,
-                  clientForServer(server.id.uuidString) === client, server.id != activeServerId else { continue }
-            overviewBoard.syncAssistants(bots, server: server.id, name: server.name)
+    func refreshOverviewAssistants(server: UUID) async {
+        guard overviewBoard.visible else { return }
+        if server == activeServerId {
+            await refreshPersonalBots()
+        } else if let api = clientForServer(server.uuidString),
+                  let bots = try? await api.listPersonalAgentBots(), !Task.isCancelled,
+                  overviewBoard.visible, clientForServer(server.uuidString) === api, server != activeServerId,
+                  let name = servers.first(where: { $0.id == server })?.name {
+            overviewBoard.syncAssistants(bots, server: server, name: name, live: liveSessions)
+            overviewBoard.sync(liveSessions, model: self)
         }
     }
 
     func syncOverviewAssistants() {
         guard let server = activeServer else { return }
-        overviewBoard.syncAssistants(personalBots, server: server.id, name: server.name)
+        overviewBoard.syncAssistants(personalBots, server: server.id, name: server.name, live: liveSessions)
     }
 
     func refreshPersonalBots() async {

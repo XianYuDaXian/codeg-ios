@@ -346,46 +346,27 @@ struct ComposerBar: View {
     }
 
     private func handleDictationPress(_ press: DictationPress) {
-        switch press {
-        case .began:
-            guard !voiceUI.isRecording, !voiceUI.isStoppingSpeech, !session.isCompacting,
-                  text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        review.handle(press, model: model, destination: draftKey,
+                      sessionId: session.conversationId.map(String.init), server: session.serverId) {
+            guard !session.isCompacting, trimmed.isEmpty else { return false }
             isInputFocused = false
             morphTask?.cancel()
             applySpeech = false
             speechRevision = nil
-            model.startSpeech(sessionId: session.conversationId.map(String.init), serverID: session.serverId)
-            if voiceUI.isRecording { review.begin(voiceUI.recordingID) }
-        case .moved(let y):
-            guard review.recording == voiceUI.recordingID else { return }
-            review.move(y)
-        case .ended(let y):
-            guard review.recording == voiceUI.recordingID else { return }
-            review.move(y)
-            if review.cancelling { dismissReview() }
-            else if voiceUI.isRecording { toggleMic() }
-        case .cancelled: dismissReview()
+            return true
         }
-    }
-
-    private func dismissReview() {
-        guard let id = review.recording else { return }
-        review.close()
-        if id == voiceUI.recordingID { model.cancelSpeech() }
     }
 
     private var canSendDictation: Bool {
         session.isConnected && !session.isCompacting && !loadingPhotos && uploadCount == 0 && trimmed.isEmpty
     }
 
-    private func commitDictation(_ action: DictationReview.Action) {
-        guard let value = review.readyText(voiceUI) else { return }
-        let shouldSend = action == .send && canSendDictation
-        review.close()
+    private func commitDictation() {
+        guard let result = review.takeResult(voiceUI, destination: draftKey, canSend: canSendDictation) else { return }
         speechBase = trimmed.isEmpty ? "" : text + " "
         speechRevision = voiceUI.speechFinalRevisionToken
-        text = speechBase + value
-        if shouldSend {
+        text = speechBase + result.text
+        if result.action == .send {
             syncKsSelectionAfterEdit()
             if session.isPrompting { sendInterjection() } else { send() }
         } else {
@@ -397,7 +378,7 @@ struct ComposerBar: View {
         attachmentContent
         .onChange(of: canSendDictation, initial: true) { _, allowed in review.canSend = allowed }
         .onChange(of: review.action) { _, action in
-            if let action { commitDictation(action) }
+            if action != nil { commitDictation() }
         }
         .onChange(of: session.isCompacting) { _, active in
             guard active else { return }
@@ -438,11 +419,11 @@ struct ComposerBar: View {
             }
         }
         .onDisappear {
-            dismissReview()
+            review.dismiss(model)
             persistCurrentDraft()
         }
         .onChange(of: draftKey) { _, _ in
-            dismissReview()
+            review.dismiss(model)
             syncDraftForCurrentKey()
         }
         .onChange(of: model.pendingAttachments.count) { _, _ in

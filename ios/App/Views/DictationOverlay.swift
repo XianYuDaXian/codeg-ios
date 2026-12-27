@@ -16,7 +16,10 @@ final class DictationReview: ObservableObject {
     @Published var showOriginal = false
     var cancelling: Bool { displacement >= 72 }
 
-    func begin(_ id: UUID) {
+    private var destination: String?
+
+    func begin(_ id: UUID, destination: String? = nil) {
+        self.destination = destination
         action = nil
         displacement = 0
         showOriginal = false
@@ -30,8 +33,41 @@ final class DictationReview: ObservableObject {
     }
 
     func close() {
+        destination = nil
         recording = nil
         action = nil
+    }
+
+    func handle(_ press: DictationPress, model: AppModel, destination: String,
+                sessionId: String?, server: UUID?, prepare: () -> Bool) {
+        let voice = model.voiceUI
+        switch press {
+        case .began:
+            guard recording == nil, !voice.isRecording, !voice.isStoppingSpeech, prepare() else { return }
+            model.startSpeech(sessionId: sessionId, serverID: server)
+            if voice.isRecording { begin(voice.recordingID, destination: destination) }
+        case .moved(let y):
+            if recording == voice.recordingID { move(y) }
+        case .ended(let y):
+            guard recording == voice.recordingID else { return }
+            move(y)
+            if cancelling { dismiss(model) }
+            else if voice.isRecording { model.stopSpeech() }
+        case .cancelled: dismiss(model)
+        }
+    }
+
+    func dismiss(_ model: AppModel) {
+        guard let id = recording else { return }
+        close()
+        if id == model.voiceUI.recordingID { model.cancelSpeech() }
+    }
+
+    func takeResult(_ voice: VoiceUIState, destination: String, canSend: Bool) -> (action: Action, text: String)? {
+        guard let action, let text = readyText(voice) else { return nil }
+        defer { close() }
+        guard self.destination == destination else { return nil }
+        return (action == .send && canSend ? .send : .edit, text)
     }
 
     func request(_ choice: Action, voice: VoiceUIState) {
@@ -88,9 +124,7 @@ struct DictationOverlay: View {
     }
     private var accent: Color { cancelling ? Color(red: 1, green: 0.42, blue: 0.4) : Color(red: 0.32, green: 0.84, blue: 0.59) }
     private func discard() {
-        guard review.recording == voice.recordingID else { return }
-        review.close()
-        model.cancelSpeech()
+        review.dismiss(model)
     }
 
     var body: some View {
