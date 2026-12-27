@@ -326,7 +326,7 @@ struct ToolPlanParser {
     }
 
     mutating func apply(toolName: String, input: String?) -> [PlanEntry]? {
-        guard mayBePlanTool(toolName: toolName, input: input),
+        guard Self.mayBePlanTool(toolName: toolName, input: input),
               let input,
               let root = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
         let dict = (root["arguments"] as? [String: Any]) ?? (root["input"] as? [String: Any]) ?? root
