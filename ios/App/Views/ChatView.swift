@@ -382,14 +382,38 @@ private final class ChatDisplayLinkProxy: NSObject {
     }
 }
 
+// Observe the press without competing with buttons, selection or the scroll pan.
+private final class TranscriptPressObserver: UIGestureRecognizer {
+    weak var owner: ChatScrollController?
+    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        owner?.press.begin()
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func reset() {
+        super.reset()
+        owner?.press.end()
+    }
+}
+
+@Observable final class TranscriptPress {
+    @ObservationIgnored weak var source: LiveBlocksStore?
+    private(set) var frozen: [LiveBlock]?
+    func begin() { if frozen == nil { frozen = source?.blocks } }
+    func end() { if frozen != nil { frozen = nil } }
+}
+
 final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognizerDelegate {
+    let press = TranscriptPress()
+    private weak var pressObserver: TranscriptPressObserver?
     struct ExpansionAnchor: Equatable {
         let sessionKey: String
         let turnId: String
         let groupId: String
         let headerScrollId: String
         let targetViewportY: CGFloat?
-        let wasNearBottom: Bool
         let generation: UInt64
     }
 
@@ -480,6 +504,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         stickToBottom
             && !blocksAutoFollowForExpansion
             && !isUserInteracting
+            && press.frozen == nil
             && !isBlockingAutoFollowWriter
     }
     var isSmoothScrollingToBottom: Bool { activeWriter == .manualScrollToBottom && smoothScrollState != nil }
@@ -589,6 +614,10 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             disableDescendantScrollsToTop(in: sv)
             return
         }
+        if let observer = pressObserver {
+            observer.view?.removeGestureRecognizer(observer)
+            press.end()
+        }
         if let prev = scrollView, let tap = keyboardTapRecognizer {
             prev.removeGestureRecognizer(tap)
             keyboardTapRecognizer = nil
@@ -606,6 +635,13 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         tap.delaysTouchesBegan = false
         tap.delegate = self
         sv.addGestureRecognizer(tap)
+        let observer = TranscriptPressObserver(target: nil, action: nil)
+        observer.owner = self
+        observer.cancelsTouchesInView = false
+        observer.delaysTouchesBegan = false
+        observer.delaysTouchesEnded = false
+        sv.addGestureRecognizer(observer)
+        pressObserver = observer
         keyboardTapRecognizer = tap
 
         lastObservedOffsetY = sv.contentOffset.y
@@ -829,6 +865,10 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         lastObservedDistanceFromBottom = currentDist
 
         let flags = interactionFlags(sv)
+        if flags.tracking && !flags.dragging && press.frozen != nil {
+            recomputeNearBottom(sv)
+            return
+        }
         if flags.tracking || flags.dragging {
             if activeWriter != .userDrag {
                 dismissedKeyboardForCurrentDrag = false
@@ -853,7 +893,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
                 // Preserve the last drag's bottom intent until the size observer catches up.
                 stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
             } else if activeWriter == .expandAnchor {
-                // Counteract SwiftUI's `.defaultScrollAnchor(.bottom)` shifting offset during expansion.
+                // Keep the tapped header in place as lazy rows resolve their heights.
                 pinActiveExpansionIfNeeded(in: sv, event: "expand_sync_offset")
                 recomputeNearBottom(sv)
                 return
@@ -951,7 +991,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             recomputeNearBottom(sv)
             return
         }
-        if stickToBottom, !interacting {
+        if stickToBottom, !interacting, press.frozen == nil {
             // Never interrupt an active rubber-band bounce on contentSize growth.
             if smooth && isBouncing(sv) {
                 recomputeNearBottom(sv)
@@ -1176,7 +1216,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         }
 
         let flags = interactionFlags(sv)
-        if flags.tracking || flags.dragging {
+        if flags.tracking || flags.dragging || press.frozen != nil {
             cancelPendingOperations(nextWriter: .userDrag, reason: "manual_bottom_user_interrupt")
             stickToBottom = false
             recomputeNearBottom(sv)
@@ -1234,7 +1274,6 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             return
         }
 
-        let wasNearBottom = distanceFromBottom(sv) <= 24
         let headerY = headerViewportY(for: groupId, in: sv)
         anchors[groupId] = ExpansionAnchor(
             sessionKey: scope,
@@ -1242,7 +1281,6 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             groupId: groupId,
             headerScrollId: headerScrollId,
             targetViewportY: headerY,
-            wasNearBottom: wasNearBottom,
             generation: gen
         )
         recordDebug(
@@ -1304,9 +1342,13 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     ) {
         guard scope == sessionKey,
               gen == operationGeneration,
-              activeWriter == .expandAnchor,
-              let sv = scrollView,
-              !isUserInteracting(sv) else { return }
+              activeWriter == .expandAnchor else { return }
+        guard let sv = scrollView, !isUserInteracting(sv) else {
+            if isFinal {
+                cancelPendingOperations(reason: "interrupted_expandAnchor")
+            }
+            return
+        }
 
         sv.layoutIfNeeded()
         if let anchor = anchors[groupId],
@@ -1344,13 +1386,7 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             activeExpandGroupId = nil
             activeExpandTurnId = nil
             activeWriter = .none
-            if isLatestTurn(turnId),
-               !blocksAutoFollowForExpansion,
-               anchors[groupId]?.wasNearBottom == true,
-               // One short step can move the anchored header by more than the button threshold.
-               distanceFromBottom(sv) <= 80 {
-                stickToBottom = true
-            }
+            stickToBottom = false
         }
     }
 
@@ -1654,9 +1690,14 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     ) {
         guard scope == sessionKey,
               gen == operationGeneration,
-              activeWriter == .collapseRestore,
-              let sv = scrollView,
-              !isUserInteracting(sv) else { return }
+              activeWriter == .collapseRestore else { return }
+        guard let sv = scrollView, !isUserInteracting(sv) else {
+            if isFinal {
+                cancelPendingOperations(reason: "interrupted_collapseRestore")
+                anchors.removeValue(forKey: groupId)
+            }
+            return
+        }
 
         sv.layoutIfNeeded()
         if let currentY = headerViewportY(for: groupId, in: sv) {
@@ -2058,7 +2099,7 @@ struct ChatContent: View {
                                         .id(NavTurnItem.pendingID)
                                     }
                                     if !session.liveStore.blocks.isEmpty || session.isPrompting {
-                                        LiveTurnView(live: session.liveStore, isPrompting: session.isPrompting)
+                                        LiveTurnView(live: session.liveStore, isPrompting: session.isPrompting, press: scrollController.press)
                                             .id(LiveTurnView.outerAnchorId)
                                     }
                                 }
@@ -2071,7 +2112,6 @@ struct ChatContent: View {
                             }
                             .background(ChatScrollViewFinder(controller: scrollController))
                         }
-                        .defaultScrollAnchor(.bottom)
                         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
                             let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
                             scrollController.trace("keyboard_will endY=\(frame?.minY ?? -1) height=\(frame?.height ?? -1)")
@@ -2243,6 +2283,7 @@ struct ChatContent: View {
                             scrollTargetTurnId = nil
                         }
                         .onAppear {
+                            scrollController.press.source = session.liveStore
                             trackedFirstTurnId = session.turns.first?.id
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
@@ -2250,7 +2291,7 @@ struct ChatContent: View {
                                 model.setVisibleConversationId(cid)
                             }
                             scrollController.trace("appear turns=\(session.turns.count) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
-                            if !didInitialScroll && !session.turns.isEmpty {
+                            if !didInitialScroll && (!session.turns.isEmpty || hasLiveTurn) {
                                 scrollController.requestInitialBottom()
                                 didInitialScroll = true
                             }
@@ -2283,41 +2324,6 @@ struct ChatContent: View {
                         .zIndex(3)
                     }
 
-                    // Isolate the floating button's animation so toggling `isNearBottom` never animates the ScrollView itself.
-                    VStack(spacing: 0) {
-                        if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
-                            Button {
-                                scrollController.configureSession(scrollSessionKey)
-                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                                scrollController.scrollToBottom(
-                                    animated: true,
-                                    reduceMotion: reduceMotion,
-                                    fallbackScroll: {
-                                        if reduceMotion {
-                                            proxy.scrollTo("chat-bottom", anchor: .bottom)
-                                        } else {
-                                            withAnimation(.easeOut(duration: 0.25)) {
-                                                proxy.scrollTo("chat-bottom", anchor: .bottom)
-                                            }
-                                        }
-                                    }
-                                )
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundStyle(palette.text)
-                                    .frame(width: 40, height: 40)
-                                    .background(palette.elevated, in: Circle())
-                                    .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
-                                    .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
-                            }
-                            .buttonStyle(CodegButtonStyle())
-                            .accessibilityLabel("回到底部")
-                            .padding(.bottom, 12)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
                 }
             }
         }
@@ -2347,21 +2353,6 @@ struct ChatContent: View {
                     }
             }
         )
-        .overlay {
-            if session.isCompacting {
-                ZStack {
-                    palette.background.opacity(0.86).ignoresSafeArea()
-                    VStack(spacing: 16) {
-                        ProgressView().tint(palette.accent)
-                        Text("正在压缩上下文…").font(.headline)
-                        Button("停止压缩", role: .destructive) { Task { await session.cancel() } }
-                            .buttonStyle(.bordered)
-                    }
-                }
-                .contentShape(Rectangle())
-                .accessibilityAddTraits(.isModal)
-            }
-        }
         .sheet(item: $selectingTextItem) { item in
             TextSelectionToolSheet(
                 rawText: item.text,
@@ -2687,6 +2678,14 @@ struct ChatContent: View {
                 QueuedFollowupStrip(session: session)
             }
 
+            if session.isCompacting {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在压缩上下文…")
+                    Spacer()
+                    Button("停止压缩", role: .destructive) { Task { await session.cancel() } }
+                }.font(CodegTheme.caption)
+            }
             LiveTurnStatsBar(
                 session: session,
                 live: session.liveStore,
@@ -2703,7 +2702,21 @@ struct ChatContent: View {
                 onOpenAsyncTasks: onOpenAsyncTasks
             )
             .disabled(session.isCompacting)
-            ChatContextUsageBar(store: session.usageStore)
+            HStack(spacing: 4) {
+                ChatContextUsageBar(store: session.usageStore)
+                if !scrollController.isNearBottom && !session.isDraft {
+                    Button {
+                        scrollController.configureSession(scrollSessionKey)
+                        scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                        scrollController.scrollToBottom(animated: true, reduceMotion: reduceMotion)
+                    } label: {
+                        Image(systemName: "arrow.down.to.line").font(.body.weight(.medium))
+                            .foregroundStyle(palette.text).frame(width: 44, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("回到底部")
+                }
+            }.frame(maxWidth: .infinity, minHeight: 32, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)

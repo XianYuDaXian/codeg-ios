@@ -278,6 +278,30 @@ final class IslandStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdateOnlyCompactionKeepsItsPositionAndSettles() {
+        for agent in ["codex", "antigravity"] {
+            let chat = ChatSession(client: CodegClient(baseURL: "https://example.invalid", token: ""),
+                                   serverId: UUID(), agentType: agent, agentDisplayName: agent, conversation: nil, folder: nil)
+            chat.apply(["type": "thinking", "text": "before"])
+            chat.apply(["type": "tool_call_update", "tool_call_id": "one", "status": "in_progress",
+                        "meta": ["contextCompaction": ["version": 1]]])
+            XCTAssertTrue(chat.isCompacting)
+            chat.apply(["type": "tool_call_update", "tool_call_id": "one", "status": "completed"])
+            XCTAssertFalse(chat.isCompacting)
+            chat.apply(["type": "thinking", "text": "after"])
+            for _ in 0..<2 {
+                chat.apply(["type": "tool_call_update", "tool_call_id": "two", "status": "completed",
+                            "title": "Context compaction"])
+            }
+            let segments = LiveTurnSegment.split(chat.liveBlocks)
+            XCTAssertEqual(segments.map(\.id), ["start", "compact-one"])
+            XCTAssertEqual(segments.map { $0.blocks.count }, [1, 1])
+            XCTAssertEqual(segments.compactMap(\.compactionStatus), ["completed", "completed"])
+            chat.stop()
+        }
+    }
+
+    @MainActor
     func testCompactionLifecycleEmitsLiveAndCompletedActivitySignals() throws {
         let chat = ChatSession(
             client: CodegClient(baseURL: "https://example.invalid", token: ""),

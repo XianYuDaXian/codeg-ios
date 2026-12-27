@@ -1271,7 +1271,15 @@ struct ActivityToolRow: View, Equatable {
     let tool: ToolPieceData
     var compactNested: Bool = false
     var precomputedDescriptor: ToolStepDescriptor? = nil
-    @State private var expanded = false
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains("tool-\(tool.id)") ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set("tool-\(tool.id)", expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.tool == rhs.tool && lhs.compactNested == rhs.compactNested
@@ -1481,7 +1489,15 @@ struct ActivityToolGroupRow: View, Equatable {
     }
     let groupKind: GroupKind
     let tools: [ToolPieceData]
-    @State private var expanded = false
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains("group-\(tools.first?.id ?? "")") ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set("group-\(tools.first?.id ?? "")", expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.groupKind == rhs.groupKind && lhs.tools == rhs.tools

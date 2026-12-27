@@ -1123,24 +1123,6 @@ extension EnvironmentValues {
     }
 }
 
-private struct StepCollapseRailButtonStyle: ButtonStyle {
-    let accentColor: Color
-    let reduceMotion: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .overlay(alignment: .center) {
-                Capsule()
-                    .fill(accentColor)
-                    .frame(width: configuration.isPressed ? 6 : 2)
-                    .frame(maxHeight: .infinity)
-                    .opacity(configuration.isPressed ? 0.55 : 0.2)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
-            }
-            .contentShape(Rectangle())
-    }
-}
-
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
 /// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
@@ -1158,7 +1140,15 @@ struct TurnStepsCollapseGroup: View {
     let isLive: Bool
     let latestActionText: String
     var durationMs: Int? = nil
-    @State private var expanded = false
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains(groupId) ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set(groupId, expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
 
     private var resolvedTurnId: String {
         turnId ?? groupId
@@ -1301,11 +1291,14 @@ struct TurnStepsCollapseGroup: View {
                     Spacer(minLength: 0)
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(CodegButtonStyle())
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "已展开" : "已收起")
     }
 
+    @ViewBuilder
     private var expandedSteps: some View {
         LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(Array(steps.enumerated()), id: \.element.id) { index, piece in
@@ -1316,21 +1309,16 @@ struct TurnStepsCollapseGroup: View {
         .padding(.trailing, 4)
         .padding(.top, 6)
         .padding(.bottom, 4)
-        .overlay(alignment: .leading) {
-            Button {
-                collapse(fromSideRail: true)
-            } label: {
-                Color.clear
-                    .frame(width: 26)
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(StepCollapseRailButtonStyle(
-                accentColor: isLive ? palette.accent : palette.textSecondary,
-                reduceMotion: reduceMotion
-            ))
-            .accessibilityLabel("轻点收起步骤")
+        .background(alignment: .leading) {
+            Capsule().fill(palette.border).frame(width: 2).padding(.leading, 12)
+                .allowsHitTesting(false)
         }
+        Button { collapse(fromSideRail: true) } label: {
+            Label("收起步骤", systemImage: "chevron.up").font(CodegTheme.caption)
+                .foregroundStyle(palette.textSecondary).padding(.horizontal, 12)
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func toggleExpanded() {
@@ -1367,7 +1355,7 @@ struct TurnStepsCollapseGroup: View {
         case .text(let text):
             MarkdownText(text, isStreaming: isStreamingStep)
         case .thinking(let text):
-            ThinkingBlock(text: text, isStreaming: isStreamingStep)
+            ThinkingBlock(text: text, isStreaming: isStreamingStep, disclosureID: "thinking-\(groupId)-\(piece.id)")
                 .equatable()
         case .toolGroup(let tools):
             ActivityToolsSegmentView(tools: tools)
@@ -1420,15 +1408,30 @@ struct LiveTurnSegment: Identifiable {
     }
 }
 
+// Keep user choices across lazy row eviction and regrouping within this live turn.
+@Observable final class LiveDisclosures {
+    private(set) var open = Set<String>()
+    func set(_ id: String, expanded: Bool) {
+        if expanded { open.insert(id) } else { open.remove(id) }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var liveDisclosures: LiveDisclosures? = nil
+}
+
 struct LiveTurnView: View {
+    @State private var disclosures = LiveDisclosures()
     static let outerAnchorId = "chat-live-turn"
 
     @ObservedObject var live: LiveBlocksStore
     let isPrompting: Bool
+    var press: TranscriptPress? = nil
 
     var body: some View {
+        let displayed = press?.frozen ?? live.blocks
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(LiveTurnSegment.split(ToolPlanParser.projecting(live.blocks))) { segment in
+            ForEach(LiveTurnSegment.split(ToolPlanParser.projecting(displayed))) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
                     LiveAssistantSegment(
@@ -1444,6 +1447,7 @@ struct LiveTurnView: View {
                 if let status = segment.compactionStatus { CompactionDivider(status: status) }
             }
         }
+        .environment(\.liveDisclosures, disclosures)
     }
 }
 
@@ -1532,7 +1536,7 @@ private struct LiveAssistantSegment: View, Equatable {
         var result: [TurnPiece] = []
         var pending: [ToolPieceData] = []
 
-        func flush(_ idx: Int) {
+        func flush() {
             guard !pending.isEmpty else { return }
             result.append(TurnPiece(id: "live-tools-\(pending[0].id)", body: .toolGroup(pending)))
             pending.removeAll()
@@ -1544,7 +1548,7 @@ private struct LiveAssistantSegment: View, Equatable {
                 break
             case .toolCall(let info):
                 if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput, content: info.content) {
-                    flush(index)
+                    flush()
                     result.append(TurnPiece(id: "question-\(info.id)", body: .question(card)))
                 } else {
                     pending.append(ToolPieceData(
@@ -1560,17 +1564,17 @@ private struct LiveAssistantSegment: View, Equatable {
                     ))
                 }
             case .text(let text):
-                flush(index)
+                flush()
                 result.append(TurnPiece(id: block.id, body: .text(text)))
             case .thinking(let text):
-                flush(index)
-                result.append(TurnPiece(id: block.id, body: .thinking(text)))
+                flush()
+                result.append(TurnPiece(id: "live-thinking-\(index)", body: .thinking(text)))
             case .plan(let entries):
-                flush(index)
+                flush()
                 result.append(TurnPiece(id: block.id, body: .plan(entries)))
             }
         }
-        flush(blocks.count)
+        flush()
         return result
     }
 }
@@ -1847,10 +1851,22 @@ struct ThinkingBlock: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let text: String
     var isStreaming: Bool = false
-    @State private var expanded = false
+    var disclosureID: String? = nil
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get {
+            guard let disclosures, let disclosureID else { return localExpanded }
+            return disclosures.open.contains(disclosureID)
+        }
+        nonmutating set {
+            if let disclosures, let disclosureID { disclosures.set(disclosureID, expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.text == rhs.text && lhs.isStreaming == rhs.isStreaming
+        lhs.text == rhs.text && lhs.isStreaming == rhs.isStreaming && lhs.disclosureID == rhs.disclosureID
     }
 
     private var previewLine: String {
@@ -2364,7 +2380,9 @@ private struct GalleryButton<Label: View>: View {
     @State private var gallery: ImageGalleryPayload?
 
     var body: some View {
-        Button { loading = true } label: { label() }
+        Button { loading = true } label: {
+            label().contentShape(RoundedRectangle(cornerRadius: items.count > 1 ? 16 : 14))
+        }
             .photoSource(origin, radius: items.count > 1 ? 16 : 14, fit: fittedSize, stack: items.count > 1)
             .buttonStyle(.plain)
             .disabled(loading)

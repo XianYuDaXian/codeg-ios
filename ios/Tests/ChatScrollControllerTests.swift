@@ -21,6 +21,32 @@ final class ChatScrollControllerTests: XCTestCase {
         return (controller, scrollView, header)
     }
 
+    func testFinalPassInterruptedByTouchReleasesScrollWriter() {
+        let (controller, scroll, _) = makeScrollFixture()
+        controller.beginExpansion(turnId: "a", groupId: "b", headerScrollId: "h")
+        controller.interactionStateProvider = { _ in (true, false, false) }
+        controller.performExpandCorrectionPass(turnId: "a", groupId: "b", sessionKey: "conv-1",
+                                               generation: controller.operationGeneration, isFinal: true)
+        XCTAssertEqual(controller.activeWriter, .none)
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+    }
+
+    func testTouchHoldsDisplayedStepsWhileSourceKeepsStreaming() {
+        let (controller, scroll, _) = makeScrollFixture(initialOffset: 2300)
+        let live = LiveBlocksStore()
+        live.blocks = [LiveBlock(id: "a", kind: .thinking("before"))]
+        controller.press.source = live
+        controller.press.begin()
+        live.blocks.append(LiveBlock(id: "b", kind: .thinking("after")))
+        scroll.contentSize.height += 70
+        XCTAssertEqual(controller.press.frozen?.map(\.id), ["a"])
+        XCTAssertFalse(controller.shouldAutoFollow)
+        XCTAssertEqual(scroll.contentOffset.y, 2300, accuracy: 0.5)
+        controller.press.end()
+        XCTAssertNil(controller.press.frozen)
+        XCTAssertEqual(live.blocks.count, 2)
+    }
+
     func testBottomButtonTracksSettledOffsetAndViewportChanges() async {
         let (controller, scrollView, _) = makeScrollFixture(initialOffset: 2300)
         func settle() async {
@@ -457,7 +483,7 @@ final class ChatScrollControllerTests: XCTestCase {
         XCTAssertEqual(scrollView.contentOffset.y, 4200, accuracy: 0.5)
     }
 
-    func testLatestTurnShortExpandedRestoresAutoFollowWhenStillAtBottomAfterHeaderAnchor() {
+    func testShortLiveExpansionPausesFollowUntilExplicitBottom() {
         let (controller, scrollView, header) = makeScrollFixture(
             viewportHeight: 700,
             contentHeight: 2000,
@@ -487,11 +513,12 @@ final class ChatScrollControllerTests: XCTestCase {
             isFinal: true
         )
         XCTAssertEqual(controller.headerViewportY(for: groupId, in: scrollView) ?? -1, 560, accuracy: 0.5)
-        XCTAssertTrue(controller.stickToBottom)
-        XCTAssertTrue(controller.shouldAutoFollow)
-
-        // Next steps streaming in auto-follow continuously.
+        XCTAssertFalse(controller.stickToBottom)
+        XCTAssertFalse(controller.shouldAutoFollow)
         scrollView.contentSize = CGSize(width: 390, height: 2450)
+        XCTAssertEqual(scrollView.contentOffset.y, 1300, accuracy: 0.5)
+        controller.scrollToBottom(animated: false)
+        XCTAssertTrue(controller.shouldAutoFollow)
         XCTAssertEqual(scrollView.contentOffset.y, 1750, accuracy: 0.5)
     }
 

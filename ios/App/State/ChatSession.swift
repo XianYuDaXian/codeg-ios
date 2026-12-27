@@ -229,7 +229,15 @@ final class ChatSession: ObservableObject {
     let liveStore = LiveBlocksStore()
     var liveBlocks: [LiveBlock] {
         get { liveStore.blocks }
-        set { liveStore.blocks = newValue }
+        set {
+            let active = newValue.contains { block in
+                guard case .toolCall(let tool) = block.kind else { return false }
+                return ContextCompaction.active(tool.status) && ContextCompaction.matches(tool.title)
+            }
+            liveStore.blocks = newValue
+            // The composer observes the session, while streaming rows observe liveStore.
+            if hasActiveCompaction != active { hasActiveCompaction = active }
+        }
     }
     @Published private(set) var pendingPermission: PendingPermission?
     @Published private(set) var pendingQuestion: PendingQuestion?
@@ -275,12 +283,8 @@ final class ChatSession: ObservableObject {
     private var activityCommand: String?
     private var activityDetail: IslandDetail?
     private var activityBlockID: String?
-    var isCompacting: Bool {
-        isPrompting && liveBlocks.contains { block in
-            guard case .toolCall(let tool) = block.kind else { return false }
-            return ContextCompaction.matches(tool.title) && ContextCompaction.active(tool.status)
-        }
-    }
+    @Published private var hasActiveCompaction = false
+    var isCompacting: Bool { isPrompting && hasActiveCompaction }
     @Published private(set) var isPrompting: Bool = false
     @Published private(set) var errorMessage: String?
 
@@ -2254,6 +2258,11 @@ final class ChatSession: ObservableObject {
             if !isPrompting { isPrompting = true }
             refreshActivityCommand()
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
+            // ACP can send a compaction entirely as updates, including a lone completion.
+            if let title, ContextCompaction.matches(title), !toolCallId.isEmpty {
+                flushPendingText()
+                if !isPrompting && ContextCompaction.active(status ?? "") { isPrompting = true }
+            }
             enqueueToolUpdate(
                 id: toolCallId,
                 title: title,
@@ -3042,7 +3051,7 @@ final class ChatSession: ObservableObject {
         pendingToolUpdates[id] = entry
 
         let isTerminal = status.map { Self.terminalToolStatuses.contains($0.lowercased()) } ?? false
-        if isTerminal {
+        if isTerminal || title.map(ContextCompaction.matches) == true {
             flushPendingText()
         } else {
             scheduleLiveFlush()
@@ -3206,10 +3215,17 @@ final class ChatSession: ObservableObject {
         append: Bool,
         in blocks: inout [LiveBlock]
     ) -> ToolCallInfo? {
-        guard let index = blocks.firstIndex(where: { block in
+        let index: Int
+        if let existing = blocks.firstIndex(where: { block in
             if case .toolCall(let current) = block.kind { return current.id == id }
             return false
-        }) else { return nil }
+        }) {
+            index = existing
+        } else {
+            guard !id.isEmpty, let title, ContextCompaction.matches(title) else { return nil }
+            index = blocks.count
+            blocks.append(LiveBlock(id: id, kind: .toolCall(ToolCallInfo(id: id, title: title))))
+        }
         guard case .toolCall(var info) = blocks[index].kind else { return nil }
         if let title, !ContextCompaction.matches(info.title) { info.title = title }
         if let childSessionId { info.childSessionId = childSessionId }

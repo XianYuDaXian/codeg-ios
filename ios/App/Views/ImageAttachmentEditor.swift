@@ -666,7 +666,9 @@ struct DraftPhotoButton<Label: View>: View {
                 }
             }
             PhotoOrigin.present { open(captured) }
-        } label: { label() }
+        } label: {
+            label().contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        }
             .onAppear { strip?.sources[id] = origin }
             .onDisappear { strip?.sources[id] = nil }
             .photoSource(origin, radius: radius)

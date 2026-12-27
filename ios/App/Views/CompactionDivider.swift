@@ -2,12 +2,17 @@ import SwiftUI
 
 enum ContextCompaction {
     static func matches(_ name: String) -> Bool {
-        name.lowercased().replacingOccurrences(of: " ", with: "_") == "context_compaction"
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "context_compaction", "context compaction", "context compacted", "compacting context": return true
+        default: return false
+        }
     }
 
     static func marked(_ raw: [String: Any]) -> Bool {
         for key in ["meta", "_meta"] {
-            guard let marker = (raw[key] as? [String: Any])?["contextCompaction"] else { continue }
+            guard let meta = raw[key] as? [String: Any] else { continue }
+            let air = (meta["jetbrains"] as? [String: Any])?["air"] as? [String: Any]
+            guard let marker = meta["contextCompaction"] ?? air?["contextCompaction"] else { continue }
             if marker as? Bool == true { return true }
             if let version = (marker as? [String: Any])?["version"] as? Int, version >= 1 { return true }
         }
