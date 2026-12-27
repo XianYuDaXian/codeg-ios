@@ -322,7 +322,7 @@ struct ComposerBar: View {
                     Task {
                         uploadCount += 1
                         defer { uploadCount -= 1 }
-                        if let att = await model.importInboxItem(item) {
+                        if let att = await model.importInboxItem(item, serverID: session.serverId) {
                             attachments.append(att)
                         }
                     }
@@ -425,8 +425,9 @@ struct ComposerBar: View {
         .onChange(of: draftKey) { _, _ in
             review.dismiss(model)
             syncDraftForCurrentKey()
+            absorbPendingAttachments()
         }
-        .onChange(of: model.pendingAttachments.count) { _, _ in
+        .onChange(of: model.pendingShares.count) { _, _ in
             absorbPendingAttachments()
         }
         .onChange(of: model.pendingComposerAction) { _, _ in
@@ -1195,9 +1196,10 @@ struct ComposerBar: View {
     }
 
     private func absorbPendingAttachments() {
-        let incoming = model.consumePendingAttachments()
-        if !incoming.isEmpty {
-            attachments.append(contentsOf: incoming)
+        guard loadedDraftKey == draftKey else { return }
+        for share in model.consumeShares(server: session.serverId, session: session.conversationId.map(String.init)) {
+            attachments.append(contentsOf: share.files)
+            if !share.text.isEmpty { text = text.isEmpty ? share.text : text + "\n" + share.text }
         }
     }
 
@@ -1475,27 +1477,15 @@ struct ComposerBar: View {
 
     private func importFiles(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
-        var payloads: [(Data, String, String?)] = []
-        for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-            payloads.append((data, url.lastPathComponent, mime))
-        }
-        guard !payloads.isEmpty else { return }
+        let key = draftKey
+        let server = session.serverId
+        uploadCount += 1
         Task {
-            for payload in payloads {
-                if Task.isCancelled { return }
-                uploadCount += 1
-                defer { uploadCount -= 1 }
-                if let attachment = await model.uploadAttachment(
-                    serverID: session.serverId,
-                    data: payload.0,
-                    fileName: payload.1,
-                    mimeType: payload.2
-                ) {
-                    attachments.append(attachment)
+            defer { uploadCount -= 1 }
+            for url in urls {
+                guard !Task.isCancelled, key == draftKey else { return }
+                if let file = await model.uploadPickedFile(url, server: server), key == draftKey {
+                    attachments.append(file)
                 }
             }
         }

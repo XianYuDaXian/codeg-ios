@@ -301,22 +301,38 @@ struct ToolPlanParser {
         return "\(done)/\(entries.count) · " + CodegPlainText.cleanSummary(current?.content ?? "更新计划", maxChars: 84)
     }
 
+    private static let planToolNames = [
+        "updatesteps", "todowrite", "updateplan", "writetodos", "updatingplan", "更新计划",
+    ]
+
+    static func mayBePlanTool(toolName: String, input: String?) -> Bool {
+        guard let input,
+              input.contains("todos") || input.contains("plan") || input.contains("entries") || input.contains("steps") else {
+            return false
+        }
+        let normalized = toolName.lowercased().filter { $0.isLetter }
+        if planToolNames.contains(where: { normalized.contains($0) }) { return true }
+        return input.contains("\"variant\"")
+    }
+
     static func projecting(_ blocks: [LiveBlock]) -> [LiveBlock] {
         var parser = Self()
         return blocks.map { block in
             guard case .toolCall(let tool) = block.kind, !tool.isError,
+                  mayBePlanTool(toolName: tool.title, input: tool.rawInput),
                   let entries = parser.apply(toolName: tool.title, input: tool.rawInput) else { return block }
             return LiveBlock(id: block.id, kind: .plan(entries))
         }
     }
 
     mutating func apply(toolName: String, input: String?) -> [PlanEntry]? {
-        guard let input, input.contains("todos") || input.contains("plan") || input.contains("entries") || input.contains("steps"),
+        guard mayBePlanTool(toolName: toolName, input: input),
+              let input,
               let root = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
         let dict = (root["arguments"] as? [String: Any]) ?? (root["input"] as? [String: Any]) ?? root
         let variant = (dict["variant"] as? String) ?? (root["variant"] as? String) ?? ""
         let name = (toolName + " " + variant).lowercased().filter { $0.isLetter }
-        guard ["updatesteps", "todowrite", "updateplan", "writetodos", "updatingplan", "更新计划"].contains(where: { name.contains($0) }),
+        guard Self.planToolNames.contains(where: { name.contains($0) }),
               let arr = ["steps", "todos", "entries", "plan"].compactMap({ dict[$0] as? [[String: Any]] }).first else { return nil }
         if dict["merge"] as? Bool != true { order.removeAll(); byID.removeAll() }
         for (index,item) in arr.enumerated() {
@@ -1250,14 +1266,19 @@ struct ActivityRailBadge: View {
 
 // MARK: - Single Detailed Tool Timeline Row (Edit / Read / Command / Search / Generic)
 
-struct ActivityToolRow: View {
+struct ActivityToolRow: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let tool: ToolPieceData
     var compactNested: Bool = false
+    var precomputedDescriptor: ToolStepDescriptor? = nil
     @State private var expanded = false
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tool == rhs.tool && lhs.compactNested == rhs.compactNested
+    }
+
     private var descriptor: ToolStepDescriptor {
-        ToolStepClassifier.describe(tool)
+        precomputedDescriptor ?? ToolStepClassifier.describe(tool)
     }
 
     private var hasExpandableBody: Bool {
@@ -1452,15 +1473,19 @@ struct ActivityToolRow: View {
 
 // MARK: - Grouped Explore / Command Timeline Row ("查看 2 个文件" / "运行了 2 条命令")
 
-struct ActivityToolGroupRow: View {
+struct ActivityToolGroupRow: View, Equatable {
     @Environment(\.codegPalette) private var palette
-    enum GroupKind {
+    enum GroupKind: Equatable {
         case explore
         case command
     }
     let groupKind: GroupKind
     let tools: [ToolPieceData]
     @State private var expanded = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.groupKind == rhs.groupKind && lhs.tools == rhs.tools
+    }
 
     private var hasRunning: Bool { tools.contains { !$0.isFinished } }
     private var hasError: Bool { tools.contains { $0.isError || $0.status == "failed" } }

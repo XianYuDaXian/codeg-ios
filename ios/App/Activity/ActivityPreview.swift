@@ -166,7 +166,8 @@ enum ActivityPreview {
 
     static func detail(for blocks: [LiveBlock]) -> IslandDetail? {
         guard let last = blocks.last, case .toolCall(let info) = last.kind else { return nil }
-        if !info.isError, case .plan(let entries)? = ToolPlanParser.projecting(blocks).last?.kind {
+        if !info.isError, ToolPlanParser.mayBePlanTool(toolName: info.title, input: info.rawInput),
+           case .plan(let entries)? = ToolPlanParser.projecting(blocks).last?.kind {
             return IslandDetail(phase: "计划", tool: ToolPlanParser.summary(entries))
         }
         if ContextCompaction.matches(info.title) {

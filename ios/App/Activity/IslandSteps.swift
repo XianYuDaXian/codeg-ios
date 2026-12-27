@@ -3,7 +3,13 @@ import Foundation
 extension ActivityPreview {
     /// Project the current turn before ActivityKit coalesces updates, so a burst still includes intermediate tools.
     static func steps(in blocks: [LiveBlock]) -> [IslandStep] {
-        let blocks = ToolPlanParser.projecting(blocks)
+        let hasPlanTool = blocks.contains { block in
+            if case .toolCall(let tool) = block.kind, !tool.isError {
+                return ToolPlanParser.mayBePlanTool(toolName: tool.title, input: tool.rawInput)
+            }
+            return false
+        }
+        let blocks = hasPlanTool ? ToolPlanParser.projecting(blocks) : blocks
         var rows: [IslandStep] = []
         for index in blocks.indices.reversed() {
             let block = blocks[index]

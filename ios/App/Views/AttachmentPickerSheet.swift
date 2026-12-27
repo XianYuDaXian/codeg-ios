@@ -138,11 +138,14 @@ struct AttachmentPickerSheet: View {
                                     Spacer()
                                     Button("重新粘贴") {
                                         dismiss()
-                                        onImportInboxItem(item)
+                                        if item.kind != .file, let text = item.text {
+                                            model.pendingInsertText = text
+                                            model.dismissInboxItem(item)
+                                        } else { onImportInboxItem(item) }
                                     }
                                     .font(CodegTheme.caption.weight(.semibold))
                                     .foregroundStyle(palette.accent)
-                                    .disabled(item.oversize || item.kind != .file)
+                                    .disabled(item.oversize)
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)

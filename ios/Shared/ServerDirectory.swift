@@ -16,6 +16,7 @@ struct SharedDirectoryState: Codable, Equatable {
     var servers: [CachedServer]
     var sessions: [CachedSession]
     var activeServerId: String?
+    var currentSession: String? = nil
 
     static let empty = SharedDirectoryState(servers: [], sessions: [], activeServerId: nil)
 }
@@ -86,7 +87,7 @@ enum ServerDirectory {
     static func replaceSessions(_ raw: [[String: Any]], serverID: String) {
         guard CodegNames.isServerID(serverID) else { return }
         var next: [CachedSession] = []
-        for (index, row) in raw.prefix(8).enumerated() {
+        for (index, row) in raw.prefix(40).enumerated() {
             let id = (row["id"] as? String) ?? (row["sessionId"] as? String) ?? ""
             guard CodegNames.isSessionID(id) else { continue }
             let name = (row["name"] as? String) ?? (row["title"] as? String) ?? id
@@ -106,7 +107,15 @@ enum ServerDirectory {
     static func setActiveServer(_ serverID: String?) {
         guard serverID == nil || CodegNames.isServerID(serverID ?? "") else { return }
         update { state in
+            if state.activeServerId?.lowercased() != serverID?.lowercased() { state.currentSession = nil }
             state.activeServerId = serverID
+        }
+    }
+
+    static func setCurrentSession(_ id: String?, server: String) {
+        update { state in
+            guard let active = state.activeServerId, CodegNames.sameID(active, server) else { return }
+            state.currentSession = id
         }
     }
 

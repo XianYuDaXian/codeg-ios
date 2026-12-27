@@ -185,6 +185,9 @@ final class CodegClient {
         guard let url = Self.endpoint(baseURL: baseURL, command: "upload_attachment") else {
             throw CodegAPIError(code: "bad_url", message: "服务器地址无效", status: nil)
         }
+        guard !data.isEmpty, Int64(data.count) <= CodegShared.maxAttachmentBytes else {
+            throw CodegAPIError(code: "size", message: data.isEmpty ? "文件为空" : "文件超过 20 MB 上限", status: nil)
+        }
         let boundary = "CodegBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -199,8 +202,12 @@ final class CodegClient {
         )
         let (body, _) = try await send(request)
         do {
-            return try CodegJSON.plainDecoder.decode(CodegAttachmentResult.self, from: body)
-        } catch {
+            let result = try CodegJSON.plainDecoder.decode(CodegAttachmentResult.self, from: body)
+            guard result.size == data.count, !result.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CodegAPIError(code: "upload", message: "服务器返回的文件不完整，请重新上传", status: nil)
+            }
+            return result
+        } catch let error as CodegAPIError { throw error } catch {
             throw CodegAPIError(code: "decode", message: "响应无法解析", status: nil)
         }
     }
@@ -1121,7 +1128,7 @@ final class CodegClient {
             body.append(Data(sessionId.utf8))
             body.append(Data(line.utf8))
         }
-        let safeName = fileName.replacingOccurrences(of: "\"", with: "")
+        let safeName = CodegNames.fileName(fileName).replacingOccurrences(of: "\"", with: "")
         body.append(Data("--\(boundary)\(line)".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\(line)".utf8))
         body.append(Data("Content-Type: \(mimeType)\(line)\(line)".utf8))

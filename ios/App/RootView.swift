@@ -358,7 +358,7 @@ struct RootView: View {
             if phase == .background {
                 leftBackground = true
                 model.setWorkspaceSyncEnabled(false)
-                model.setVisibleConversationId(nil)
+                model.clearActivityVisibility()
                 model.cancelSpeech()
             } else if phase == .active {
                 if isViewingPersonalAgent {

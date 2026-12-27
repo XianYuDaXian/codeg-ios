@@ -2,7 +2,44 @@ import Combine
 import Foundation
 
 final class LiveBlocksStore: ObservableObject {
-    @Published var blocks: [LiveBlock] = []
+    @Published var blocks: [LiveBlock] = [] {
+        didSet { updateEditedFileCount() }
+    }
+    private(set) var editedFileCount: Int = 0
+    private var editPathCache: [String: (length: Int, path: String?)] = [:]
+
+    private func updateEditedFileCount() {
+        if blocks.isEmpty {
+            editPathCache.removeAll(keepingCapacity: true)
+            editedFileCount = 0
+            return
+        }
+        var paths = Set<String>()
+        for block in blocks {
+            guard case .toolCall(let info) = block.kind else { continue }
+            let lower = info.title.lowercased()
+            guard lower.contains("edit") || lower.contains("write") || lower.contains("patch") else { continue }
+            guard let raw = info.rawInput else { continue }
+            let len = raw.utf8.count
+            if let cached = editPathCache[info.id], cached.length == len {
+                if let p = cached.path { paths.insert(p) }
+                continue
+            }
+            var found: String? = nil
+            if let data = raw.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for key in ["Path", "path", "file_path", "filePath", "TargetFile"] {
+                    if let p = dict[key] as? String, !p.isEmpty {
+                        found = p
+                        break
+                    }
+                }
+            }
+            editPathCache[info.id] = (len, found)
+            if let found { paths.insert(found) }
+        }
+        editedFileCount = paths.count
+    }
 }
 
 struct PendingUserImage: Identifiable, Equatable {
@@ -141,7 +178,13 @@ final class ChatSession: ObservableObject {
             }
         }
     }
-    @Published private(set) var contextUsage = ChatContextUsage()
+    /// Live usage updates live in their own store so non-Grok `usage_update` events
+    /// only redraw `ChatContextUsageBar` without invalidating `ChatContent`.
+    let usageStore = ChatContextUsageStore()
+    private(set) var contextUsage: ChatContextUsage {
+        get { usageStore.value }
+        set { if usageStore.value != newValue { usageStore.value = newValue } }
+    }
     private(set) var folderId: Int?
     private(set) var folderName: String?
     private(set) var folderPath: String?
@@ -281,7 +324,21 @@ final class ChatSession: ObservableObject {
     private var subscriptionId = UUID().uuidString
     private var lastAppliedSeq = 0
     private var hasOpened = false
+    private struct PendingToolUpdate {
+        var title: String?
+        var status: String?
+        var content: String?
+        var rawInput: String?
+        var rawOutput: String?
+        var appendOutput: Bool = false
+        var childSessionId: String?
+        var inputChanged: Bool = false
+        var statusChanged: Bool = false
+    }
+
     private var pendingTextChunks: [(text: String, thinking: Bool)] = []
+    private var pendingToolUpdates: [String: PendingToolUpdate] = [:]
+    private var pendingToolOrder: [String] = []
     private var textFlushTask: Task<Void, Never>?
     private var trailingActivity: Task<Void, Never>?
     private var lastTextActivityAt: TimeInterval = -.infinity
@@ -741,7 +798,8 @@ final class ChatSession: ObservableObject {
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
-        let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
+        let display = PromptBlocks.message(text: shown, attachments: attachments)
+        let optimistic: String? = display.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : display
         let clientMessageId = UUID().uuidString
         promptMessageId = clientMessageId
         pendingUserText = optimistic
@@ -886,7 +944,8 @@ final class ChatSession: ObservableObject {
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
-        let apiText = trimmed.isEmpty ? "[附件]" : trimmed
+        let body = PromptBlocks.message(text: trimmed, attachments: attachments)
+        let apiText = body.isEmpty ? "[附件]" : body
         let started = turnStartedAtMs
         do {
             if agentType.lowercased() == "grok" {
@@ -2157,9 +2216,14 @@ final class ChatSession: ObservableObject {
             let kind = Mirror(reflecting: event).children.first?.label ?? "event"
             ClientLog.shared.record("acp", "seq=\(lastAppliedSeq) id=\(conversationId ?? 0) \(kind)")
         }
-        // Preserve ordering: any non-text event flushes buffered streamed text first.
+        // Preserve ordering: flush buffered live updates before structural transcript events,
+        // without breaking throttling on out-of-band metadata like `usage_update`.
         switch event {
-        case .contentDelta, .thinking:
+        case .contentDelta, .thinking, .toolCallUpdate, .unknown, .asyncTask,
+             .availableCommands, .sessionConfigOptions, .modeChanged, .grokModeChanged,
+             .configOptionRejected, .conversationStatusChanged, .promptSuggestion,
+             .forkSupported, .rewindSupported, .nativeSideCapability, .sessionStarted,
+             .conversationLinked, .permissionResolved, .questionResolved, .planApprovalResolved:
             break
         default:
             flushPendingText()
@@ -2187,10 +2251,10 @@ final class ChatSession: ObservableObject {
             if !mergeCodex(info), info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
-            isPrompting = true
+            if !isPrompting { isPrompting = true }
             refreshActivityCommand()
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
-            let merged = updateTool(
+            enqueueToolUpdate(
                 id: toolCallId,
                 title: title,
                 status: status,
@@ -2200,21 +2264,6 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
-            if let merged, mergeCodex(merged) {
-                refreshActivityCommand(inputChanged: rawInput != nil, statusChanged: status != nil)
-                return
-            }
-            updateInlineSubagent(
-                toolCallId: toolCallId,
-                title: title,
-                status: status,
-                content: content,
-                rawInput: rawInput,
-                rawOutput: rawOutput,
-                childSessionId: childId,
-                append: append
-            )
-            refreshActivityCommand(inputChanged: rawInput != nil, statusChanged: status != nil)
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
@@ -2436,8 +2485,11 @@ final class ChatSession: ObservableObject {
                 isPrompting = false
             }
             if status == "prompting" {
-                if !isPrompting { promptSuggestion = nil; completedSummary = nil }
-                isPrompting = true
+                if !isPrompting {
+                    promptSuggestion = nil
+                    completedSummary = nil
+                    isPrompting = true
+                }
                 if let id = conversationId {
                     onConversationStatusChanged?(id, "in_progress")
                 }
@@ -2474,9 +2526,9 @@ final class ChatSession: ObservableObject {
                              summaryText: currentSummaryExcerpt())
             }
         case .sessionConfigOptions(let options):
-            configOptions = options
+            if configOptions != options { configOptions = options }
         case .availableCommands(let commands):
-            availableCommands = commands
+            if availableCommands != commands { availableCommands = commands }
         case .interactionResult(let result):
             if result.isInterjection {
                 let turnActive = isPrompting || pendingUserText != nil || !pendingUserImages.isEmpty || !liveBlocks.isEmpty
@@ -2493,23 +2545,25 @@ final class ChatSession: ObservableObject {
                 noteInteractionResult(result)
             }
         case .nativeSideCapability(let available):
-            nativeSideAvailable = available
+            if nativeSideAvailable != available { nativeSideAvailable = available }
         case .modeChanged(let modeId):
-            if let existing = modes {
-                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
-            } else {
-                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: [])
+            if modes?.currentModeId != modeId {
+                if let existing = modes {
+                    modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
+                } else {
+                    modes = SessionModeStateInfo(currentModeId: modeId, availableModes: [])
+                }
             }
         case .grokModeChanged(let permissionMode, _):
-            if let existing = modes {
+            if let existing = modes, existing.currentModeId != permissionMode {
                 modes = SessionModeStateInfo(currentModeId: permissionMode, availableModes: existing.availableModes)
             }
         case .configOptionRejected(let optionName, let requested, let actual):
             noticeMessage = "\(optionName) 无法设为 \(requested)，已保持 \(actual)"
         case .forkSupported(let supported):
-            supportsFork = supported
+            if supportsFork != supported { supportsFork = supported }
         case .rewindSupported(let supported):
-            supportsRewind = supported
+            if supportsRewind != supported { supportsRewind = supported }
         case .asyncTask(let delta):
             applyAsyncTaskDelta(delta)
         case .unknown:
@@ -2940,11 +2994,71 @@ final class ChatSession: ObservableObject {
         } else {
             pendingTextChunks.append((text: text, thinking: thinking))
         }
+        scheduleLiveFlush()
+    }
+
+    private static let terminalToolStatuses: Set<String> = [
+        "completed", "failed", "cancelled", "canceled", "done", "success", "stopped",
+    ]
+
+    private func enqueueToolUpdate(
+        id: String,
+        title: String?,
+        status: String?,
+        content: String?,
+        rawInput: String?,
+        rawOutput: String?,
+        childSessionId: String?,
+        append: Bool
+    ) {
+        var entry = pendingToolUpdates[id] ?? PendingToolUpdate()
+        if pendingToolUpdates[id] == nil {
+            pendingToolOrder.append(id)
+        }
+        if let title { entry.title = title }
+        if let status {
+            entry.status = status
+            entry.statusChanged = true
+        }
+        if let content { entry.content = content }
+        if let rawInput {
+            entry.rawInput = rawInput
+            entry.inputChanged = true
+        }
+        if let rawOutput {
+            if append {
+                if let existing = entry.rawOutput {
+                    entry.rawOutput = existing + rawOutput
+                } else {
+                    entry.rawOutput = rawOutput
+                    entry.appendOutput = true
+                }
+            } else {
+                entry.rawOutput = rawOutput
+                entry.appendOutput = false
+            }
+        }
+        if let childSessionId { entry.childSessionId = childSessionId }
+        pendingToolUpdates[id] = entry
+
+        let isTerminal = status.map { Self.terminalToolStatuses.contains($0.lowercased()) } ?? false
+        if isTerminal {
+            flushPendingText()
+        } else {
+            scheduleLiveFlush()
+        }
+    }
+
+    private func scheduleLiveFlush() {
         guard textFlushTask == nil else { return }
         let delay: UInt64
-        switch liveBlocks.last?.kind {
-        case .text(let value), .thinking(let value): delay = value.utf8.count > 4096 ? 120_000_000 : 60_000_000
-        default: delay = 60_000_000
+        if liveBlocks.count >= 24 {
+            delay = 120_000_000
+        } else {
+            switch liveBlocks.last?.kind {
+            case .text(let value), .thinking(let value): delay = value.utf8.count > 4096 ? 120_000_000 : 60_000_000
+            default: delay = 60_000_000
+            }
         }
         textFlushTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay)
@@ -2956,14 +3070,60 @@ final class ChatSession: ObservableObject {
     private func flushPendingText() {
         textFlushTask?.cancel()
         textFlushTask = nil
-        guard !pendingTextChunks.isEmpty else { return }
+        let hasText = !pendingTextChunks.isEmpty
+        let hasTools = !pendingToolOrder.isEmpty
+        guard hasText || hasTools else { return }
         let chunks = pendingTextChunks
+        let toolOrder = pendingToolOrder
+        let toolUpdates = pendingToolUpdates
         pendingTextChunks.removeAll()
+        pendingToolOrder.removeAll()
+        pendingToolUpdates.removeAll()
+
         var blocks = liveBlocks
         for chunk in chunks {
             appendText(chunk.text, thinking: chunk.thinking, to: &blocks)
         }
+        var flushedTools: [(id: String, update: PendingToolUpdate, merged: ToolCallInfo?)] = []
+        var anyInputChanged = false
+        var anyStatusChanged = false
+        for id in toolOrder {
+            guard let update = toolUpdates[id] else { continue }
+            let merged = applyToolUpdate(
+                id: id,
+                title: update.title,
+                status: update.status,
+                content: update.content,
+                rawInput: update.rawInput,
+                rawOutput: update.rawOutput,
+                childSessionId: update.childSessionId,
+                append: update.appendOutput,
+                in: &blocks
+            )
+            flushedTools.append((id: id, update: update, merged: merged))
+            if update.inputChanged { anyInputChanged = true }
+            if update.statusChanged { anyStatusChanged = true }
+        }
         liveBlocks = blocks
+
+        for item in flushedTools {
+            if let merged = item.merged, mergeCodex(merged) {
+                continue
+            }
+            updateInlineSubagent(
+                toolCallId: item.id,
+                title: item.update.title,
+                status: item.update.status,
+                content: item.update.content,
+                rawInput: item.update.rawInput,
+                rawOutput: item.update.rawOutput,
+                childSessionId: item.update.childSessionId,
+                append: item.update.appendOutput
+            )
+        }
+        if !flushedTools.isEmpty {
+            refreshActivityCommand(inputChanged: anyInputChanged, statusChanged: anyStatusChanged)
+        }
     }
 
     private func clearPendingText() {
@@ -2971,6 +3131,8 @@ final class ChatSession: ObservableObject {
         textFlushTask?.cancel()
         textFlushTask = nil
         pendingTextChunks.removeAll()
+        pendingToolOrder.removeAll()
+        pendingToolUpdates.removeAll()
     }
 
     private func cancelTrailingActivity() {
@@ -3033,7 +3195,7 @@ final class ChatSession: ObservableObject {
         liveBlocks.append(LiveBlock(id: info.id, kind: .toolCall(info)))
     }
 
-    private func updateTool(
+    private func applyToolUpdate(
         id: String,
         title: String?,
         status: String?,
@@ -3041,13 +3203,14 @@ final class ChatSession: ObservableObject {
         rawInput: String?,
         rawOutput: String?,
         childSessionId: String?,
-        append: Bool
+        append: Bool,
+        in blocks: inout [LiveBlock]
     ) -> ToolCallInfo? {
-        guard let index = liveBlocks.firstIndex(where: { block in
+        guard let index = blocks.firstIndex(where: { block in
             if case .toolCall(let current) = block.kind { return current.id == id }
             return false
         }) else { return nil }
-        guard case .toolCall(var info) = liveBlocks[index].kind else { return nil }
+        guard case .toolCall(var info) = blocks[index].kind else { return nil }
         if let title, !ContextCompaction.matches(info.title) { info.title = title }
         if let childSessionId { info.childSessionId = childSessionId }
         if let status { info.status = status }
@@ -3061,7 +3224,7 @@ final class ChatSession: ObservableObject {
             }
         }
         if let status { info.isError = status == "failed" }
-        liveBlocks[index].kind = .toolCall(info)
+        blocks[index].kind = .toolCall(info)
         return info
     }
 

@@ -136,6 +136,17 @@ final class VoiceUIState: ObservableObject {
     @Published var speechError: String?
 }
 
+struct ComposerShare {
+    let server: UUID
+    let session: String?
+    let files: [PromptAttachment]
+    let text: String
+
+    func matches(server: UUID, session: String?) -> Bool {
+        self.server == server && (self.session == nil || self.session == session)
+    }
+}
+
 struct ComposerWindowDraft {
     var text: String = ""
     var quotedText: String? = nil
@@ -278,7 +289,9 @@ final class AppModel: ObservableObject {
     }
 
     // Direct attachments pushed from Share Extension / "Open with Codeg" / file pickers
-    @Published var pendingAttachments: [PromptAttachment] = []
+    @Published private(set) var pendingShares: [ComposerShare] = []
+    private var importingShareIDs = Set<String>()
+    private var visibleShareSession: String?
     @Published var pendingComposerAction: String?
     @Published var pendingComposerActionNonce = UUID()
     @Published var pendingOpenConversationId: Int?
@@ -992,6 +1005,7 @@ final class AppModel: ObservableObject {
         guard store.server(id) != nil else { return }
         let previous = activeServerId
         if previous != id {
+            visibleShareSession = nil
             leaveChat(activeChatSession)
             dismissForegroundToast()
             activity.setVisibleSessionId(nil)
@@ -1278,7 +1292,7 @@ final class AppModel: ObservableObject {
                 pendingOpenConversationId = matched.id
                 pendingOpenNonce = UUID()
             }
-            syncServerDirectoryForShare()
+            syncServerDirectoryForShare(includeSessions: true)
             Task { await loadAgentOptions(agentType: draftAgentType, force: false) }
         } catch is CancellationError {
             return
@@ -1953,48 +1967,74 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func clearActivityVisibility() { activity.setVisibleSessionId(nil, serverId: activeServerId) }
+
     private func importFileURLDirectly(_ url: URL) async {
+        guard let server = activeServerId else { banner = ShellBanner(message: "请先连接服务器", note: true); return }
+        let target = visibleShareSession
+        if let attachment = await uploadPickedFile(url, server: server) {
+            pendingShares.append(ComposerShare(server: server, session: target, files: [attachment], text: ""))
+        }
+    }
+
+    func uploadPickedFile(_ url: URL, server: UUID) async -> PromptAttachment? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            banner = ShellBanner(message: "无法读取打开的文件", note: true)
-            return
-        }
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-        if let attachment = await uploadAttachment(data: data, fileName: url.lastPathComponent, mimeType: mime) {
-            pendingAttachments.append(attachment)
+        do {
+            let staged = try await CodegStaging.stageFile(url, suggestedName: url.lastPathComponent, uti: nil)
+            guard let local = staged.fileURL, !staged.oversize else { throw FileFlowError(message: "文件超过 20 MB 上限") }
+            defer { try? FileManager.default.removeItem(at: local) }
+            let data = try Data(contentsOf: local, options: .mappedIfSafe)
+            return await uploadAttachment(serverID: server, data: data, fileName: staged.name, mimeType: staged.mime)
+        } catch {
+            banner = ShellBanner(message: "\(url.lastPathComponent)：\(error.localizedDescription)", note: true)
+            return nil
         }
     }
 
     private func importAttachDeepLink(_ url: URL) async {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
-        if let serverIdStr = components.queryItems?.first(where: { $0.name == "serverId" })?.value,
-           let uuid = UUID(uuidString: serverIdStr),
-           activeServerId != uuid,
-           store.server(uuid) != nil {
-            select(uuid)
+        guard let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let raw = query.first(where: { $0.name == "ids" })?.value else { return }
+        let ids = raw.split(separator: ",").map(String.init)
+        guard !ids.isEmpty, ids.count <= CodegShared.maxShareItems, Set(ids).count == ids.count,
+              ids.allSatisfy(CodegNames.isItemID), importingShareIDs.isDisjoint(with: ids) else { return }
+        // The committed manifest owns the destination. A deep link only identifies the batch.
+        let items = ids.compactMap { InboxStore.item($0) }
+        let resolvedServer: UUID?
+        if let rawServer = items.first?.serverId {
+            resolvedServer = UUID(uuidString: rawServer)
+        } else {
+            resolvedServer = activeServerId
         }
-        if let sessionIdStr = components.queryItems?.first(where: { $0.name == "sessionId" })?.value,
-           let numeric = Int(sessionIdStr), numeric > 0 {
-            pendingOpenConversationId = numeric
+        guard let first = items.first, items.count == ids.count,
+              let server = resolvedServer,
+              store.server(server) != nil, items.allSatisfy({ $0.serverId == first.serverId && $0.sessionId == first.sessionId }),
+              items.allSatisfy({ !$0.oversize && InboxStore.verify($0.id) }) else {
+            banner = ShellBanner(message: "分享文件或目标服务端不可用，请重新分享", note: true)
+            return
         }
-        let rawIds = components.queryItems?.first(where: { $0.name == "ids" })?.value ?? ""
-        let ids = rawIds.split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        importingShareIDs.formUnion(ids)
+        defer { importingShareIDs.subtract(ids); refreshInbox() }
+        if server != activeServerId { select(server) }
+        let target = first.sessionId ?? visibleShareSession
+        if let target { queueOpen(sessionId: target, serverId: server.uuidString) }
         refreshInbox()
-        let targets = ids.isEmpty ? inbox : inbox.filter { ids.contains($0.id) }
-        for item in targets {
-            if item.kind == .file, !item.oversize {
-                if let attachment = await importInboxItem(item) {
-                    pendingAttachments.append(attachment)
-                }
-            }
+        var files: [PromptAttachment] = []
+        var snippets: [String] = []
+        for item in items {
+            if let text = item.text, item.kind != .file { snippets.append(text); continue }
+            guard let attachment = await importInboxItem(item, serverID: server, removeAfterUpload: false) else { return }
+            files.append(attachment)
         }
+        pendingShares.append(ComposerShare(server: server, session: target, files: files, text: snippets.joined(separator: "\n")))
+        for id in ids { try? InboxStore.remove(id) }
     }
 
-    func consumePendingAttachments() -> [PromptAttachment] {
-        let items = pendingAttachments
-        pendingAttachments = []
-        return items
+    func consumeShares(server: UUID, session: String?) -> [ComposerShare] {
+        guard server == activeServerId else { return [] }
+        let matches = pendingShares.filter { $0.matches(server: server, session: session) }
+        if !matches.isEmpty { pendingShares.removeAll { $0.matches(server: server, session: session) } }
+        return matches
     }
 
     func clearPendingOpen() {
@@ -2015,6 +2055,10 @@ final class AppModel: ObservableObject {
     }
 
     private func setVisibleActivity(_ sessionId: String?) {
+        if let server = activeServerId, visibleShareSession != sessionId {
+            visibleShareSession = sessionId
+            ServerDirectory.setCurrentSession(sessionId, server: server.uuidString)
+        }
         activity.setVisibleSessionId(sessionId, serverId: activeServerId)
         if let toast = foregroundToast, UUID(uuidString: toast.serverId) == activeServerId,
            toast.sessionId == sessionId { dismissForegroundToast() }
@@ -2124,12 +2168,18 @@ final class AppModel: ObservableObject {
     func refreshInbox() {
         let active = activeServerId?.uuidString.lowercased()
         inbox = InboxStore.list().filter { item in
+            guard !importingShareIDs.contains(item.id) else { return false }
             guard let serverId = item.serverId?.lowercased(), !serverId.isEmpty else { return true }
             return serverId == active
         }
     }
 
-    func importInboxItem(_ item: InboxItem) async -> PromptAttachment? {
+    func importInboxItem(_ item: InboxItem, serverID: UUID? = nil, removeAfterUpload: Bool = true) async -> PromptAttachment? {
+        guard let server = serverID ?? activeServerId,
+              item.serverId == nil || item.serverId.flatMap({ UUID(uuidString: $0) }) == server else {
+            banner = ShellBanner(message: "分享目标与当前服务端不一致", note: true)
+            return nil
+        }
         guard item.kind == .file, !item.oversize else {
             banner = ShellBanner(message: "只能导入未超限的文件", note: true)
             return nil
@@ -2140,11 +2190,10 @@ final class AppModel: ObservableObject {
         }
         do {
             let data = try Data(contentsOf: url)
-            guard let attachment = await uploadAttachment(data: data, fileName: item.name, mimeType: item.mime) else {
+            guard let attachment = await uploadAttachment(serverID: server, data: data, fileName: item.name, mimeType: item.mime) else {
                 return nil
             }
-            try? InboxStore.remove(item.id)
-            refreshInbox()
+            if removeAfterUpload { try? InboxStore.remove(item.id); refreshInbox() }
             return attachment
         } catch is CancellationError {
             return nil
@@ -2333,16 +2382,21 @@ final class AppModel: ObservableObject {
 
     }
 
-    private func syncServerDirectoryForShare() {
+    private func syncServerDirectoryForShare(includeSessions: Bool = false) {
         ServerDirectory.publish(servers: store.summaries())
         ServerDirectory.setActiveServer(activeServerId?.uuidString)
-        if let activeId = activeServerId?.uuidString {
-            let rows: [[String: Any]] = conversations.prefix(12).map {
+        if includeSessions, let activeId = activeServerId?.uuidString {
+            var rows: [[String: Any]] = conversations.prefix(12).map {
                 [
                     "id": String($0.id),
                     "name": ($0.title?.isEmpty == false ? $0.title! : "未命名会话"),
                 ]
             }
+            if let visibleShareSession, let current = conversations.first(where: { String($0.id) == visibleShareSession }) {
+                rows.removeAll { ($0["id"] as? String) == visibleShareSession }
+                rows.insert(["id": visibleShareSession, "name": current.title ?? "当前会话"], at: 0)
+            }
+            rows += personalBots.map { ["id": $0.overviewSession, "name": $0.displayName] as [String: Any] }
             ServerDirectory.replaceSessions(rows, serverID: activeId)
         }
     }

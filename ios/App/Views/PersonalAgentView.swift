@@ -254,17 +254,17 @@ final class PersonalAgentSession: ObservableObject {
     /// Instant send — ALWAYS allowed even while the assistant is replying!
     /// No interjection vs send mode: personal agent queues and processes every message naturally.
     func send(text: String, attachments: [PromptAttachment], replyTo: Int?) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blocks = PromptBlocks.blocks(text: trimmed, attachments: attachments)
-        guard !trimmed.isEmpty || !blocks.isEmpty else { return }
+        let body = PromptBlocks.message(text: text.trimmingCharacters(in: .whitespacesAndNewlines), attachments: attachments)
+        let blocks = PromptBlocks.images(attachments)
+        guard !body.isEmpty || !blocks.isEmpty else { return }
         isSending = true
         errorMessage = nil
         defer { isSending = false }
         do {
             let row = try await client.sendPersonalAgentMessage(
                 botId: botId,
-                text: trimmed,
-                blocks: attachments.isEmpty ? nil : blocks,
+                text: body,
+                blocks: blocks.isEmpty ? nil : blocks,
                 replyTo: replyTo
             )
             guard !stopped else { return }
@@ -2830,6 +2830,7 @@ private struct PersonalAgentComposerBar: View {
         }
         .onAppear {
             syncDraftForCurrentKey()
+            absorbShares()
             handlePendingPAAction()
         }
         .onDisappear {
@@ -2839,7 +2840,9 @@ private struct PersonalAgentComposerBar: View {
         .onChange(of: paDraftKey) { _, _ in
             review.dismiss(model)
             syncDraftForCurrentKey()
+            absorbShares()
         }
+        .onChange(of: model.pendingShares.count) { _, _ in absorbShares() }
         .onChange(of: text) { _, _ in
             if trimmedSpeechText.isEmpty {
                 speechRevision = nil
@@ -2870,7 +2873,7 @@ private struct PersonalAgentComposerBar: View {
                     Task {
                         uploadCount += 1
                         defer { uploadCount -= 1 }
-                        if let att = await model.importInboxItem(item) {
+                        if let att = await model.importInboxItem(item, serverID: model.activeServerId) {
                             attachments.append(att)
                         }
                     }
@@ -2988,6 +2991,14 @@ private struct PersonalAgentComposerBar: View {
             ComposerWindowDraft(text: text, quotedText: nil, attachments: attachments),
             forKey: key
         )
+    }
+
+    private func absorbShares() {
+        guard let server = model.activeServerId, loadedDraftKey == paDraftKey else { return }
+        for share in model.consumeShares(server: server, session: session.activitySessionId) {
+            attachments.append(contentsOf: share.files)
+            if !share.text.isEmpty { text = text.isEmpty ? share.text : text + "\n" + share.text }
+        }
     }
 
     private func handlePendingPAAction() {
@@ -3111,17 +3122,15 @@ private struct PersonalAgentComposerBar: View {
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result else { return }
+        guard case .success(let urls) = result, let server = model.activeServerId else { return }
+        let key = paDraftKey
+        uploadCount += 1
         Task {
+            defer { uploadCount -= 1 }
             for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                uploadCount += 1
-                defer { uploadCount -= 1 }
-                if let att = await model.uploadAttachment(data: data, fileName: url.lastPathComponent, mimeType: mime) {
-                    attachments.append(att)
+                guard !Task.isCancelled, key == paDraftKey else { return }
+                if let file = await model.uploadPickedFile(url, server: server), key == paDraftKey {
+                    attachments.append(file)
                 }
             }
         }

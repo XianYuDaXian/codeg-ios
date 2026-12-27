@@ -410,7 +410,12 @@ struct PromptAttachment: Identifiable, Equatable {
 enum PromptBlocks {
     /// Port of `buildFileUri`: `\` → `/`, RFC 3986-encode each component, then `file://` or `file:///`.
     static func fileURI(_ path: String) -> String {
-        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        var normalized = path.replacingOccurrences(of: "\\", with: "/")
+        if normalized.lowercased().hasPrefix("//?/unc/") {
+            normalized = "//" + normalized.dropFirst(8)
+        } else if normalized.hasPrefix("//?/"), normalized.dropFirst(4).dropFirst().hasPrefix(":/") {
+            normalized = String(normalized.dropFirst(4))
+        }
         if normalized.hasPrefix("//") {
             let encoded = encodePath(String(normalized.dropFirst(2)))
             return "file://\(encoded)"
@@ -422,31 +427,25 @@ enum PromptBlocks {
         return "file:///\(encoded)"
     }
 
+    // Match the Web composer: file references are inline prose, images travel separately.
+    static func message(text: String, attachments: [PromptAttachment]) -> String {
+        let links = attachments.filter { !$0.isImage }.map {
+            MentionMarkdown.referenceLink(label: $0.name, uri: fileURI($0.path), prefixAt: false)
+        }
+        return (links + [text]).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static func images(_ attachments: [PromptAttachment]) -> [[String: Any]] {
+        attachments.filter(\.isImage).map {
+            ["type": "image", "data": "", "mime_type": $0.mimeType ?? "", "uri": fileURI($0.path)]
+        }
+    }
+
     static func blocks(text: String, attachments: [PromptAttachment]) -> [[String: Any]] {
-        var result: [[String: Any]] = []
-        if !text.isEmpty {
-            result.append(["type": "text", "text": text])
-        }
-        for attachment in attachments {
-            let uri = fileURI(attachment.path)
-            let mime = attachment.mimeType ?? ""
-            if attachment.isImage {
-                result.append([
-                    "type": "image",
-                    "data": "",
-                    "mime_type": mime,
-                    "uri": uri,
-                ])
-            } else {
-                result.append([
-                    "type": "resource_link",
-                    "uri": uri,
-                    "name": attachment.name,
-                    "mime_type": mime,
-                ])
-            }
-        }
-        return result
+        let body = message(text: text, attachments: attachments)
+        var blocks = images(attachments)
+        if !body.isEmpty { blocks.insert(["type": "text", "text": body], at: 0) }
+        return blocks
     }
 
     private static func encodePath(_ path: String) -> String {

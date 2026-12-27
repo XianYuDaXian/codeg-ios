@@ -242,7 +242,12 @@ enum CodegStaging {
         if values.isDirectory == true {
             throw FileFlowError(message: "不能导入文件夹")
         }
-        let name = CodegNames.fileName(suggestedName ?? url.lastPathComponent)
+        var name = CodegNames.fileName(suggestedName ?? url.lastPathComponent)
+        let preferredExtension = uti.flatMap { UTType($0)?.preferredFilenameExtension }
+        let ext = url.pathExtension.isEmpty ? (preferredExtension ?? "") : url.pathExtension
+        if (name as NSString).pathExtension.isEmpty, !ext.isEmpty {
+            name = CodegNames.fileName(String(name.prefix(100)) + "." + ext)
+        }
         if let known = values.fileSize, known == 0 {
             throw FileFlowError(message: "空文件已跳过")
         }
@@ -259,8 +264,10 @@ enum CodegStaging {
                 kind: .file
             )
         }
-        let dest = FileManager.default.temporaryDirectory
+        var dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("codeg-stage-\(UUID().uuidString)", isDirectory: false)
+        let suffix = (name as NSString).pathExtension
+        if !suffix.isEmpty { dest.appendPathExtension(suffix) }
         FileManager.default.createFile(atPath: dest.path, contents: nil)
         do {
             let hashed = try coordinatedCopy(from: url, to: dest)

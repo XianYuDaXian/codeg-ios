@@ -1,288 +1,120 @@
 import UIKit
+import SwiftUI
+import QuickLook
+import QuickLookThumbnailing
 
-/// Principal class of the Codeg share extension.
-/// Commits shared files into the shared container and immediately launches Codeg
-/// via `codeg://attach?...` so files attach straight into the active composer.
 @MainActor
 @objc(ShareViewController)
-final class ShareViewController: UIViewController, UITableViewDataSource {
-    private let header = UIStackView()
-    private let cancelButton = UIButton(type: .system)
-    private let sendButton = UIButton(type: .system)
-    private let banner = UILabel()
-    private let serverButton = UIButton(type: .system)
-    private let sessionButton = UIButton(type: .system)
-    private let table = UITableView(frame: .zero, style: .plain)
-    private let spinner = UIActivityIndicatorView(style: .medium)
-
-    private var rows: [ShareRow] = []
-    private var servers: [CachedServer] = []
-    private var sessions: [CachedSession] = []
-    private var selectedServer: String?
-    private var selectedSession: String?
-    private var loaded = false
-    private var saving = false
+final class ShareViewController: UIViewController, QLPreviewControllerDataSource {
+    private let state = ShareState()
+    private var preview: SharePreview?
     private var finished = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        preferredContentSize = CGSize(width: 0, height: 480)
-        view.backgroundColor = .systemBackground
-        configureChrome()
-        layoutChrome()
-        let state = ServerDirectory.load()
-        servers = state.servers
-        if let active = state.activeServerId, servers.contains(where: { CodegNames.sameID($0.id, active) }) {
-            selectedServer = active
-            sessions = ServerDirectory.sessions(for: active)
-        } else if let first = servers.first {
-            selectedServer = first.id
-            sessions = ServerDirectory.sessions(for: first.id)
+        preferredContentSize = CGSize(width: 0, height: 540)
+        let directory = ServerDirectory.load()
+        state.servers = directory.servers
+        let active = directory.activeServerId
+        let selected = directory.servers.first { CodegNames.sameID($0.id, active ?? "") } ?? directory.servers.first
+        state.selectServer(selected?.id)
+        if let selected, CodegNames.sameID(selected.id, active ?? "") {
+            state.selectedSession = state.sessions.first { $0.id == directory.currentSession }?.id
         }
-        reloadMenus()
-        spinner.startAnimating()
+        let content = ShareSheet(state: state, cancel: { [weak self] in self?.cancel() },
+                                 confirm: { [weak self] in self?.confirm() },
+                                 preview: { [weak self] row in self?.showPreview(row) })
+        let host = UIHostingController(rootView: content)
+        addChild(host)
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.topAnchor.constraint(equalTo: view.topAnchor), host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor), host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        host.didMove(toParent: self)
         Task { await loadInput() }
     }
 
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        rows.count
+    private func showPreview(_ row: ShareRow) {
+        guard let staged = row.staged, !staged.oversize, presentedViewController == nil else { return }
+        if let text = staged.text {
+            let reader = UIViewController()
+            reader.title = row.title
+            let body = UITextView()
+            body.isEditable = false
+            body.text = text
+            body.font = .preferredFont(forTextStyle: .body)
+            body.adjustsFontForContentSizeCategory = true
+            body.textContainerInset = UIEdgeInsets(top: 18, left: 16, bottom: 18, right: 16)
+            reader.view = body
+            reader.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak reader] _ in reader?.dismiss(animated: true) })
+            present(UINavigationController(rootViewController: reader), animated: true)
+        } else if let url = staged.fileURL {
+            let item = SharePreview(url: url, title: row.title)
+            guard QLPreviewController.canPreview(item) else {
+                let alert = UIAlertController(title: "无法预览此格式", message: "仍可将文件添加到输入框。", preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "好", style: .default))
+                present(alert, animated: true)
+                return
+            }
+            preview = item
+            let controller = QLPreviewController()
+            controller.dataSource = self
+            present(controller, animated: true)
+        }
     }
 
-    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "row")
-            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "row")
-        let row = rows[indexPath.row]
-        cell.selectionStyle = .none
-        cell.textLabel?.text = row.title
-        cell.textLabel?.numberOfLines = 2
-        cell.detailTextLabel?.text = row.detail
-        cell.detailTextLabel?.numberOfLines = 2
-        cell.detailTextLabel?.textColor = row.hardFailure ? .systemRed : .secondaryLabel
-        return cell
-    }
-
-    private func configureChrome() {
-        cancelButton.setTitle("取消", for: .normal)
-        cancelButton.addAction(UIAction { [weak self] _ in self?.cancel() }, for: .touchUpInside)
-        sendButton.setTitle("添加到对话框", for: .normal)
-        sendButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-        sendButton.addAction(UIAction { [weak self] _ in self?.confirm() }, for: .touchUpInside)
-        sendButton.isEnabled = false
-
-        let title = UILabel()
-        title.text = "分享到 Codeg"
-        title.font = .preferredFont(forTextStyle: .headline)
-        title.textAlignment = .center
-
-        header.axis = .horizontal
-        header.alignment = .center
-        header.addArrangedSubview(cancelButton)
-        header.addArrangedSubview(title)
-        header.addArrangedSubview(sendButton)
-        cancelButton.setContentHuggingPriority(.required, for: .horizontal)
-        sendButton.setContentHuggingPriority(.required, for: .horizontal)
-
-        banner.font = .preferredFont(forTextStyle: .footnote)
-        banner.textColor = .secondaryLabel
-        banner.numberOfLines = 0
-        banner.isHidden = true
-
-        serverButton.showsMenuAsPrimaryAction = true
-        serverButton.contentHorizontalAlignment = .leading
-        sessionButton.showsMenuAsPrimaryAction = true
-        sessionButton.contentHorizontalAlignment = .leading
-        table.dataSource = self
-        table.rowHeight = UITableView.automaticDimension
-        table.estimatedRowHeight = 56
-        spinner.hidesWhenStopped = true
-    }
-
-    private func layoutChrome() {
-        let stack = UIStackView(arrangedSubviews: [header, banner, serverButton, sessionButton, table])
-        stack.axis = .vertical
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        view.addSubview(spinner)
-        let guide = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
-            header.heightAnchor.constraint(equalToConstant: 44),
-            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-        ])
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { preview == nil ? 0 : 1 }
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+        preview ?? SharePreview(url: URL(fileURLWithPath: "/"), title: "")
     }
 
     private func loadInput() async {
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
-        var providers: [NSItemProvider] = []
-        for item in items {
-            providers.append(contentsOf: item.attachments ?? [])
-        }
+        let providers = items.flatMap { $0.attachments ?? [] }
+        defer { state.loaded = true }
         guard providers.count <= CodegShared.maxShareItems else {
-            loaded = true
-            spinner.stopAnimating()
-            show("一次最多接收 \(CodegShared.maxShareItems) 个项目", hard: true)
+            state.error = "一次最多添加 \(CodegShared.maxShareItems) 项，请重新选择。"
             return
         }
-        var built: [ShareRow] = []
         for provider in providers {
-            let result = await ProviderLoad.load(provider)
-            switch result {
+            guard !finished else { return }
+            switch await ProviderLoad.load(provider) {
             case .success(let staged):
-                built.append(row(for: staged))
+                if finished {
+                    if let url = staged.fileURL { try? FileManager.default.removeItem(at: url) }
+                    return
+                }
+                state.rows.append(ShareRow(title: staged.name, staged: staged,
+                                           error: staged.oversize ? "超过 20 MB，无法上传" : nil))
             case .failure(let error):
-                let message = (error as? FileFlowError)?.message ?? "无法读取"
-                let skipped = message.contains("已跳过")
-                let suggested = provider.suggestedName.map { CodegNames.fileName($0, fallback: "未命名") } ?? "未命名"
-                built.append(ShareRow(
-                    title: suggested,
-                    detail: message,
-                    staged: nil,
-                    hardFailure: !skipped
-                ))
+                state.rows.append(ShareRow(title: provider.suggestedName ?? "未命名文件", staged: nil,
+                                           error: (error as? FileFlowError)?.message ?? "无法读取文件"))
             }
         }
-        rows = built
-        loaded = true
-        spinner.stopAnimating()
-        table.reloadData()
-        updateChrome()
-    }
-
-    private func row(for staged: StagedPayload) -> ShareRow {
-        let size = ByteCountFormatter.string(fromByteCount: staged.size, countStyle: .file)
-        var detail = size
-        if staged.oversize {
-            detail = "\(size) · 超过 20MB，无法上传"
-        } else if staged.kind == .url {
-            detail = "链接"
-        } else if staged.kind == .text {
-            detail = "文本 · \(size)"
-        }
-        return ShareRow(title: staged.name, detail: detail, staged: staged, hardFailure: false)
-    }
-
-    private func reloadMenus() {
-        if let server = selectedServer {
-            sessions = ServerDirectory.sessions(for: server)
-            if let selected = selectedSession, !sessions.contains(where: { CodegNames.sameID($0.id, selected) }) {
-                selectedSession = nil
-            }
-        } else {
-            sessions = []
-            selectedSession = nil
-        }
-        serverButton.menu = serverMenu()
-        sessionButton.menu = sessionMenu()
-        let serverTitle = selectedServer.flatMap { id in
-            servers.first { CodegNames.sameID($0.id, id) }?.name
-        }
-        serverButton.setTitle(serverTitle.map { "服务器：\($0)" } ?? "服务器：当前活跃服务器", for: .normal)
-        sessionButton.isEnabled = selectedServer != nil
-        let sessionTitle = selectedSession.flatMap { id in
-            sessions.first { CodegNames.sameID($0.id, id) }?.name
-        }
-        sessionButton.setTitle(sessionTitle.map { "目标会话：\($0)" } ?? "目标会话：当前对话框（直贴附件）", for: .normal)
-        updateChrome()
-    }
-
-    private func serverMenu() -> UIMenu {
-        var actions = [UIAction(title: "当前活跃服务器", state: selectedServer == nil ? .on : .off) { [weak self] _ in
-            self?.selectedServer = nil
-            self?.selectedSession = nil
-            self?.reloadMenus()
-        }]
-        for server in servers {
-            let selected = selectedServer.map { CodegNames.sameID($0, server.id) } ?? false
-            actions.append(UIAction(title: server.name, state: selected ? .on : .off) { [weak self] _ in
-                self?.selectedServer = server.id
-                self?.selectedSession = nil
-                self?.reloadMenus()
-            })
-        }
-        return UIMenu(title: "选择服务器", children: actions)
-    }
-
-    private func sessionMenu() -> UIMenu {
-        var actions = [UIAction(title: "当前对话框（直贴附件）", state: selectedSession == nil ? .on : .off) { [weak self] _ in
-            self?.selectedSession = nil
-            self?.reloadMenus()
-        }]
-        for session in sessions {
-            let selected = selectedSession.map { CodegNames.sameID($0, session.id) } ?? false
-            actions.append(UIAction(title: session.name, state: selected ? .on : .off) { [weak self] _ in
-                self?.selectedSession = session.id
-                self?.reloadMenus()
-            })
-        }
-        return UIMenu(title: "目标会话", children: actions)
-    }
-
-    private func updateChrome() {
-        let containerOK = CodegShared.containerURL() != nil
-        let hard = rows.contains(where: \.hardFailure)
-        let saveable = rows.contains { $0.staged != nil }
-        sendButton.isEnabled = loaded && containerOK && !hard && saveable && !saving
-        if !containerOK {
-            show("共享容器不可用。如使用自签安装，可直接使用系统「用 Codeg 打开」将文件直传到输入框。", hard: true)
-        } else if !loaded {
-            banner.isHidden = true
-        } else if hard {
-            show("部分内容未能读取，本次未发送。", hard: true)
-        } else if rows.isEmpty {
-            show("没有收到可添加的文件。", hard: true)
-        } else {
-            show("点击「添加到对话框」将自动跳回 Codeg 并直接粘贴为附件。", hard: false)
-        }
-    }
-
-    private func show(_ text: String, hard: Bool) {
-        banner.text = text
-        banner.textColor = hard ? .systemRed : .secondaryLabel
-        banner.isHidden = false
     }
 
     private func confirm() {
-        guard !saving, !finished else { return }
-        guard CodegShared.containerURL() != nil else {
-            updateChrome()
-            return
-        }
-        saving = true
-        sendButton.isEnabled = false
+        guard state.canAdd, !finished else { return }
+        state.saving = true
         var committed: [String] = []
         do {
-            for row in rows {
+            for row in state.rows {
                 guard let staged = row.staged else { continue }
-                let item = try InboxStore.commit(
-                    staged,
-                    serverId: selectedServer,
-                    sessionId: selectedServer == nil ? nil : selectedSession
-                )
-                guard InboxStore.verify(item.id) else {
-                    throw FileFlowError(message: "保存校验失败")
-                }
+                let item = try InboxStore.commit(staged, serverId: state.selectedServer, sessionId: state.selectedSession, keepStaged: true)
                 committed.append(item.id)
             }
-            guard !committed.isEmpty else {
+            guard !committed.isEmpty, let url = buildAttachURL(ids: committed) else {
                 throw FileFlowError(message: "没有可添加的文件")
             }
-            if let attachURL = buildAttachURL(ids: committed) {
-                openHostApp(url: attachURL)
-            }
+            cleanupStaged()
+            openHostApp(url: url)
             finishSuccess()
         } catch {
-            for id in committed {
-                try? InboxStore.remove(id)
-            }
-            saving = false
-            show((error as? FileFlowError)?.message ?? "添加失败", hard: true)
-            updateChrome()
+            for id in committed { try? InboxStore.remove(id) }
+            state.saving = false
+            state.error = (error as? FileFlowError)?.message ?? "添加失败，请重试。"
         }
     }
 
@@ -291,10 +123,10 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
         components.scheme = "codeg"
         components.host = "attach"
         var items = [URLQueryItem(name: "ids", value: ids.joined(separator: ","))]
-        if let serverId = selectedServer {
+        if let serverId = state.selectedServer {
             items.append(URLQueryItem(name: "serverId", value: serverId))
         }
-        if let sessionId = selectedSession {
+        if let sessionId = state.selectedSession {
             items.append(URLQueryItem(name: "sessionId", value: sessionId))
         }
         components.queryItems = items
@@ -314,7 +146,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     }
 
     private func cancel() {
-        guard !finished, !saving else { return }
+        guard !finished, !state.saving else { return }
         cleanupStaged()
         finished = true
         extensionContext?.cancelRequest(withError: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
@@ -327,7 +159,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     }
 
     private func cleanupStaged() {
-        for row in rows {
+        for row in state.rows {
             if let url = row.staged?.fileURL {
                 try? FileManager.default.removeItem(at: url)
             }
@@ -335,9 +167,203 @@ final class ShareViewController: UIViewController, UITableViewDataSource {
     }
 }
 
-private struct ShareRow {
-    var title: String
-    var detail: String
-    var staged: StagedPayload?
-    var hardFailure: Bool
+private final class SharePreview: NSObject, QLPreviewItem {
+    let previewItemURL: URL?
+    let previewItemTitle: String?
+    init(url: URL, title: String) { previewItemURL = url; previewItemTitle = title }
+}
+
+private struct ShareRow: Identifiable {
+    let id = UUID()
+    let title: String
+    let staged: StagedPayload?
+    let error: String?
+
+    var detail: String {
+        if let error { return error }
+        guard let staged else { return "无法读取" }
+        let ext = (title as NSString).pathExtension.uppercased()
+        let type = staged.kind == .url ? "链接" : staged.kind == .text ? "文本" : ext.isEmpty ? "文件" : ext
+        return type + " · " + ByteCountFormatter.string(fromByteCount: staged.size, countStyle: .file)
+    }
+
+    var icon: String {
+        if error != nil { return "exclamationmark.triangle" }
+        if staged?.kind == .url { return "link" }
+        let mime = staged?.mime ?? ""
+        if mime.hasPrefix("video/") { return "film" }
+        if mime.hasPrefix("image/") { return "photo" }
+        if mime == "application/pdf" { return "doc.richtext" }
+        return "doc.text"
+    }
+}
+
+@MainActor
+private final class ShareState: ObservableObject {
+    @Published var servers: [CachedServer] = []
+    @Published var sessions: [CachedSession] = []
+    @Published var selectedServer: String?
+    @Published var selectedSession: String?
+    @Published var rows: [ShareRow] = []
+    @Published var loaded = false
+    @Published var saving = false
+    @Published var error: String?
+    let hasContainer = CodegShared.containerURL() != nil
+
+    func selectServer(_ id: String?) {
+        guard selectedServer != id else { return }
+        selectedServer = id
+        selectedSession = nil
+        sessions = id.map { ServerDirectory.sessions(for: $0) } ?? []
+    }
+
+    var canAdd: Bool {
+        loaded && !saving && hasContainer && selectedServer != nil && !rows.isEmpty && rows.allSatisfy { $0.error == nil && $0.staged != nil }
+    }
+
+    var warning: String? {
+        if !hasContainer { return "共享容器不可用，请从文件 App 选择“用 Codeg 打开”。" }
+        if servers.isEmpty { return "请先打开 Codeg 并连接服务端，再重新分享。" }
+        if let error { return error }
+        if loaded && rows.isEmpty { return "没有可添加的内容。" }
+        if rows.contains(where: { $0.error != nil }) { return "请移除无法上传的项目后再添加。" }
+        return nil
+    }
+}
+
+private struct ShareSheet: View {
+    @ObservedObject var state: ShareState
+    let cancel: () -> Void
+    let confirm: () -> Void
+    let preview: (ShareRow) -> Void
+    private let accent = Color(red: 0.93, green: 0.48, blue: 0.28)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text("分享到 Codeg").font(.headline)
+                HStack {
+                    Button(action: cancel) {
+                        Image(systemName: "xmark").font(.body.weight(.medium)).foregroundStyle(.primary)
+                            .frame(width: 34, height: 34).background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("取消")
+                    Spacer()
+                    Button(action: confirm) {
+                        Text(state.saving ? "正在添加" : "添加").font(.subheadline.bold())
+                            .padding(.horizontal, 17).frame(minHeight: 34)
+                            .foregroundStyle(state.canAdd ? Color.black : Color.secondary)
+                            .background(state.canAdd ? accent : Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(!state.canAdd).accessibilityLabel("添加到输入框")
+                }
+            }.padding(.horizontal, 16).padding(.vertical, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("添加到").font(.title2.bold()).padding(.bottom, 12)
+                    VStack(spacing: 0) {
+                        Menu {
+                            ForEach(state.servers, id: \.id) { server in
+                                Button { state.selectServer(server.id) } label: {
+                                    if server.id == state.selectedServer { Label(server.name, systemImage: "checkmark") }
+                                    else { Text(verbatim: server.name) }
+                                }
+                            }
+                        } label: {
+                            destination("服务端", icon: "server.rack", value: state.servers.first { $0.id == state.selectedServer }?.name ?? "暂无服务端")
+                        }.disabled(state.servers.isEmpty)
+                        Divider().padding(.leading, 55)
+                        Menu {
+                            Button { state.selectedSession = nil } label: {
+                                if state.selectedSession == nil { Label("当前输入框", systemImage: "checkmark") }
+                                else { Text("当前输入框") }
+                            }
+                            ForEach(state.sessions, id: \.id) { session in
+                                Button { state.selectedSession = session.id } label: {
+                                    Label(session.name, systemImage: state.selectedSession == session.id ? "checkmark" : session.id.hasPrefix("pa:") ? "person.crop.circle" : "bubble.left")
+                                }
+                            }
+                        } label: {
+                            destination("会话", icon: "bubble.left.and.bubble.right", value: state.sessions.first { $0.id == state.selectedSession }?.name ?? "当前输入框")
+                        }.disabled(state.selectedServer == nil)
+                    }
+                    .buttonStyle(.plain).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    Text("回到 Codeg 后，可补充文字再发送。")
+                        .font(.footnote).foregroundStyle(.secondary).padding(.top, 9).padding(.horizontal, 4)
+                    if let warning = state.warning {
+                        Text(warning).font(.footnote).foregroundStyle(.red).padding(.top, 10)
+                    }
+                    HStack {
+                        Text("待分享文件").font(.headline)
+                        Spacer()
+                        if !state.loaded { ProgressView().controlSize(.small) }
+                        else {
+                            let size = state.rows.reduce(Int64(0)) { $0 + ($1.staged?.size ?? 0) }
+                            Text("\(state.rows.count) 项 · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))")
+                                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }.padding(.top, 28).padding(.bottom, 12)
+                    LazyVStack(spacing: 0) {
+                        ForEach(state.rows) { row in
+                            HStack(spacing: 0) {
+                                Button { preview(row) } label: {
+                                    HStack(spacing: 12) {
+                                        FileThumbnail(row: row)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text(verbatim: row.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                                .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading)
+                                            Text(verbatim: row.detail).font(.caption).foregroundStyle(row.error == nil ? Color.secondary : Color.red)
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                        if row.error == nil { Image(systemName: "eye").font(.body).foregroundStyle(.secondary) }
+                                    }.padding(.vertical, 12).padding(.horizontal, 14).contentShape(Rectangle())
+                                }.buttonStyle(.plain).disabled(row.error != nil).accessibilityHint("轻点预览文件")
+                                if row.error != nil || state.rows.count > 1 {
+                                    Button {
+                                        if let url = row.staged?.fileURL { try? FileManager.default.removeItem(at: url) }
+                                        state.rows.removeAll { $0.id == row.id }
+                                    } label: {
+                                        Image(systemName: "minus.circle").foregroundStyle(.secondary).frame(width: 44, height: 44)
+                                    }.buttonStyle(.plain).accessibilityLabel("移除\(row.title)")
+                                }
+                            }
+                            if row.id != state.rows.last?.id { Divider().padding(.leading, 72) }
+                        }
+                    }.background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                }.padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 24)
+            }.scrollBounceBehavior(.basedOnSize)
+        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+    }
+
+    private func destination(_ label: String, icon: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).font(.title3).foregroundStyle(accent).frame(width: 28)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: value).font(.body.weight(.semibold)).lineLimit(3).multilineTextAlignment(.leading)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(.secondary)
+        }.padding(.horizontal, 15).padding(.vertical, 13).contentShape(Rectangle())
+    }
+}
+
+private struct FileThumbnail: View {
+    let row: ShareRow
+    @State private var image: UIImage?
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        ZStack {
+            Color(uiColor: .tertiarySystemFill)
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { Image(systemName: row.icon).font(.title2).foregroundStyle(row.error == nil ? Color.secondary : Color.red) }
+        }
+        .frame(width: 46, height: 56).clipShape(RoundedRectangle(cornerRadius: 7)).accessibilityHidden(true)
+        .task(id: row.id) {
+            guard let url = row.staged?.fileURL else { return }
+            let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 46, height: 56), scale: scale, representationTypes: .thumbnail)
+            let thumbnail = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+            if !Task.isCancelled { image = thumbnail?.uiImage }
+        }
+    }
 }

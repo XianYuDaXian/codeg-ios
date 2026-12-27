@@ -2703,7 +2703,7 @@ struct ChatContent: View {
                 onOpenAsyncTasks: onOpenAsyncTasks
             )
             .disabled(session.isCompacting)
-            ChatContextUsageBar(usage: session.contextUsage)
+            ChatContextUsageBar(store: session.usageStore)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -2909,23 +2909,7 @@ private struct LiveTurnStatsBar: View {
     }
 
     private var editedFileCount: Int {
-        var paths = Set<String>()
-        for block in live.blocks {
-            guard case .toolCall(let info) = block.kind else { continue }
-            let lower = info.title.lowercased()
-            guard lower.contains("edit") || lower.contains("write") || lower.contains("patch") else { continue }
-            if let raw = info.rawInput,
-               let data = raw.data(using: .utf8),
-               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                for key in ["Path", "path", "file_path", "filePath", "TargetFile"] {
-                    if let p = dict[key] as? String, !p.isEmpty {
-                        paths.insert(p)
-                        break
-                    }
-                }
-            }
-        }
-        return paths.count
+        live.editedFileCount
     }
 
     var body: some View {

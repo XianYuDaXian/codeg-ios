@@ -1308,8 +1308,8 @@ struct TurnStepsCollapseGroup: View {
 
     private var expandedSteps: some View {
         LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(steps) { piece in
-                stepPieceView(piece)
+            ForEach(Array(steps.enumerated()), id: \.element.id) { index, piece in
+                stepPieceView(piece, isLast: index == steps.count - 1)
             }
         }
         .padding(.leading, 30)
@@ -1356,20 +1356,22 @@ struct TurnStepsCollapseGroup: View {
     }
 
     @ViewBuilder
-    private func stepPieceView(_ piece: TurnPiece) -> some View {
-        stepPieceContent(piece)
+    private func stepPieceView(_ piece: TurnPiece, isLast: Bool = false) -> some View {
+        stepPieceContent(piece, isStreamingStep: isLive && isLast)
             .padding(.vertical, stepVerticalPadding(for: piece))
     }
 
     @ViewBuilder
-    private func stepPieceContent(_ piece: TurnPiece) -> some View {
+    private func stepPieceContent(_ piece: TurnPiece, isStreamingStep: Bool) -> some View {
         switch piece.body {
         case .text(let text):
-            MarkdownText(text, isStreaming: isLive)
+            MarkdownText(text, isStreaming: isStreamingStep)
         case .thinking(let text):
-            ThinkingBlock(text: text, isStreaming: isLive)
+            ThinkingBlock(text: text, isStreaming: isStreamingStep)
+                .equatable()
         case .toolGroup(let tools):
             ActivityToolsSegmentView(tools: tools)
+                .equatable()
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
         case .imageGroup(let items):
@@ -1532,7 +1534,7 @@ private struct LiveAssistantSegment: View, Equatable {
 
         func flush(_ idx: Int) {
             guard !pending.isEmpty else { return }
-            result.append(TurnPiece(id: "live-tools-\(idx)-\(pending[0].id)", body: .toolGroup(pending)))
+            result.append(TurnPiece(id: "live-tools-\(pending[0].id)", body: .toolGroup(pending)))
             pending.removeAll()
         }
 
@@ -1841,11 +1843,15 @@ struct TurnSpeakButton: View {
     }
 }
 
-struct ThinkingBlock: View {
+struct ThinkingBlock: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let text: String
     var isStreaming: Bool = false
     @State private var expanded = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.isStreaming == rhs.isStreaming
+    }
 
     private var previewLine: String {
         CodegPlainText.cleanSummary(text, maxChars: 72)
@@ -1910,17 +1916,21 @@ struct ThinkingBlock: View {
 /// Web-parity activity timeline segment: mirrors `groupActivitySteps` (`src/lib/activity/group.ts`).
 /// Consecutive explore calls (≥ 2) fold into `查看 N 个文件`; consecutive commands (≥ 2) fold into `运行了 N 条命令`;
 /// every edit, write, single read/search/command, and MCP/other tool stands on its own detailed row.
-struct ActivityToolsSegmentView: View {
+struct ActivityToolsSegmentView: View, Equatable {
     let tools: [ToolPieceData]
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tools == rhs.tools
+    }
+
     private enum Segment: Identifiable {
-        case single(ToolPieceData)
+        case single(ToolPieceData, ToolStepDescriptor)
         case exploreGroup(id: String, tools: [ToolPieceData])
         case commandGroup(id: String, tools: [ToolPieceData])
 
         var id: String {
             switch self {
-            case .single(let t): return t.id
+            case .single(let t, _): return t.id
             case .exploreGroup(let id, _): return id
             case .commandGroup(let id, _): return id
             }
@@ -1931,38 +1941,39 @@ struct ActivityToolsSegmentView: View {
         var out: [Segment] = []
         enum RunKind { case explore, command }
         var currentKind: RunKind?
-        var run: [ToolPieceData] = []
+        var run: [(ToolPieceData, ToolStepDescriptor)] = []
 
         func flush() {
             guard let rk = currentKind, !run.isEmpty else { return }
             if run.count >= 2 {
+                let items = run.map(\.0)
                 switch rk {
                 case .explore:
-                    out.append(.exploreGroup(id: "explore-\(run[0].id)", tools: run))
+                    out.append(.exploreGroup(id: "explore-\(items[0].id)", tools: items))
                 case .command:
-                    out.append(.commandGroup(id: "cmd-\(run[0].id)", tools: run))
+                    out.append(.commandGroup(id: "cmd-\(items[0].id)", tools: items))
                 }
             } else {
-                for item in run { out.append(.single(item)) }
+                for (item, desc) in run { out.append(.single(item, desc)) }
             }
             currentKind = nil
             run.removeAll()
         }
 
         for tool in tools {
-            let kind = ToolStepClassifier.describe(tool).kind
-            let family: RunKind? = kind.isExplore ? .explore : (kind.isCommand ? .command : nil)
+            let desc = ToolStepClassifier.describe(tool)
+            let family: RunKind? = desc.kind.isExplore ? .explore : (desc.kind.isCommand ? .command : nil)
             if let family {
                 if currentKind == family {
-                    run.append(tool)
+                    run.append((tool, desc))
                 } else {
                     flush()
                     currentKind = family
-                    run = [tool]
+                    run = [(tool, desc)]
                 }
             } else {
                 flush()
-                out.append(.single(tool))
+                out.append(.single(tool, desc))
             }
         }
         flush()
@@ -1973,12 +1984,15 @@ struct ActivityToolsSegmentView: View {
         LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(segments) { seg in
                 switch seg {
-                case .single(let tool):
-                    ActivityToolRow(tool: tool)
+                case .single(let tool, let desc):
+                    ActivityToolRow(tool: tool, precomputedDescriptor: desc)
+                        .equatable()
                 case .exploreGroup(_, let items):
                     ActivityToolGroupRow(groupKind: .explore, tools: items)
+                        .equatable()
                 case .commandGroup(_, let items):
                     ActivityToolGroupRow(groupKind: .command, tools: items)
+                        .equatable()
                 }
             }
         }

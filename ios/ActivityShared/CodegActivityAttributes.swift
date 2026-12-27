@@ -222,6 +222,17 @@ enum CodegActivityLink {
 
 /// Strips Markdown formatting and unwraps common JSON tool payloads for clean Dynamic Island & notification previews.
 enum CodegPlainText {
+    private static let fencedCodeRegex = try? NSRegularExpression(pattern: #"```[a-zA-Z0-9_-]*"#, options: [])
+    private static let imageRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\([^\)]+\)"#, options: [])
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#, options: [])
+    private static let headingRegex = try? NSRegularExpression(pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, options: [])
+    private static let quoteRegex = try? NSRegularExpression(pattern: #"(?m)^\s*>\s?"#, options: [])
+    private static let bulletRegex = try? NSRegularExpression(pattern: #"(?m)^\s*[-*+]\s+"#, options: [])
+    private static let numberedRegex = try? NSRegularExpression(pattern: #"(?m)^\s*\d+\.\s+"#, options: [])
+    private static let ruleRegex = try? NSRegularExpression(pattern: #"(?m)^\s*([-*_]){3,}\s*$"#, options: [])
+    private static let starEmRegex = try? NSRegularExpression(pattern: #"(?<!\w)\*([^\*\n]+)\*(?!\w)"#, options: [])
+    private static let underscoreEmRegex = try? NSRegularExpression(pattern: #"(?<!\w)_([^_\n]+)_(?!\w)"#, options: [])
+
     static func cleanSummary(_ raw: String, maxChars: Int = 140) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -231,11 +242,14 @@ enum CodegPlainText {
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for key in ["description", "toolSummary", "query", "CommandLine", "command", "cmd", "Path", "path", "file_path", "prompt"] {
                 if let val = dict[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return truncate(stripMarkdown(val), maxChars: maxChars)
+                    let bounded = val.count > max(maxChars * 4, 512) ? String(val.prefix(max(maxChars * 4, 512))) : val
+                    return truncate(stripMarkdown(bounded), maxChars: maxChars)
                 }
             }
         }
-        return truncate(stripMarkdown(trimmed), maxChars: maxChars)
+        let sampleLimit = max(maxChars * 4, 512)
+        let sample = trimmed.count > sampleLimit ? String(trimmed.prefix(sampleLimit)) : trimmed
+        return truncate(stripMarkdown(sample), maxChars: maxChars)
     }
 
     static func stripMarkdown(_ raw: String) -> String {
@@ -244,25 +258,25 @@ enum CodegPlainText {
             .replacingOccurrences(of: "\r", with: "\n")
 
         // Remove fenced code block delimiters ```lang
-        text = replacing(text, pattern: #"```[a-zA-Z0-9_-]*"#, with: " ")
+        text = replacing(text, regex: fencedCodeRegex, with: " ")
         // Markdown images ![alt](url) -> alt
-        text = replacing(text, pattern: #"!\[([^\]]*)\]\([^\)]+\)"#, with: "$1")
+        text = replacing(text, regex: imageRegex, with: "$1")
         // Markdown links [label](url) -> label
-        text = replacing(text, pattern: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1")
+        text = replacing(text, regex: linkRegex, with: "$1")
         // Line-start headings, blockquotes, bullet/numbered list markers
-        text = replacing(text, pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*>\s?"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*[-*+]\s+"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*\d+\.\s+"#, with: "")
+        text = replacing(text, regex: headingRegex, with: "")
+        text = replacing(text, regex: quoteRegex, with: "")
+        text = replacing(text, regex: bulletRegex, with: "")
+        text = replacing(text, regex: numberedRegex, with: "")
         // Horizontal rules
-        text = replacing(text, pattern: #"(?m)^\s*([-*_]){3,}\s*$"#, with: "")
+        text = replacing(text, regex: ruleRegex, with: "")
         // Inline emphasis, strikethrough, inline code backticks, table pipes
         text = text.replacingOccurrences(of: "**", with: "")
         text = text.replacingOccurrences(of: "__", with: "")
         text = text.replacingOccurrences(of: "~~", with: "")
         text = text.replacingOccurrences(of: "`", with: "")
-        text = replacing(text, pattern: #"(?<!\w)\*([^\*\n]+)\*(?!\w)"#, with: "$1")
-        text = replacing(text, pattern: #"(?<!\w)_([^_\n]+)_(?!\w)"#, with: "$1")
+        text = replacing(text, regex: starEmRegex, with: "$1")
+        text = replacing(text, regex: underscoreEmRegex, with: "$1")
         text = text.replacingOccurrences(of: "|", with: " ")
 
         // Collapse whitespace & newlines into crisp single-line/clean prose
@@ -273,8 +287,8 @@ enum CodegPlainText {
         return collapsed
     }
 
-    private static func replacing(_ text: String, pattern: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+    private static func replacing(_ text: String, regex: NSRegularExpression?, with template: String) -> String {
+        guard let regex else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }

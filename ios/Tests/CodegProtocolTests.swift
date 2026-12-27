@@ -189,16 +189,36 @@ final class CodegProtocolTests: XCTestCase {
         let image = PromptAttachment(id: UUID(), name: "a b.png", mimeType: "image/png", path: "/Users/me/a b.png", isImage: true)
         let file = PromptAttachment(id: UUID(), name: "report.pdf", mimeType: "application/pdf", path: "/tmp/report.pdf", isImage: false)
         let blocks = PromptBlocks.blocks(text: "look", attachments: [image, file])
-        XCTAssertEqual(blocks.count, 3)
+        XCTAssertEqual(blocks.count, 2)
         XCTAssertEqual(blocks[0]["type"] as? String, "text")
-        XCTAssertEqual(blocks[0]["text"] as? String, "look")
+        XCTAssertEqual(blocks[0]["text"] as? String, "[report.pdf](file:///tmp/report.pdf) look")
         XCTAssertEqual(blocks[1]["type"] as? String, "image")
         XCTAssertEqual(blocks[1]["data"] as? String, "")
         XCTAssertEqual(blocks[1]["mime_type"] as? String, "image/png")
         XCTAssertEqual(blocks[1]["uri"] as? String, "file:///Users/me/a%20b.png")
-        XCTAssertEqual(blocks[2]["type"] as? String, "resource_link")
-        XCTAssertEqual(blocks[2]["name"] as? String, "report.pdf")
-        XCTAssertEqual(blocks[2]["uri"] as? String, "file:///tmp/report.pdf")
+    }
+
+    func testShareOnlyReachesItsSelectedServerAndComposer() {
+        let server = UUID()
+        let share = ComposerShare(server: server, session: "42", files: [], text: "hello")
+        XCTAssertTrue(share.matches(server: server, session: "42"))
+        XCTAssertFalse(share.matches(server: UUID(), session: "42"))
+        XCTAssertFalse(share.matches(server: server, session: "43"))
+        XCTAssertFalse(share.matches(server: server, session: "pa:42"))
+        XCTAssertFalse(share.matches(server: server, session: nil))
+    }
+
+    func testFileOnlyPromptUsesUploadedPathAndEscapesLabel() {
+        let file = PromptAttachment(name: "凭证 (1).pdf", mimeType: "application/pdf",
+                                    path: #"\\?\C:\uploads\凭证 (1).pdf"#, isImage: false)
+        let link = #"[凭证 \(1\).pdf](file:///C%3A/uploads/%E5%87%AD%E8%AF%81%20%281%29.pdf)"#
+        let only = PromptBlocks.blocks(text: "", attachments: [file])
+        XCTAssertEqual(only.count, 1)
+        XCTAssertEqual(only.first?["type"] as? String, "text")
+        XCTAssertEqual(only.first?["text"] as? String, link)
+        XCTAssertEqual(PromptBlocks.blocks(text: "收到文件吗", attachments: [file]).first?["text"] as? String, link + " 收到文件吗")
+        XCTAssertEqual(PromptBlocks.fileURI(#"\\?\UNC\srv\share\a #b.txt"#), "file://srv/share/a%20%23b.txt")
+        XCTAssertTrue(PromptBlocks.blocks(text: "", attachments: []).isEmpty)
     }
 
     @MainActor

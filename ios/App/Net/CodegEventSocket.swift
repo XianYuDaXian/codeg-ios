@@ -193,8 +193,13 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
             do {
                 let message = try await task.receive()
                 guard generation == ticket else { return }
+                let object = await Self.decodeFrame(message)
+                guard generation == ticket else { return }
                 markOpen()
-                deliver(message)
+                lastReceivedAt = Date()
+                if let object {
+                    onFrame?(object)
+                }
             } catch {
                 guard generation == ticket else { return }
                 let failure = error as NSError
@@ -205,8 +210,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func deliver(_ message: URLSessionWebSocketTask.Message) {
-        lastReceivedAt = Date()
+    nonisolated private static func decodeFrame(_ message: URLSessionWebSocketTask.Message) async -> [String: Any]? {
         let data: Data?
         switch message {
         case .string(let text):
@@ -218,9 +222,9 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
         }
         guard let data,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
+            return nil
         }
-        onFrame?(object)
+        return object
     }
 
     private func send(_ object: [String: Any]) {
