@@ -185,9 +185,9 @@ final class ChatSession: ObservableObject {
         get { usageStore.value }
         set { if usageStore.value != newValue { usageStore.value = newValue } }
     }
-    private(set) var folderId: Int?
+    @Published private(set) var folderId: Int?
     private(set) var folderName: String?
-    private(set) var folderPath: String?
+    @Published private(set) var folderPath: String?
     @Published private(set) var title: String?
     private(set) var parentConversationId: Int?
 
@@ -626,6 +626,7 @@ final class ChatSession: ObservableObject {
             let detail = history.detail
             guard !stopped, conversationId == id, request == historyRequest,
                   detail.summary.id == id, !Task.isCancelled else { return }
+            if folderId == nil { folderId = detail.summary.folderId }
             let window = HistoryWindow(detail: detail, bytes: bytes, base: base)
             if window.turns.count <= 80, window.bytes <= 12 * 1024 * 1024 {
                 client.historyCache.setObject(window, forKey: key, cost: window.bytes)
@@ -3364,6 +3365,31 @@ final class ChatSession: ObservableObject {
             agentType: agentType,
             commandDescription: state == CodegActivityState.running && phaseLabel != "正在回复" && phaseLabel != "正在思考" ? activityCommand : nil
         ))
+    }
+
+    func previewWorkspace(in model: AppModel) -> String? {
+        let sameServer = serverId == model.activeServerId
+        return FilePreviewWorkspace.root(sessionPath: folderPath, folderID: folderId, lookup: { id in
+            sameServer ? model.folders.first { $0.id == id }?.path : nil
+        }, conversationID: conversationId, draft: sameServer ? model.draftFolder?.path : nil)
+    }
+
+    func recoverPreviewWorkspace() async throws -> String? {
+        guard let id = conversationId, !stopped else { return nil }
+        let fid: Int
+        if let folderId { fid = folderId }
+        else {
+            let detail = try await client.getFolderConversation(conversationId: id, tailTurns: 1)
+            guard detail.summary.id == id, conversationId == id, !stopped, !Task.isCancelled else { return nil }
+            fid = detail.summary.folderId
+        }
+        let folders = try await client.listAllFolderDetails()
+        guard !stopped, !Task.isCancelled, conversationId == id, folderId == nil || folderId == fid,
+              let folder = folders.first(where: { $0.id == fid }),
+              let path = Self.workingDirectory(folder.path) else { return nil }
+        if folderId == nil { folderId = fid }
+        if folderPath == nil { folderPath = path }
+        return folderPath
     }
 
     private static func workingDirectory(_ path: String?) -> String? {

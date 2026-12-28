@@ -173,9 +173,7 @@ struct AuxiliaryPanelView: View {
     private var activeTab: AuxiliaryPanelTab { controller.activeTab }
 
     private var workspaceRoot: String? {
-        let p = session.folderPath ?? (session.serverId == model.activeServerId ? model.draftFolder?.path : nil)
-        let trimmed = p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+        session.previewWorkspace(in: model)
     }
 
     var body: some View {
@@ -269,7 +267,7 @@ struct AuxiliaryPanelView: View {
             guard !Task.isCancelled else { return }
             if let pending = controller.pendingFileTarget {
                 controller.pendingFileTarget = nil
-                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: session.client)
+                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: session.client, recoverRoot: session.recoverPreviewWorkspace)
             }
             await loadBranch()
         }
@@ -280,7 +278,7 @@ struct AuxiliaryPanelView: View {
         .onChange(of: controller.pendingFileTarget) { _, target in
             guard let target, transitionSettled else { return }
             controller.pendingFileTarget = nil
-            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: session.client) }
+            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: session.client, recoverRoot: session.recoverPreviewWorkspace) }
         }
         .onChange(of: session.historyRevision) { _, _ in
             guard transitionSettled else { return }

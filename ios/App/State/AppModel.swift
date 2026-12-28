@@ -1794,7 +1794,7 @@ final class AppModel: ObservableObject {
             )
         } else {
             let agent = agentType ?? draftAgentType
-            let targetFolderId = overrideFolderId ?? draftFolderId
+            let targetFolderId = overrideFolderId ?? (existingConversationId == nil ? draftFolderId : nil)
             let folder = targetFolderId.flatMap { fid in folders.first { $0.id == fid } }
             let cached = agentOptionsByType[agent]
             session = ChatSession(

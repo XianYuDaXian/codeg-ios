@@ -135,6 +135,27 @@ final class AuxFileBrowserTests: XCTestCase {
         XCTAssertTrue(store.cachedFlatRows.contains(where: { $0.relPath == deepUnknownBinaryPath }))
     }
 
+    func testRelativeMarkdownRecoversConversationFolder() async throws {
+        let api = StubAuxFileBrowserAPI()
+        let rel = "教育平台-自定义标签打印/docs/superpowers/specs/2026-12-28-mobile-print-design.md"
+        let target = FileLinkTarget(rawURL: try XCTUnwrap(URL(string: "./doc.md")), path: "./" + rel, lineStart: 3, lineEnd: 7)
+        let content = try makeFilePreview(path: rel, content: "# 移动端品种分发打印")
+        api.previewHandler = { root, path in
+            XCTAssertEqual(root, "C:/Users/Demo/Downloads")
+            XCTAssertEqual(path, rel)
+            return content
+        }
+        let store = AuxFileBrowserStore()
+        await store.openFileLinkTarget(target, workspaceRoot: nil, client: api, preloadTree: false,
+                                       recoverRoot: { "C:/Users/Demo/Downloads" })
+        XCTAssertEqual(store.previewFileContent, "# 移动端品种分发打印")
+        XCTAssertEqual(store.previewFullPath, "C:/Users/Demo/Downloads/" + rel)
+        XCTAssertEqual(store.previewLineStart, 3)
+        XCTAssertEqual(store.previewLineEnd, 7)
+        XCTAssertNil(FilePreviewWorkspace.root(sessionPath: nil, folderID: nil, lookup: { _ in nil },
+                                               conversationID: 5, draft: "C:/wrong"))
+    }
+
     func testFileLinkBackgroundTreePreloadDoesNotDismissActivePreview() async throws {
         let api = StubAuxFileBrowserAPI()
         api.filesToReturn = try sampleEntries()
