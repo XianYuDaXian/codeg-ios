@@ -38,6 +38,18 @@ final class NotificationFileTests: XCTestCase {
         XCTAssertTrue(target.resolveForServer(workspaceRoot: "C:/a b")?.isInsideWorkspace == true)
     }
 
+    func testInlineWebLinksAndCommands() {
+        for address in ["http://127.0.0.1:8768/mobile/loader.user.js", "http://192.168.0.8:8768/mobile/", "https://example.org/a?x=1&y=2#top"] {
+            let output = AssistantPaths.markdown("打开 `\(address)`。")
+            XCTAssertEqual(output, "打开 <\(address)>。")
+            XCTAssertEqual(AssistantPaths.markdown(output), output)
+        }
+        XCTAssertEqual(AssistantPaths.markdown("访问 educ.gdxh.com.cn，"), "访问 [educ.gdxh.com.cn](https://educ.gdxh.com.cn)，")
+        for command in ["`python -B tools/test_mobile.py`", "`curl http://localhost:8768/a.js`", "`1.2.0`", "`[doc](src/a.md)`"] {
+            XCTAssertEqual(AssistantPaths.markdown(command), command)
+        }
+    }
+
     func testNoNestedLinksOrCodeChanges() throws {
         let raw = "[foo.pdf](https://example.org/foo.pdf) https://example.org/file.png /goal v1.2.3\n```swift\nlet f = \"/tmp/demo.pdf\"\n```"
         XCTAssertEqual(AssistantPaths.markdown(raw), raw)

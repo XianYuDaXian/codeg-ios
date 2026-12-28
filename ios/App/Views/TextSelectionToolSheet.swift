@@ -347,18 +347,61 @@ enum AssistantPaths {
         return result.joined(separator: "\n")
     }
 
+    private static let inlineCode = try! NSRegularExpression(pattern: #"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)"#)
+    private static let webToken = try! NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9_.@/\\:-])(?:https?://[^\s`<>\"，。；、！？]+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s`<>\"，。；、！？]*)?)(?![a-z0-9_-])"#
+    )
+
+    private static func webLink(_ value: String) -> String? {
+        let explicit = value.lowercased().hasPrefix("http://") || value.lowercased().hasPrefix("https://")
+        let address = explicit ? value : "https://" + value
+        guard let url = URL(string: address), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, explicit || isWebHost(host) else { return nil }
+        if explicit { return "<\(url.absoluteString)>" }
+        return "[\(value)](\(url.absoluteString))"
+    }
+
     private static func linkLine(_ source: String) -> String {
         let spans = markdownLinkSpans(in: source)
-        let exclusions = spans.map(\.fullRange)
+        let ns = source as NSString
+        let whole = NSRange(location: 0, length: ns.length)
+        var exclusions = spans.map(\.fullRange)
         var edits: [Edit] = []
+        func excluded(_ range: NSRange) -> Bool {
+            exclusions.contains { NSIntersectionRange($0, range).length > 0 }
+        }
 
-        for span in spans where !span.isImage {
+        // A complete URL or path is actionable. Never insert Markdown into a command.
+        var protectedCode: [NSRange] = []
+        for code in inlineCode.matches(in: source, range: whole) {
+            let body = code.range(at: 2)
+            let value = ns.substring(with: body)
+            if !excluded(code.range), webToken.firstMatch(in: value, range: NSRange(location: 0, length: body.length))?.range.length == body.length,
+               let link = webLink(value) {
+                edits.append(Edit(range: code.range, replacement: link))
+            } else if code.range(at: 1).length == 1, !excluded(code.range),
+                      scan(value, excluding: []).first?.range == NSRange(location: 0, length: body.length) {
+                continue
+            }
+            protectedCode.append(code.range)
+        }
+        exclusions += protectedCode
+        for token in webToken.matches(in: source, range: whole) where !excluded(token.range) {
+            let value = ns.substring(with: token.range)
+            // MarkdownUI already autolinks plain HTTP(S); keep file scanning away from the URL.
+            if value.contains("://") {
+                exclusions.append(token.range)
+            } else if let link = webLink(value) {
+                exclusions.append(token.range)
+                edits.append(Edit(range: token.range, replacement: link))
+            }
+        }
+        for span in spans where !span.isImage && !protectedCode.contains(where: { NSIntersectionRange($0, span.destinationRange).length > 0 }) {
             if let url = destinationURL(span.destination) {
                 edits.append(Edit(range: span.destinationRange, replacement: url))
             }
         }
 
-        let ns = source as NSString
         for item in scan(source, excluding: exclusions) {
             var range = item.range
             if range.location > 0,
