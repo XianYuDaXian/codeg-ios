@@ -50,6 +50,13 @@ jobs:
           XCODEGEN_VERSION: "2.49.1"
         run: bash ios/scripts/build-ipa.sh
 
+      - name: Package RootHide DEB
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install dpkg
+          fi
+          bash ios/scripts/build-roothide.sh
+
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
@@ -60,3 +67,5 @@ jobs:
             ios/build/ipa/Codeg-unsigned.ipa
             ios/build/ipa/Codeg-unsigned.ipa.sha256
             ios/build/ipa/build-info.txt
+            ios/build/ipa/*.deb
+            ios/build/ipa/*.deb.sha256
