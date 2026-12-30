@@ -14,6 +14,8 @@ final class HistoryWindow {
     static let coldStart = 2
     static let initial = 6
     let turns: [MessageTurn]
+    /// 与 `turns` 对齐的智能体标识列表（单智能体会话为空）。
+    let turnAgents: [String]
     let offset: Int
     let hash: String?
     var outline: [MessageTurn] = []
@@ -34,10 +36,19 @@ final class HistoryWindow {
         externalId = detail.summary.externalId
         validatedAt = base?.validatedAt ?? Date()
         if let base {
-            turns = Array(base.turns.prefix(start - base.offset)) + detail.turns
+            let keepCount = max(0, start - base.offset)
+            turns = Array(base.turns.prefix(keepCount)) + detail.turns
+            if base.turnAgents.count == base.turns.count && detail.turnAgents.count == detail.turns.count {
+                turnAgents = Array(base.turnAgents.prefix(keepCount)) + detail.turnAgents
+            } else if detail.turnAgents.count == detail.turns.count {
+                turnAgents = Array(repeating: detail.summary.agentType, count: keepCount) + detail.turnAgents
+            } else {
+                turnAgents = []
+            }
             self.bytes = base.bytes + bytes
         } else {
             turns = detail.turns
+            turnAgents = detail.turnAgents.count == detail.turns.count ? detail.turnAgents : []
             self.bytes = bytes
         }
     }

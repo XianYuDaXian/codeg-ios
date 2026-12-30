@@ -304,6 +304,13 @@ final class ChatSession: ObservableObject {
     @Published private(set) var promptSuggestion: String?
     /// 当前窗口上方尚未加载的完整骨架（用于消息导航自动展示与按完整轮次分页）。
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
+    /// 按 turn.id 记录每条历史消息所属智能体类型（跨智能体切换的会话用于渲染切换分隔线）。
+    private(set) var turnAgentById: [String: String] = [:]
+
+    /// 查询指定历史消息所属的智能体标识。
+    func turnAgentType(for turnId: String) -> String? {
+        turnAgentById[turnId]
+    }
     /// v0.61 已停止会话处理卡片状态（如配额耗尽、限流或源异常）。
     @Published private(set) var conversationStop: ConversationStopInfo?
     @Published private(set) var answeringConversationStop = false
@@ -615,6 +622,14 @@ final class ChatSession: ObservableObject {
         if let row = conversation, let cached = client.historyCache.object(forKey: cacheKey(row.id)),
            row.externalId == cached.externalId, Date().timeIntervalSince(cached.validatedAt) < 300 {
             turns = cached.turns
+            if cached.turnAgents.count == cached.turns.count && !cached.turnAgents.isEmpty {
+                var map: [String: String] = [:]
+                map.reserveCapacity(cached.turns.count)
+                for (turn, agent) in zip(cached.turns, cached.turnAgents) {
+                    map[turn.id] = agent
+                }
+                turnAgentById = map
+            }
             historyOffset = cached.offset
             historyHash = cached.hash
             navOutlineTurns = cached.outline
@@ -775,6 +790,16 @@ final class ChatSession: ObservableObject {
             historyOffset = window.offset
             historyHash = window.hash
             if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
+            if window.turnAgents.count == window.turns.count && !window.turnAgents.isEmpty {
+                var map: [String: String] = [:]
+                map.reserveCapacity(window.turns.count)
+                for (turn, agent) in zip(window.turns, window.turnAgents) {
+                    map[turn.id] = agent
+                }
+                turnAgentById = map
+            } else {
+                turnAgentById = [:]
+            }
             if turns != window.turns { turns = window.turns }
             ClientLog.shared.record("history", "applied id=\(id) req=\(request) bytes=\(bytes) returned=\(detail.turns.count) offset=\(historyOffset) turns=\(turns.count) blocks=\(turns.reduce(0) { $0 + $1.blocks.count }) revision=\(transcriptRevision)")
             if title == nil { title = detail.summary.title }

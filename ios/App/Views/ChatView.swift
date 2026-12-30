@@ -3155,12 +3155,14 @@ private struct HistoryRows: View, Equatable {
             let turn = item.turn
             let prevUser = turn.role == "assistant" ? precedingUserContext(for: item.id, in: allDisplay) : nil
             let resolved = resolvedChecksForTurn(item)
+            let switchBanner = turn.role == "user" ? segmentSwitchBanner(for: item, in: allDisplay) : nil
             TurnView(
                 turn: turn,
                 previousUserTurnId: prevUser?.id,
                 previousUserText: prevUser?.text,
                 canonicalCheckText: resolved.canonicalText,
-                messageChecks: resolved.checks
+                messageChecks: resolved.checks,
+                switchedAgentBanner: switchBanner
             )
             .background(TurnAnchorReporter(turnId: item.id, register: scrollActions.registerTurnAnchor))
             .id(item.id)
@@ -3175,6 +3177,51 @@ private struct HistoryRows: View, Equatable {
         }
     }
 
+    /// 检测该用户轮次是否开启了跨智能体切换新分段，并拼接目标智能体名、携带方式与新模型名。
+    private func segmentSwitchBanner(for item: DisplayTurn, in allDisplay: [DisplayTurn]) -> SegmentSwitchBannerInfo? {
+        guard let idx = allDisplay.firstIndex(where: { $0.id == item.id }) else { return nil }
+        let currentAgent = session.turnAgentType(for: item.turn.id)
+        let prevAgent = idx > 0 ? session.turnAgentType(for: allDisplay[idx - 1].turn.id) : nil
+
+        // 检测该用户轮次内部是否携带服务端注入的交接上下文。
+        var handoff: HandoffMetadata?
+        for block in item.turn.blocks {
+            if case .text(let text) = block,
+               let meta = UserMessageSanitizer.inspectAndClean(text).handoff {
+                handoff = meta
+                break
+            }
+        }
+
+        let switchedByAgent: Bool
+        if let currentAgent, let prevAgent, currentAgent != prevAgent {
+            switchedByAgent = true
+        } else {
+            switchedByAgent = false
+        }
+        guard switchedByAgent || handoff != nil else { return nil }
+
+        let targetAgentType = currentAgent ?? session.agentType
+        let toAgentName = session.agentNameResolver?(targetAgentType) ?? session.agentDisplayName
+
+        // 向后查找紧邻该分段的助手回复，提取新智能体使用的模型名。
+        var nextModel: String?
+        let scanEnd = min(allDisplay.count, idx + 4)
+        for j in (idx + 1)..<scanEnd {
+            let candidate = allDisplay[j].turn
+            if candidate.role == "assistant", let m = candidate.model, !m.isEmpty {
+                nextModel = m
+                break
+            }
+        }
+
+        return SegmentSwitchBannerInfo(
+            toAgentName: toAgentName,
+            carriedLabel: handoff?.carriedLabel ?? (switchedByAgent ? "已切换智能体" : nil),
+            modelLabel: nextModel
+        )
+    }
+
     private func precedingUserContext(for displayId: String, in allDisplay: [DisplayTurn]) -> (id: String, text: String)? {
         guard let idx = allDisplay.firstIndex(where: { $0.id == displayId }), idx > 0 else { return nil }
         for i in stride(from: idx - 1, through: 0, by: -1) {
@@ -3182,6 +3229,8 @@ private struct HistoryRows: View, Equatable {
             if candidate.role == "user" {
                 let raw = assistantPlainText(candidate.blocks)
                 let cleaned = UserMessageSanitizer.clean(raw)
+                // 跳过纯交接或自动续接消息，定位到真正的用户提问。
+                if cleaned.isEmpty { continue }
                 return (candidate.id, cleaned)
             }
         }

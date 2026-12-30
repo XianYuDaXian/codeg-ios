@@ -54,7 +54,11 @@ struct NavTurnItem: Identifiable, Sendable {
             }
             persisted.insert(turn.id)
             persisted.insert(turn.actionTurnId)
-            append(turn.id, text: text.joined(separator: " "), hasImage: image)
+            let combined = text.joined(separator: "\n")
+            let cleaned = UserMessageSanitizer.clean(combined)
+            // 纯跨智能体交接上下文或系统自动续接指令不是用户提问，跳过不录入消息导航。
+            if cleaned.isEmpty && !image { continue }
+            append(turn.id, text: combined, hasImage: image)
         }
         for message in live {
             if let id = message.messageId, persisted.contains(id) { continue }

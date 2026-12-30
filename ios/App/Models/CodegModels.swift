@@ -146,6 +146,8 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
 struct DbConversationDetail: Decodable {
     let summary: DbConversationSummary
     let turns: [MessageTurn]
+    /// 与 `turns` 一一对应的智能体类型列表（仅跨智能体切换的会话非空）。
+    let turnAgents: [String]
     /// Window metadata: present when the request asked for `tailTurns`.
     let turnsOffset: Int?
     let turnsTotal: Int?
@@ -154,13 +156,14 @@ struct DbConversationDetail: Decodable {
     let inFlightUserTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case summary, turns, turnsOffset, turnsTotal, userTurnsBeforeOffset, prefixHash, inFlightUserTurnId
+        case summary, turns, turnAgents, turnsOffset, turnsTotal, userTurnsBeforeOffset, prefixHash, inFlightUserTurnId
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         summary = try container.decode(DbConversationSummary.self, forKey: .summary)
         turns = try container.decodeIfPresent([MessageTurn].self, forKey: .turns) ?? []
+        turnAgents = (try? container.decodeIfPresent([String].self, forKey: .turnAgents)) ?? []
         prefixHash = try container.decodeIfPresent(String.self, forKey: .prefixHash)
         inFlightUserTurnId = try container.decodeIfPresent(String.self, forKey: .inFlightUserTurnId)
         turnsOffset = try container.decodeIfPresent(Int.self, forKey: .turnsOffset)

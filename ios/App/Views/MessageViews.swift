@@ -233,9 +233,35 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
 
 /// Strips injected harness/context wrapper tags from user prompts when viewing cross-agent sessions
 /// (e.g. `<image_files>...</image_files>`, `<system-reminder>...</system-reminder>`, Grok `<user_query>` interjection envelope).
+/// 跨智能体或跨账号切换时从服务端交接消息中提取的结构化元信息。
+struct HandoffMetadata: Equatable {
+    let fromAgentHint: String?
+    let carriedLabel: String
+    let isAutoContinuation: Bool
+}
+
+/// 跨智能体切换分隔线展示参数（与网页端 `SegmentBoundaryPart` 看齐）。
+struct SegmentSwitchBannerInfo: Equatable {
+    let toAgentName: String
+    let carriedLabel: String?
+    let modelLabel: String?
+}
+
 enum UserMessageSanitizer {
     private static let interjectionPrefix = "The user sent a message while you were working:\n<user_query>\n"
     private static let interjectionSuffix = "\n</user_query>\nIf the user is asking for a response, address the user first. After replying, complete any unfinished tasks from previous turns."
+
+    /// 与后端 `moves::handoff` / 前端 `relay-messages.ts` 保持一致的交接标记。
+    private static let handoffStart = "This conversation continues from an earlier session ("
+    private static let handoffEnd = "[end of the earlier conversation]"
+    private static let continuationMessage =
+        "The service this conversation was running on can't be used right now, so the conversation now continues on another one. Continue the task from where it stopped. Do not repeat work that is already finished. Keep using the same models as before where they are available, including for subagents."
+    private static let resetMessage =
+        "The service can be used again. Continue from where you stopped. Do not repeat work that is already finished."
+    private static let restartPrefixes = [
+        "Codeg was restarted, and your last turn was cut off.",
+        "Codeg was restarted, and background work of this conversation ended with it.",
+    ]
 
     private static let stripRegexes: [NSRegularExpression] = [
         "<image_files\\b[^>]*>[\\s\\S]*?</image_files>",
@@ -251,17 +277,62 @@ enum UserMessageSanitizer {
         "<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>",
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    static func clean(_ raw: String) -> String {
-        // Fast path: skip regex passes if the string contains no XML-like wrapper tags
-        if !raw.contains("<") {
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func isSystemContinuation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == continuationMessage || trimmed == resetMessage { return true }
+        return restartPrefixes.contains { trimmed.hasPrefix($0) }
+    }
+
+    /// 剥离跨智能体交接上下文与系统续接指令，并返回提取出的交接元信息。
+    static func inspectAndClean(_ raw: String) -> (text: String, handoff: HandoffMetadata?) {
+        var working = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var handoffMeta: HandoffMetadata?
+
+        let leadTrimmed = working.drop(while: \.isWhitespace)
+        if leadTrimmed.hasPrefix(handoffStart) {
+            let leadString = String(leadTrimmed)
+            // 从交接头部提取上一段智能体名称与携带方式。
+            let headerPrefix = String(leadString.prefix(420))
+            var fromHint: String?
+            if let openParen = headerPrefix.firstIndex(of: "("),
+               let closeParen = headerPrefix[openParen...].firstIndex(of: ")") {
+                let inside = String(headerPrefix[headerPrefix.index(after: openParen)..<closeParen])
+                if let colon = inside.range(of: ": ") {
+                    let parsed = String(inside[colon.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !parsed.isEmpty { fromHint = parsed }
+                }
+            }
+            let carried = headerPrefix.contains("What happened since your last message here")
+                ? "带上次之后的内容"
+                : "只带最近内容"
+
+            if let endRange = leadString.range(of: handoffEnd, options: .backwards) {
+                working = String(leadString[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                // 若该块是独立的交接记录且不含结束标记（例如历史截断），视为纯交接块整段隐藏。
+                working = ""
+            }
+            let autoCont = isSystemContinuation(working)
+            if autoCont { working = "" }
+            handoffMeta = HandoffMetadata(fromAgentHint: fromHint, carriedLabel: carried, isAutoContinuation: autoCont)
+        } else if isSystemContinuation(working) {
+            return ("", HandoffMetadata(fromAgentHint: nil, carriedLabel: "自动续接", isAutoContinuation: true))
         }
-        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+
+        if working.isEmpty {
+            return ("", handoffMeta)
+        }
+
+        // 无 XML 包装标签时走快速路径。
+        if !working.contains("<") {
+            return (working.trimmingCharacters(in: .whitespacesAndNewlines), handoffMeta)
+        }
+
+        var text = working
         for regex in stripRegexes {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
         }
-        // Unwrap Grok mid-turn interjection envelope
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix(interjectionPrefix) && trimmed.hasSuffix(interjectionSuffix) {
             let start = trimmed.index(trimmed.startIndex, offsetBy: interjectionPrefix.count)
@@ -273,7 +344,15 @@ enum UserMessageSanitizer {
                 text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
             }
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalCleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSystemContinuation(finalCleaned) {
+            return ("", handoffMeta ?? HandoffMetadata(fromAgentHint: nil, carriedLabel: "自动续接", isAutoContinuation: true))
+        }
+        return (finalCleaned, handoffMeta)
+    }
+
+    static func clean(_ raw: String) -> String {
+        inspectAndClean(raw).text
     }
 
     /// Cleans user text while shifting UTF-16 `KsRewriteSpan` offsets when only leading/trailing
@@ -282,7 +361,7 @@ enum UserMessageSanitizer {
         guard let spans, !spans.isEmpty else {
             return (clean(raw), [])
         }
-        if !raw.contains("<") {
+        if !raw.contains("<") && !raw.drop(while: \.isWhitespace).hasPrefix(handoffStart) && !isSystemContinuation(raw) {
             let leadingCount = raw.prefix(while: \.isWhitespace).utf16.count
             let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanedLen = cleaned.utf16.count
@@ -371,6 +450,8 @@ struct TurnView: View {
     var previousUserText: String? = nil
     var canonicalCheckText: String? = nil
     var messageChecks: [MessageCheckView] = []
+    /// 跨智能体切换横幅（由历史分段或交接上下文触发，与网页端分隔线样式一致）。
+    var switchedAgentBanner: SegmentSwitchBannerInfo? = nil
     @State private var copied = false
     @State private var shareItem: ShareTextItem?
     @State private var showModelPopover = false
@@ -418,10 +499,37 @@ struct TurnView: View {
 
     private var role: String { turn.role }
 
+    /// 提取当前用户消息块中的交接上下文信息（用于补全分隔线上的携带方式文案）。
+    private var detectedHandoff: HandoffMetadata? {
+        for block in turn.blocks {
+            if case .text(let text) = block,
+               let meta = UserMessageSanitizer.inspectAndClean(text).handoff {
+                return meta
+            }
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var userBody: some View {
         let pieces = turnPieces(turn.blocks)
         let textSpanMap = Self.keysmithSpansByPieceId(blocks: turn.blocks, allSpans: turn.keysmithSpans)
+        let handoff = detectedHandoff
+
+        if let banner = switchedAgentBanner {
+            SegmentBoundaryDivider(
+                toAgentName: banner.toAgentName,
+                carriedLabel: banner.carriedLabel ?? handoff?.carriedLabel,
+                modelLabel: banner.modelLabel
+            )
+        } else if let handoff {
+            SegmentBoundaryDivider(
+                toAgentName: nil,
+                carriedLabel: handoff.carriedLabel,
+                modelLabel: nil
+            )
+        }
+
         if pieces.isEmpty, let fallback = joinedText, !fallback.isEmpty {
             let resolved = UserMessageSanitizer.cleanWithSpans(fallback, spans: turn.keysmithSpans?.first)
             if !resolved.text.isEmpty {
@@ -1624,7 +1732,11 @@ struct UserBubble: View {
     var rewriteSpans: [KsRewriteSpan] = []
     var isCollapsible: Bool = true
     private let externalExpanded: Binding<Bool>?
+    /// 超过该字符上限的用户长消息在独立阅读弹窗中展示，避免主列表展开超大文本导致界面卡顿。
+    private static let inlineExpandCharacterLimit = 3500
+
     @State private var internalExpanded = false
+    @State private var showingFullTextSheet = false
     @State private var measuredTextHeight: CGFloat = 0
     @State private var shareItem: ShareTextItem?
     @State private var inspectedKsSpan: KsRewriteSpan?
@@ -1641,8 +1753,13 @@ struct UserBubble: View {
         self.externalExpanded = expanded
     }
 
+    private var requiresReaderSheet: Bool {
+        text.count > Self.inlineExpandCharacterLimit
+    }
+
     private var isExpanded: Bool {
-        externalExpanded?.wrappedValue ?? internalExpanded
+        guard !requiresReaderSheet else { return false }
+        return externalExpanded?.wrappedValue ?? internalExpanded
     }
 
     private func setExpanded(_ next: Bool) {
@@ -1742,14 +1859,18 @@ struct UserBubble: View {
 
                 if isOverflowing {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            setExpanded(!isExpanded)
+                        if requiresReaderSheet {
+                            showingFullTextSheet = true
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                setExpanded(!isExpanded)
+                            }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            Image(systemName: requiresReaderSheet ? "arrow.up.left.and.arrow.down.right" : (isExpanded ? "chevron.up" : "chevron.down"))
                                 .font(.system(size: 11.5, weight: .semibold))
-                            Text(isExpanded ? "收起" : "展开")
+                            Text(requiresReaderSheet ? "查看全文（\(text.count) 字）" : (isExpanded ? "收起" : "展开"))
                                 .font(CodegTheme.micro.weight(.semibold))
                         }
                         .foregroundStyle(palette.userBubbleText.opacity(0.84))
@@ -1759,7 +1880,7 @@ struct UserBubble: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(isExpanded ? "收起长消息" : "展开长消息")
+                    .accessibilityLabel(requiresReaderSheet ? "查看完整长消息" : (isExpanded ? "收起长消息" : "展开长消息"))
                 }
             }
             .padding(.horizontal, 15)
@@ -1811,6 +1932,9 @@ struct UserBubble: View {
             .sheet(item: $shareItem) { item in
                 ShareActivitySheet(text: item.text)
             }
+            .sheet(isPresented: $showingFullTextSheet) {
+                LongUserMessageReaderSheet(text: text)
+            }
         }
     }
 
@@ -1818,6 +1942,113 @@ struct UserBubble: View {
         let ns = text as NSString
         guard span.start >= 0, span.end <= ns.length, span.start < span.end else { return nil }
         return ns.substring(with: NSRange(location: span.start, length: span.end - span.start))
+    }
+}
+
+/// 跨智能体切换居中细分隔线（与网页端 `SegmentBoundaryPart` 对齐）。
+struct SegmentBoundaryDivider: View {
+    @Environment(\.codegPalette) private var palette
+    let toAgentName: String?
+    let carriedLabel: String?
+    let modelLabel: String?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 0.6)
+                .frame(maxWidth: .infinity)
+
+            HStack(spacing: 0) {
+                if let toAgentName, !toAgentName.isEmpty {
+                    Text("已换到 ")
+                        .foregroundStyle(palette.textTertiary)
+                    Text(toAgentName)
+                        .foregroundStyle(palette.textSecondary)
+                        .underline(true, color: palette.textTertiary.opacity(0.65))
+                } else {
+                    Text("已续接会话上下文")
+                        .foregroundStyle(palette.textTertiary)
+                }
+                if let carriedLabel, !carriedLabel.isEmpty {
+                    Text(" · \(carriedLabel)")
+                        .foregroundStyle(palette.textTertiary)
+                }
+                if let modelLabel, !modelLabel.isEmpty {
+                    Text(" · \(modelLabel)")
+                        .foregroundStyle(palette.textTertiary)
+                }
+            }
+            .font(CodegTheme.caption)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
+
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 0.6)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// 超长用户消息独立阅读弹窗：按段落分块懒渲染，防止几万字内容在对话列表中直接展开造成卡顿。
+private struct LongUserMessageReaderSheet: View {
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+    @State private var copied = false
+
+    private var chunks: [String] {
+        var result: [String] = []
+        var buffer = ""
+        for line in text.components(separatedBy: .newlines) {
+            if buffer.count + line.count > 1200 && !buffer.isEmpty {
+                result.append(buffer)
+                buffer = line
+            } else {
+                buffer = buffer.isEmpty ? line : buffer + "\n" + line
+            }
+        }
+        if !buffer.isEmpty { result.append(buffer) }
+        return result
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                        Text(chunk)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(palette.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(16)
+            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle("完整消息（\(text.count) 字）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = text
+                        copied = true
+                    }
+                    .foregroundStyle(palette.accent)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 
