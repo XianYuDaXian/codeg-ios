@@ -312,7 +312,7 @@ final class CodegClient {
     }
 
     /// 拉取模型提供方列表，用于读取模型配置的上下文窗口。
-    func listModelProviders() async throws -> [ModelProviderConfig] {
+    func listModelProviderConfigs() async throws -> [ModelProviderConfig] {
         try await call("list_model_providers", args: [:])
     }
 

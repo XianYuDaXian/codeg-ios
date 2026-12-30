@@ -1496,7 +1496,7 @@ final class ChatSession: ObservableObject {
         guard !stopped, let modelId = currentModelId, !modelId.isEmpty else { return }
         guard force || contextCapacityModelId != modelId || configuredContextCapacity == nil else { return }
         if modelProviderConfigs == nil || force {
-            if let providers = try? await client.listModelProviders() {
+            if let providers = try? await client.listModelProviderConfigs() {
                 modelProviderConfigs = providers
             }
         }
