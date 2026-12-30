@@ -3688,9 +3688,19 @@ final class ChatSession: ObservableObject {
             transcriptItems[to] = meta
         }
         for index in liveBlocks.indices {
-            if case .toolCall(var info) = liveBlocks[index].kind, info.id == from {
-                info.id = to
-                liveBlocks[index] = LiveBlock(id: to, kind: .toolCall(info))
+            if case .toolCall(let info) = liveBlocks[index].kind, info.id == from {
+                let rebound = ToolCallInfo(
+                    id: to,
+                    title: info.title,
+                    kind: info.kind,
+                    status: info.status,
+                    content: info.content,
+                    rawInput: info.rawInput,
+                    rawOutput: info.rawOutput,
+                    isError: info.isError,
+                    childSessionId: info.childSessionId
+                )
+                liveBlocks[index] = LiveBlock(id: to, kind: .toolCall(rebound))
             }
         }
     }
