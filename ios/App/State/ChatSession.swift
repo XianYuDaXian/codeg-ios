@@ -327,6 +327,7 @@ final class ChatSession: ObservableObject {
     private var socket: CodegEventSocket?
     private var subscriptionId = UUID().uuidString
     private var lastAppliedSeq = 0
+    private var lastTranscriptSeq = 0
     private var hasOpened = false
     private struct PendingToolUpdate {
         var title: String?
@@ -583,6 +584,7 @@ final class ChatSession: ObservableObject {
         lastSyncedKsSignature = ""
         hasOpened = false
         lastAppliedSeq = 0
+        lastTranscriptSeq = 0
         contextUsage.live = nil
         errorMessage = nil
         isPrompting = false
@@ -1948,7 +1950,13 @@ final class ChatSession: ObservableObject {
     // MARK: - Frames
 
     func handleFrame(_ frame: [String: Any]) {
-        guard !stopped, let type = frame["type"] as? String else { return }
+        guard !stopped else { return }
+        if let channel = frame["channel"] as? String, channel == "agent://event",
+           let payload = dictionary(frame["payload"]) {
+            applyTranscript(payload)
+            return
+        }
+        guard let type = frame["type"] as? String else { return }
         if let id = frame["connection_id"] as? String, id != connectionIdValue { return }
         if let sub = frame["subscription_id"] as? String, sub != subscriptionId { return }
         switch type {
@@ -2188,6 +2196,25 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private func recoverTranscript() {
+        guard let cid = connectionIdValue else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await client.conversationTranscriptSnapshot(connectionId: cid, sinceSeq: lastAppliedSeq)
+                guard !stopped, connectionIdValue == cid else { return }
+                if let events = snapshot["events"] as? [[String: Any]] {
+                    for event in events { applyTranscript(event) }
+                }
+                if let seq = intValue(snapshot["transcript_seq"]), seq > lastTranscriptSeq {
+                    lastTranscriptSeq = seq
+                }
+            } catch {
+                ClientLog.shared.record("transcript", "recovery failed: \(readable(error))")
+            }
+        }
+    }
+
     private func handleDetached(_ reason: String?) {
         switch reason {
         case "connection_gone":
@@ -2199,16 +2226,30 @@ final class ChatSession: ObservableObject {
             lastSyncedKsSignature = ""
             hasOpened = false
             lastAppliedSeq = 0
+            lastTranscriptSeq = 0
             recoverOwner()
         case "lagged", "server_shutdown":
+            recoverTranscript()
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
         default:
+            recoverTranscript()
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
         }
+    }
+
+    private func applyTranscript(_ payload: [String: Any]) {
+        if let seq = intValue(payload["seq"]) {
+            if seq <= lastTranscriptSeq { return }
+            lastTranscriptSeq = seq
+        }
+        var event = payload
+        event.removeValue(forKey: "seq")
+        event.removeValue(forKey: "connection_id")
+        apply(event)
     }
 
     func apply(_ envelope: [String: Any]) {

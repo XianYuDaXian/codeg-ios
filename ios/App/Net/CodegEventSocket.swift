@@ -94,6 +94,7 @@ final class CodegEventSocket: NSObject, URLSessionWebSocketDelegate {
             "action": "attach",
             "subscription_id": subscriptionId,
             "connection_id": connectionId,
+            "reads_transcript": true,
         ]
         if let sinceSeq {
             payload["since_seq"] = sinceSeq

@@ -176,6 +176,28 @@ final class CodegClient {
         _ = try await perform(command, args: args)
     }
 
+    /// Scheme A transcript snapshot. The WebSocket supplies live `agent://event`
+    /// envelopes; this endpoint is the recovery path after a lag or reconnect.
+    func conversationTranscriptSnapshot(connectionId: String, sinceSeq: Int? = nil) async throws -> [String: Any] {
+        var args: [String: Any] = ["connectionId": connectionId]
+        if let sinceSeq { args["since"] = ["seq": sinceSeq] }
+        let data = try await perform("conversation_transcript_snapshot", args: args)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CodegAPIError(code: "decode", message: "转写快照无法解析", status: nil)
+        }
+        return object
+    }
+
+    /// Scheme A request response path. New request ids are generation-qualified
+    /// by the server and are accepted without translating them on the client.
+    func respondTranscriptRequest(connectionId: String, requestId: String, answer: [String: Any]) async throws {
+        try await callVoid("conversation_request_respond", args: [
+            "connectionId": connectionId,
+            "requestId": requestId,
+            "answer": answer,
+        ])
+    }
+
     func uploadAttachment(
         data: Data,
         fileName: String,
@@ -912,11 +934,18 @@ final class CodegClient {
     }
 
     func respondPermission(connectionId: String, requestId: String, optionId: String) async throws {
-        try await callVoid("acp_respond_permission", args: [
-            "connectionId": connectionId,
-            "requestId": requestId,
-            "optionId": optionId,
-        ])
+        do {
+            try await respondTranscriptRequest(connectionId: connectionId, requestId: requestId, answer: [
+                "type": "option",
+                "option_id": optionId,
+            ])
+        } catch {
+            try await callVoid("acp_respond_permission", args: [
+                "connectionId": connectionId,
+                "requestId": requestId,
+                "optionId": optionId,
+            ])
+        }
     }
 
     func answerQuestion(
@@ -928,14 +957,21 @@ final class CodegClient {
         let items: [[String: Any]] = answers.map { item in
             ["questionId": item.questionId, "labels": item.labels]
         }
-        try await callVoid("acp_answer_question", args: [
-            "connectionId": connectionId,
-            "questionId": questionId,
-            "answer": [
-                "answers": items,
-                "declined": declined,
-            ],
-        ])
+        do {
+            let transcriptAnswer: [String: Any] = declined
+                ? ["type": "decline"]
+                : ["type": "answers", "answers": items]
+            try await respondTranscriptRequest(connectionId: connectionId, requestId: questionId, answer: transcriptAnswer)
+        } catch {
+            try await callVoid("acp_answer_question", args: [
+                "connectionId": connectionId,
+                "questionId": questionId,
+                "answer": [
+                    "answers": items,
+                    "declined": declined,
+                ],
+            ])
+        }
     }
 
     func answerPlanApproval(

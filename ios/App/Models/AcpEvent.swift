@@ -47,6 +47,30 @@ enum AcpEvent: Equatable {
     static func parse(_ raw: [String: Any]) -> AcpEvent {
         let type = CodegJSONRead.string(raw["type"]) ?? ""
         switch type {
+        case "item.append_text":
+            return .contentDelta(
+                text: CodegJSONRead.string(raw["text"]) ?? "",
+                parentToolUseId: nil
+            )
+        case "item.append_output":
+            return .toolCallUpdate(
+                toolCallId: CodegJSONRead.string(raw["item_id"]) ?? "",
+                title: nil,
+                status: nil,
+                content: CodegJSONRead.string(raw["text"]),
+                rawInput: nil,
+                rawOutput: CodegJSONRead.string(raw["text"]),
+                append: !(CodegJSONRead.bool(raw["replace"]) ?? false)
+            )
+        case "turn.completed":
+            return .turnComplete(
+                sessionId: nil,
+                stopReason: CodegJSONRead.string(raw["stop_reason"])
+            )
+        case "request.open", "request.resolved", "request.withdrawn",
+             "item.upsert", "item.close", "item.rebind", "turn.started",
+             "session.patch", "thread.reset", "thread.truncate":
+            return .unknown(type)
         case "prompt_suggestion":
             let text = (raw["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return .promptSuggestion(text?.isEmpty == false ? text : nil)
