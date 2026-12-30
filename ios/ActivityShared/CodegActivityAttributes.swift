@@ -18,6 +18,19 @@ struct CodegActivityAttributes: ActivityAttributes {
 
     struct ContentState: Codable, Hashable {
         var labStyle: LabStyle?
+        var detail: IslandDetail?
+
+        var displayText: String {
+            if activityState == CodegActivityState.completed {
+                return summaryText.isEmpty ? "回复已完成，点按查看会话" : summaryText
+            }
+            if activityState == CodegActivityState.waiting, let title = pendingActionTitle, !title.isEmpty { return title }
+            if activityState == CodegActivityState.running {
+                if let tool = detail?.tool, !tool.isEmpty { return tool }
+                if let commandDescription, !commandDescription.isEmpty { return commandDescription }
+            }
+            return summaryText.isEmpty ? phaseLabel : summaryText
+        }
         var turnId: String
         var activityState: String
         var startedAt: Double
@@ -34,7 +47,8 @@ struct CodegActivityAttributes: ActivityAttributes {
         var pendingAllowOptionId: String?
         var pendingDenyOptionId: String?
         var connectionId: String?
-        var isRecordingVoice: Bool
+        // Widget 230 requires this key; 231 omitted it. New activities never request recording.
+        private var isRecordingVoice: Bool? = false
 
         var usableSuggestion: String? {
             guard activityState == CodegActivityState.completed, connectionId?.isEmpty == false,
@@ -43,8 +57,14 @@ struct CodegActivityAttributes: ActivityAttributes {
         }
 
         var compactPhase: String {
-            if isRecordingVoice { return "语音" }
+            if let label = detail?.phase, activityState == CodegActivityState.running { return label }
+            if activityState == CodegActivityState.waiting {
+                if phaseLabel.contains("询问") || phaseLabel.contains("提问") { return "提问" }
+                if phaseLabel.contains("计划") { return "计划" }
+                return "权限"
+            }
             guard activityState == CodegActivityState.running else { return CodegActivityState.compact(for: activityState) }
+            if phaseLabel.contains("压缩") { return "压缩" }
             if commandDescription != nil { return "命令" }
             if phaseLabel.contains("思考") { return "思考" }
             if phaseLabel.contains("回复") { return "回复" }
@@ -67,8 +87,7 @@ struct CodegActivityAttributes: ActivityAttributes {
             pendingRequestId: String? = nil,
             pendingAllowOptionId: String? = nil,
             pendingDenyOptionId: String? = nil,
-            connectionId: String? = nil,
-            isRecordingVoice: Bool = false
+            connectionId: String? = nil
         ) {
             self.turnId = turnId
             self.activityState = activityState
@@ -86,12 +105,16 @@ struct CodegActivityAttributes: ActivityAttributes {
             self.pendingAllowOptionId = pendingAllowOptionId
             self.pendingDenyOptionId = pendingDenyOptionId
             self.connectionId = connectionId
-            self.isRecordingVoice = isRecordingVoice
         }
     }
 
     var sessionId: String
     var serverId: String
+
+    func destination(for state: ContentState) -> URL? {
+        guard sessionId != "island-lab" else { return nil }
+        return CodegActivityLink.url(sessionId: sessionId, serverId: serverId, turnId: state.turnId)
+    }
 }
 
 enum CodegActivityState {
@@ -199,6 +222,17 @@ enum CodegActivityLink {
 
 /// Strips Markdown formatting and unwraps common JSON tool payloads for clean Dynamic Island & notification previews.
 enum CodegPlainText {
+    private static let fencedCodeRegex = try? NSRegularExpression(pattern: #"```[a-zA-Z0-9_-]*"#, options: [])
+    private static let imageRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\([^\)]+\)"#, options: [])
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#, options: [])
+    private static let headingRegex = try? NSRegularExpression(pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, options: [])
+    private static let quoteRegex = try? NSRegularExpression(pattern: #"(?m)^\s*>\s?"#, options: [])
+    private static let bulletRegex = try? NSRegularExpression(pattern: #"(?m)^\s*[-*+]\s+"#, options: [])
+    private static let numberedRegex = try? NSRegularExpression(pattern: #"(?m)^\s*\d+\.\s+"#, options: [])
+    private static let ruleRegex = try? NSRegularExpression(pattern: #"(?m)^\s*([-*_]){3,}\s*$"#, options: [])
+    private static let starEmRegex = try? NSRegularExpression(pattern: #"(?<!\w)\*([^\*\n]+)\*(?!\w)"#, options: [])
+    private static let underscoreEmRegex = try? NSRegularExpression(pattern: #"(?<!\w)_([^_\n]+)_(?!\w)"#, options: [])
+
     static func cleanSummary(_ raw: String, maxChars: Int = 140) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -208,11 +242,14 @@ enum CodegPlainText {
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             for key in ["description", "toolSummary", "query", "CommandLine", "command", "cmd", "Path", "path", "file_path", "prompt"] {
                 if let val = dict[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return truncate(stripMarkdown(val), maxChars: maxChars)
+                    let bounded = val.count > max(maxChars * 4, 512) ? String(val.prefix(max(maxChars * 4, 512))) : val
+                    return truncate(stripMarkdown(bounded), maxChars: maxChars)
                 }
             }
         }
-        return truncate(stripMarkdown(trimmed), maxChars: maxChars)
+        let sampleLimit = max(maxChars * 4, 512)
+        let sample = trimmed.count > sampleLimit ? String(trimmed.prefix(sampleLimit)) : trimmed
+        return truncate(stripMarkdown(sample), maxChars: maxChars)
     }
 
     static func stripMarkdown(_ raw: String) -> String {
@@ -221,25 +258,25 @@ enum CodegPlainText {
             .replacingOccurrences(of: "\r", with: "\n")
 
         // Remove fenced code block delimiters ```lang
-        text = replacing(text, pattern: #"```[a-zA-Z0-9_-]*"#, with: " ")
+        text = replacing(text, regex: fencedCodeRegex, with: " ")
         // Markdown images ![alt](url) -> alt
-        text = replacing(text, pattern: #"!\[([^\]]*)\]\([^\)]+\)"#, with: "$1")
+        text = replacing(text, regex: imageRegex, with: "$1")
         // Markdown links [label](url) -> label
-        text = replacing(text, pattern: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1")
+        text = replacing(text, regex: linkRegex, with: "$1")
         // Line-start headings, blockquotes, bullet/numbered list markers
-        text = replacing(text, pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*>\s?"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*[-*+]\s+"#, with: "")
-        text = replacing(text, pattern: #"(?m)^\s*\d+\.\s+"#, with: "")
+        text = replacing(text, regex: headingRegex, with: "")
+        text = replacing(text, regex: quoteRegex, with: "")
+        text = replacing(text, regex: bulletRegex, with: "")
+        text = replacing(text, regex: numberedRegex, with: "")
         // Horizontal rules
-        text = replacing(text, pattern: #"(?m)^\s*([-*_]){3,}\s*$"#, with: "")
+        text = replacing(text, regex: ruleRegex, with: "")
         // Inline emphasis, strikethrough, inline code backticks, table pipes
         text = text.replacingOccurrences(of: "**", with: "")
         text = text.replacingOccurrences(of: "__", with: "")
         text = text.replacingOccurrences(of: "~~", with: "")
         text = text.replacingOccurrences(of: "`", with: "")
-        text = replacing(text, pattern: #"(?<!\w)\*([^\*\n]+)\*(?!\w)"#, with: "$1")
-        text = replacing(text, pattern: #"(?<!\w)_([^_\n]+)_(?!\w)"#, with: "$1")
+        text = replacing(text, regex: starEmRegex, with: "$1")
+        text = replacing(text, regex: underscoreEmRegex, with: "$1")
         text = text.replacingOccurrences(of: "|", with: " ")
 
         // Collapse whitespace & newlines into crisp single-line/clean prose
@@ -250,8 +287,8 @@ enum CodegPlainText {
         return collapsed
     }
 
-    private static func replacing(_ text: String, pattern: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+    private static func replacing(_ text: String, regex: NSRegularExpression?, with template: String) -> String {
+        guard let regex else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
@@ -260,4 +297,86 @@ enum CodegPlainText {
         guard text.count > maxChars else { return text }
         return String(text.prefix(maxChars - 1)) + "…"
     }
+}
+
+struct IslandDetail: Codable, Hashable {
+    var phase: String?
+    var tool: String?
+    var additions: Int?
+    var deletions: Int?
+    var allowAlways: String?
+    var choices: [String]?
+    var openInApp: Bool?
+    var steps: [IslandStep]?
+}
+
+
+enum IslandAction: Equatable {
+    case permission(String, String)
+    case choice(String, Int)
+}
+
+extension CodegActivityAttributes.ContentState {
+    var actions: [IslandAction] {
+        guard activityState == CodegActivityState.waiting, pendingRequestId?.isEmpty == false,
+              detail?.openInApp != true else { return [] }
+        if compactPhase == "提问", let choices = detail?.choices, (1...4).contains(choices.count) {
+            return choices.enumerated().map { .choice($0.element, $0.offset) }
+        }
+        guard compactPhase == "权限", connectionId?.isEmpty == false else { return [] }
+        var result: [IslandAction] = []
+        if let id = pendingDenyOptionId, !id.isEmpty { result.append(.permission("拒绝", id)) }
+        if let id = detail?.allowAlways, !id.isEmpty { result.append(.permission("一直允许", id)) }
+        if let id = pendingAllowOptionId, !id.isEmpty { result.append(.permission("允许这一次", id)) }
+        return result
+    }
+}
+
+struct IslandStep: Identifiable, Codable, Hashable {
+    let id: Int
+    let label: String
+    let text: String
+    let commandPreview: String?
+    let additions: Int?
+    let deletions: Int?
+    static let limit = 6
+
+    var hasDiff: Bool {
+        (additions ?? 0) > 0 || (deletions ?? 0) > 0
+    }
+
+    func prefersSingleLine(expanded: Bool) -> Bool {
+        hasDiff || label == "编辑" || (expanded && commandPreview != nil)
+    }
+
+    func display(expanded: Bool) -> String {
+        expanded ? (commandPreview ?? text) : text
+    }
+
+    init(id: Int, label: String, text: String, commandPreview: String? = nil,
+         additions: Int? = nil, deletions: Int? = nil) {
+        self.commandPreview = commandPreview
+        self.additions = additions
+        self.deletions = deletions
+        self.id = id
+        self.label = label
+        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // Bound the encoded payload even for emoji and long tool names.
+        let tail = label == "回复" || label == "思考"
+        var count = 0
+        var part = ""
+        for character in (tail ? Array(clean.reversed()) : Array(clean)) {
+            count += character.utf8.count
+            guard count <= 180 else { break }
+            part.append(character)
+        }
+        self.text = tail ? String(part.reversed()) : part
+    }
+
+    static func capacity(height: CGFloat, fontSize: CGFloat) -> Int {
+        guard height.isFinite, height > 0, fontSize.isFinite else { return 1 }
+        return Int(min(CGFloat(limit), max(1, height / max(19, fontSize + 6))))
+    }
+
+    static func opacity(age: Int) -> Double { max(0.48, 1 - 0.105 * Double(age)) }
 }

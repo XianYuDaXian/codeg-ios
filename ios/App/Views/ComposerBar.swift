@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ComposerBar: View {
     @ObservedObject var session: ChatSession
     @ObservedObject var voiceUI: VoiceUIState
+    @ObservedObject var review: DictationReview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -35,7 +36,7 @@ struct ComposerBar: View {
     @State private var uploadCount = 0
     @State private var loadingPhotos = false
     @State private var pulse = false
-    @State private var previewAttachment: PromptAttachment?
+    @State private var previewAttachment: DraftPhotoSelection?
     @State private var showBtwSheet = false
     @State private var showGoalSheet = false
     @State private var activeCommandForm: BuiltInCommandFormSpec? = nil
@@ -78,23 +79,22 @@ struct ComposerBar: View {
         let layout = suggestionLayout
         // Floating Island Input Card
         return VStack(alignment: .leading, spacing: 8) {
+            if let unsettled = session.unsettledAgentType {
+                unsettledAgentBanner(unsettled)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let nextPick = session.nextAgentPick {
+                nextAgentBanner(nextPick)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             if !layout.hideSecondaryRows, let quoted = quotedText, !quoted.isEmpty {
                 quotedReplyBanner(quoted)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             if !attachments.isEmpty && !layout.hideAttachments {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(attachments) { item in
-                            if layout.compactAttachments {
-                                compactAttachmentPill(item)
-                            } else {
-                                attachmentCard(item)
-                            }
-                        }
-                    }
-                    .padding(.top, layout.compactAttachments ? 0 : 2)
+                DraftAttachmentStrip(items: $attachments, compact: layout.compactAttachments) { item in
+                    if layout.compactAttachments { compactAttachmentPill(item) } else { attachmentCard(item) }
                 }
             }
 
@@ -145,6 +145,7 @@ struct ComposerBar: View {
                     onScrollMetricsChange: { metrics in
                         scrollMetrics = metrics
                     },
+                    onDictationPress: model.isSpeechInputAvailable ? handleDictationPress : nil,
                     onPastePayloads: { payloads in
                         uploadPastedPayloads(payloads)
                     }
@@ -265,7 +266,7 @@ struct ComposerBar: View {
 
             if !layout.hideSecondaryRows { parameterStrip }
 
-            if voiceUI.isRecording {
+            if voiceUI.isRecording && review.recording == nil {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
@@ -329,7 +330,7 @@ struct ComposerBar: View {
                     Task {
                         uploadCount += 1
                         defer { uploadCount -= 1 }
-                        if let att = await model.importInboxItem(item) {
+                        if let att = await model.importInboxItem(item, serverID: session.serverId) {
                             attachments.append(att)
                         }
                     }
@@ -352,8 +353,41 @@ struct ComposerBar: View {
         }
     }
 
+    private func handleDictationPress(_ press: DictationPress) {
+        review.handle(press, model: model, destination: draftKey,
+                      sessionId: session.conversationId.map(String.init), server: session.serverId) {
+            guard !session.isCompacting, trimmed.isEmpty else { return false }
+            isInputFocused = false
+            morphTask?.cancel()
+            applySpeech = false
+            speechRevision = nil
+            return true
+        }
+    }
+
+    private var canSendDictation: Bool {
+        session.isConnected && !session.isCompacting && !loadingPhotos && uploadCount == 0 && trimmed.isEmpty
+    }
+
+    private func commitDictation() {
+        guard let result = review.takeResult(voiceUI, destination: draftKey, canSend: canSendDictation) else { return }
+        speechBase = trimmed.isEmpty ? "" : text + " "
+        speechRevision = voiceUI.speechFinalRevisionToken
+        text = speechBase + result.text
+        if result.action == .send {
+            syncKsSelectionAfterEdit()
+            if session.isPrompting { sendInterjection() } else { send() }
+        } else {
+            isInputFocused = true
+        }
+    }
+
     private var dictationContent: some View {
         attachmentContent
+        .onChange(of: canSendDictation, initial: true) { _, allowed in review.canSend = allowed }
+        .onChange(of: review.action) { _, action in
+            if action != nil { commitDictation() }
+        }
         .onChange(of: session.isCompacting) { _, active in
             guard active else { return }
             isInputFocused = false
@@ -383,6 +417,14 @@ struct ComposerBar: View {
     private var draftContent: some View {
         dictationContent
         .onAppear {
+            session.onRecoverDraftText = { recovered in
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    text = recovered
+                } else {
+                    text = recovered + "\n" + text
+                }
+                isInputFocused = true
+            }
             syncDraftForCurrentKey()
             absorbPendingAttachments()
             handlePendingComposerAction()
@@ -392,13 +434,34 @@ struct ComposerBar: View {
                 Task { await model.loadKsRules(for: session.agentType) }
             }
         }
+        .alert(
+            "后台仍有任务运行",
+            isPresented: Binding(
+                get: { session.pendingBusySwitch?.retrySend == true },
+                set: { shown in if !shown { session.dismissBusySwitch() } }
+            ),
+            presenting: session.pendingBusySwitch
+        ) { _ in
+            Button("停止任务并继续发送", role: .destructive) {
+                Task { await session.confirmBusySwitch() }
+            }
+            Button("取消", role: .cancel) {
+                session.dismissBusySwitch()
+            }
+        } message: { pending in
+            let list = pending.tasks.isEmpty ? "当前智能体仍有后台任务在运行" : pending.tasks.joined(separator: "、")
+            Text("切换到 \(model.agentDisplayName(pending.targetAgent)) 需要停止以下后台任务：\(list)")
+        }
         .onDisappear {
+            review.dismiss(model)
             persistCurrentDraft()
         }
         .onChange(of: draftKey) { _, _ in
+            review.dismiss(model)
             syncDraftForCurrentKey()
+            absorbPendingAttachments()
         }
-        .onChange(of: model.pendingAttachments.count) { _, _ in
+        .onChange(of: model.pendingShares.count) { _, _ in
             absorbPendingAttachments()
         }
         .onChange(of: model.pendingComposerAction) { _, _ in
@@ -477,33 +540,9 @@ struct ComposerBar: View {
                 dispatchBuiltInCommandPayload(payload)
             }
         }
-        .fullScreenCover(item: $previewAttachment) { item in
-            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
-                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
-                return (att, img)
-            }
-            if !imageItems.isEmpty {
-                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
-                ImageGalleryLightbox(
-                    images: imageItems.map(\.image),
-                    titles: imageItems.map(\.attachment.name),
-                    initialIndex: startIdx,
-                    onEditImageAt: { idx, editedImage in
-                        guard imageItems.indices.contains(idx) else { return }
-                        replaceEditedAttachment(imageItems[idx].attachment, with: editedImage)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            } else if let data = item.previewData, let img = UIImage(data: data) {
-                ImageAttachmentLightbox(
-                    image: img,
-                    title: item.name,
-                    onEditImage: { editedImage in
-                        replaceEditedAttachment(item, with: editedImage)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            }
+        .photoOverlay(item: $previewAttachment) { selected in
+            DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEditedAttachment)
+                .environment(\.photoOrigin, selected.origin)
         }
     }
 
@@ -807,6 +846,98 @@ struct ComposerBar: View {
         isInputFocused = true
     }
 
+    private func nextAgentBanner(_ pick: NextPick) -> some View {
+        let targetName = model.agentDisplayName(pick.agentType)
+        let badge = session.nextAgentOption?.carried?.shortBadge
+        return HStack(spacing: 8) {
+            Button(action: onOpenModelConfig) {
+                HStack(spacing: 6) {
+                    DesktopAgentIcon(agent: pick.agentType, size: 14)
+                        .foregroundStyle(palette.accent)
+                    Text("下条切换为 \(targetName)")
+                        .font(CodegTheme.caption.weight(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    if let badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.accentSoft, in: Capsule())
+                    }
+                    Spacer(minLength: 2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task { await session.cancelNextAgentSwitch() }
+            } label: {
+                Text("撤回")
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.elevated, in: Capsule())
+            }
+            .buttonStyle(CodegButtonStyle())
+            .disabled(session.isSwitchingAgent)
+            .accessibilityLabel("撤回下一条消息切换智能体")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(palette.accentSoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(palette.accent.opacity(0.32), lineWidth: 0.6)
+        )
+    }
+
+    private func unsettledAgentBanner(_ targetAgent: String) -> some View {
+        let targetName = model.agentDisplayName(targetAgent)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.warning)
+                Text("上一次切往 \(targetName) 的消息状态未确认")
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.text)
+            }
+            HStack(spacing: 8) {
+                Button("继续用 \(targetName)") {
+                    Task { await session.settleUnsettledAgentSwitch(goesOn: true) }
+                }
+                .font(CodegTheme.micro.weight(.semibold))
+                .foregroundStyle(palette.sendForeground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(palette.accent, in: Capsule())
+                .disabled(session.isSwitchingAgent)
+
+                Button("撤回并恢复消息") {
+                    Task { await session.settleUnsettledAgentSwitch(goesOn: false) }
+                }
+                .font(CodegTheme.micro.weight(.semibold))
+                .foregroundStyle(palette.text)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(palette.elevated, in: Capsule())
+                .disabled(session.isSwitchingAgent)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(palette.warning.opacity(0.45), lineWidth: 0.7)
+        )
+    }
+
     private func quotedReplyBanner(_ excerpt: String) -> some View {
         let preview = CodegPlainText.cleanSummary(excerpt, maxChars: 140)
         return HStack(alignment: .top, spacing: 8) {
@@ -870,10 +1001,9 @@ struct ComposerBar: View {
         if model.personalBots.isEmpty {
             await model.refreshPersonalBots()
         }
-        guard let root = session.folderPath ?? model.draftFolder?.path,
-              !root.isEmpty,
-              loadedMentionWorkspace != root,
-              let client = model.apiClient else { return }
+        guard let root = session.folderPath ?? (session.serverId == model.activeServerId ? model.draftFolder?.path : nil),
+              !root.isEmpty, loadedMentionWorkspace != root else { return }
+        let client = session.client
         loadedMentionWorkspace = root
         async let files = try? client.listWorkspaceFiles(path: root)
         async let commits = try? client.gitLog(path: root, limit: 30)
@@ -1008,14 +1138,23 @@ struct ComposerBar: View {
             Button {
                 Task { await session.cancel() }
             } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(palette.destructive, in: Circle())
+                Group {
+                    if session.isCancelling {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .background(palette.destructive.opacity(session.isCancelling ? 0.72 : 1), in: Circle())
             }
             .buttonStyle(CodegButtonStyle())
-            .accessibilityLabel("停止生成")
+            .disabled(session.isCancelling)
+            .accessibilityLabel(session.isCancelling ? "正在停止生成" : "停止生成")
         } else {
             Button(action: send) {
                 Image(systemName: "arrow.up")
@@ -1035,8 +1174,8 @@ struct ComposerBar: View {
     private func compactAttachmentPill(_ item: PromptAttachment) -> some View {
         HStack(spacing: 5) {
             if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
-                Button {
-                    previewAttachment = item
+                DraftPhotoButton(id: item.id, radius: 6) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     Image(uiImage: thumb)
                         .resizable()
@@ -1044,7 +1183,6 @@ struct ComposerBar: View {
                         .frame(width: 24, height: 24)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("预览图片 \(item.name)")
             } else {
                 Image(systemName: item.isImage ? "photo" : "doc.text")
@@ -1082,8 +1220,8 @@ struct ComposerBar: View {
     private func attachmentCard(_ item: PromptAttachment) -> some View {
         if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
             ZStack(alignment: .topTrailing) {
-                Button {
-                    previewAttachment = item
+                DraftPhotoButton(id: item.id, radius: 12) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
                 } label: {
                     ZStack(alignment: .bottomTrailing) {
                         Image(uiImage: thumb)
@@ -1104,7 +1242,6 @@ struct ComposerBar: View {
                             .padding(4)
                     }
                 }
-                .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("预览或编辑图片 \(item.name)")
 
                 Button {
@@ -1165,11 +1302,10 @@ struct ComposerBar: View {
         Task {
             uploadCount += 1
             defer { uploadCount -= 1 }
-            if let uploaded = await model.uploadAttachment(data: data, fileName: newName, mimeType: "image/jpeg") {
+            if let uploaded = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: newName, mimeType: "image/jpeg") {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
-                    attachments[idx] = uploaded
-                } else {
-                    attachments.append(uploaded)
+                    attachments[idx] = PromptAttachment(id: original.id, name: uploaded.name,
+                        mimeType: uploaded.mimeType, path: uploaded.path, isImage: uploaded.isImage, previewData: uploaded.previewData)
                 }
             }
         }
@@ -1195,14 +1331,15 @@ struct ComposerBar: View {
     }
 
     private func absorbPendingAttachments() {
-        let incoming = model.consumePendingAttachments()
-        if !incoming.isEmpty {
-            attachments.append(contentsOf: incoming)
+        guard loadedDraftKey == draftKey else { return }
+        for share in model.consumeShares(server: session.serverId, session: session.conversationId.map(String.init)) {
+            attachments.append(contentsOf: share.files)
+            if !share.text.isEmpty { text = text.isEmpty ? share.text : text + "\n" + share.text }
         }
     }
 
     private var draftKey: String {
-        let sid = model.activeServerId?.uuidString ?? "none"
+        let sid = session.serverId.uuidString
         if let cid = session.conversationId {
             return "conv:\(sid):\(cid)"
         }
@@ -1223,6 +1360,17 @@ struct ComposerBar: View {
             text = restored.text
             quotedText = restored.quotedText
             attachments = restored.attachments
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-testAttachments") {
+                let image = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 240)).image { ctx in
+                    UIColor.systemOrange.setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 180, height: 240))
+                }
+                attachments = (1...12).map { PromptAttachment(name: "image-\($0).jpg", mimeType: "image/jpeg",
+                    path: "fixture-\($0)", isImage: true, previewData: image.jpegData(compressionQuality: 0.8)) }
+                attachments.insert(PromptAttachment(name: "notes.txt", mimeType: "text/plain", path: "notes", isImage: false), at: 1)
+            }
+            #endif
         }
     }
 
@@ -1262,6 +1410,7 @@ struct ComposerBar: View {
                 uploadCount += 1
                 defer { uploadCount -= 1 }
                 if let att = await model.uploadAttachment(
+                    serverID: session.serverId,
                     data: payload.data,
                     fileName: payload.fileName,
                     mimeType: payload.mimeType
@@ -1333,7 +1482,7 @@ struct ComposerBar: View {
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true
-            model.startSpeech(sessionId: session.conversationId.map(String.init))
+            model.startSpeech(sessionId: session.conversationId.map(String.init), before: speechBase)
         }
     }
 
@@ -1435,7 +1584,7 @@ struct ComposerBar: View {
         Task {
             uploadCount += 1
             defer { uploadCount -= 1 }
-            if let att = await model.uploadAttachment(data: data, fileName: name, mimeType: "image/jpeg") {
+            if let att = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: name, mimeType: "image/jpeg") {
                 attachments.append(att)
             }
         }
@@ -1450,7 +1599,7 @@ struct ComposerBar: View {
                 guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else { continue }
                 let mime = Self.imageMime(data)
                 let name = "photo-\(UUID().uuidString.prefix(8)).\(Self.fileExtension(mime))"
-                if let attachment = await model.uploadAttachment(data: data, fileName: name, mimeType: mime) {
+                if let attachment = await model.uploadAttachment(serverID: session.serverId, data: data, fileName: name, mimeType: mime) {
                     attachments.append(attachment)
                 }
             } catch is CancellationError {
@@ -1463,26 +1612,15 @@ struct ComposerBar: View {
 
     private func importFiles(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
-        var payloads: [(Data, String, String?)] = []
-        for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-            payloads.append((data, url.lastPathComponent, mime))
-        }
-        guard !payloads.isEmpty else { return }
+        let key = draftKey
+        let server = session.serverId
+        uploadCount += 1
         Task {
-            for payload in payloads {
-                if Task.isCancelled { return }
-                uploadCount += 1
-                defer { uploadCount -= 1 }
-                if let attachment = await model.uploadAttachment(
-                    data: payload.0,
-                    fileName: payload.1,
-                    mimeType: payload.2
-                ) {
-                    attachments.append(attachment)
+            defer { uploadCount -= 1 }
+            for url in urls {
+                guard !Task.isCancelled, key == draftKey else { return }
+                if let file = await model.uploadPickedFile(url, server: server), key == draftKey {
+                    attachments.append(file)
                 }
             }
         }

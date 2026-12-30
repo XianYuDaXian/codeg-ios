@@ -60,7 +60,11 @@ struct ServerSwitcherSheet: View {
         } message: {
             Text("将从本机移除“\(pendingDelete?.name ?? "")”的连接配置与令牌，不会影响服务器上的任何会话数据。")
         }
-        .onAppear { model.refreshServerStatuses(force: true) }
+        .task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            model.refreshServerStatuses()
+        }
     }
 
     private var customHeader: some View {
@@ -128,13 +132,11 @@ struct ServerSwitcherSheet: View {
     private func serverCard(_ server: CodegServer) -> some View {
         let isActive = server.id == model.activeServerId
         let isProbing = probingIds.contains(server.id)
-        let probe = model.serverProbeStates[server.id]
-        let latency = isActive ? (model.serverLatencyMs ?? server.latencyMs) : (probe?.latencyMs ?? server.latencyMs)
+        let probe = model.probes.results[server.id]
+        let latency = probe?.ok == false ? nil : (probe?.latencyMs ?? server.latencyMs)
         let dotColor: Color = isActive
             ? CodegTheme.phaseColor(model.phase)
-            : (probe?.isChecking == true
-                ? palette.textTertiary.opacity(0.45)
-                : (probe?.ok == true ? palette.success : (probe?.ok == false ? palette.destructive : palette.textTertiary.opacity(0.45))))
+            : (probe?.ok == true ? palette.success : (probe?.ok == false ? palette.destructive : palette.textTertiary.opacity(0.45)))
 
         return VStack(alignment: .leading, spacing: 10) {
             Button {
@@ -192,7 +194,7 @@ struct ServerSwitcherSheet: View {
                         }
                     }
 
-                    if let probe, !probe.isChecking {
+                    if let probe {
                         HStack(spacing: 5) {
                             Image(systemName: probe.ok == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .font(.system(size: 11))

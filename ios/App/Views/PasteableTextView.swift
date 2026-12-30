@@ -67,6 +67,7 @@ struct PasteableTextView: UIViewRepresentable {
     var onTapKeysmithSpan: ((KsRewriteSpan) -> Void)? = nil
     var onCursorChange: ((Int) -> Void)? = nil
     var onScrollMetricsChange: ((ComposerScrollMetrics) -> Void)? = nil
+    var onDictationPress: ((DictationPress) -> Void)? = nil
     var onPastePayloads: ([PastedPayload]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -86,6 +87,7 @@ struct PasteableTextView: UIViewRepresentable {
         tv.textContainer.lineFragmentPadding = 4
         tv.textContainer.widthTracksTextView = true
         tv.isScrollEnabled = true
+        tv.scrollsToTop = false
         tv.bounces = true
         tv.alwaysBounceVertical = false
         tv.showsVerticalScrollIndicator = false
@@ -94,6 +96,11 @@ struct PasteableTextView: UIViewRepresentable {
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.defaultLow, for: .vertical)
         tv.delegate = context.coordinator
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleHold(_:)))
+        hold.minimumPressDuration = 0.34
+        hold.allowableMovement = 22
+        hold.delegate = context.coordinator
+        tv.addGestureRecognizer(hold)
         tv.onPastePayloads = { payloads in
             context.coordinator.parent.onPastePayloads(payloads)
         }
@@ -244,23 +251,67 @@ struct PasteableTextView: UIViewRepresentable {
             uiView.scrollCaretToVisibleSoon()
         }
 
-        if isFocused, !uiView.isFirstResponder {
-            DispatchQueue.main.async { uiView.becomeFirstResponder() }
-        } else if !isFocused, uiView.isFirstResponder {
-            DispatchQueue.main.async { uiView.resignFirstResponder() }
+        if !isFocused {
+            context.coordinator.pendingBlurSync = false
+            if uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if !context.coordinator.parent.isFocused && uiView.isFirstResponder {
+                        uiView.resignFirstResponder()
+                    }
+                }
+            }
+        } else if !context.coordinator.pendingBlurSync, !uiView.isFirstResponder, uiView.window != nil {
+            DispatchQueue.main.async {
+                if context.coordinator.parent.isFocused
+                    && !context.coordinator.pendingBlurSync
+                    && !uiView.isFirstResponder
+                    && uiView.window != nil {
+                    uiView.becomeFirstResponder()
+                }
+            }
         }
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+        private var originY: CGFloat = 0
+        private var press: ((DictationPress) -> Void)?
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            parent.onDictationPress != nil && parent.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        @objc func handleHold(_ gesture: UILongPressGestureRecognizer) {
+            let y = gesture.location(in: nil).y
+            switch gesture.state {
+            case .began:
+                originY = y
+                press = parent.onDictationPress
+                press?(.began)
+            case .changed: press?(.moved(originY - y))
+            case .ended:
+                press?(.ended(originY - y))
+                press = nil
+            case .failed, .cancelled:
+                press?(.cancelled)
+                press = nil
+            default: break
+            }
+        }
+
         var parent: PasteableTextView
         var lastReportedCursor: Int = -1
         var lastReportedScrollMetrics: ComposerScrollMetrics = .empty
+        /// Guards against re-opening the keyboard when SwiftUI re-runs `updateUIView`
+        /// (for example during a GeometryReader resize on keyboard dismissal) before the
+        /// async `parent.isFocused = false` sync from `textViewDidEndEditing` lands.
+        var pendingBlurSync = false
 
         init(_ parent: PasteableTextView) {
             self.parent = parent
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
+            pendingBlurSync = false
             if !parent.isFocused {
                 DispatchQueue.main.async { self.parent.isFocused = true }
             }
@@ -271,6 +322,7 @@ struct PasteableTextView: UIViewRepresentable {
 
         func textViewDidEndEditing(_ textView: UITextView) {
             if parent.isFocused {
+                pendingBlurSync = true
                 DispatchQueue.main.async { self.parent.isFocused = false }
             }
         }

@@ -1,4 +1,11 @@
+import Combine
 import Foundation
+
+/// Isolated observable store so live `usage_update` frames only redraw `ChatContextUsageBar`
+/// without invalidating `ChatContent`, `ScrollView`, or live step controls.
+final class ChatContextUsageStore: ObservableObject {
+    @Published var value = ChatContextUsage()
+}
 
 // Decode the same response once; the tail of the transcript isn't a session total.
 struct ChatHistoryWithUsage: Decodable {

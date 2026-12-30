@@ -21,6 +21,54 @@ final class ChatScrollControllerTests: XCTestCase {
         return (controller, scrollView, header)
     }
 
+    func testFinalPassInterruptedByTouchReleasesScrollWriter() {
+        let (controller, scroll, _) = makeScrollFixture()
+        controller.beginExpansion(turnId: "a", groupId: "b", headerScrollId: "h")
+        controller.interactionStateProvider = { _ in (true, false, false) }
+        controller.performExpandCorrectionPass(turnId: "a", groupId: "b", sessionKey: "conv-1",
+                                               generation: controller.operationGeneration, isFinal: true)
+        XCTAssertEqual(controller.activeWriter, .none)
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+    }
+
+    func testTouchHoldsDisplayedStepsWhileSourceKeepsStreaming() {
+        let (controller, scroll, _) = makeScrollFixture(initialOffset: 2300)
+        let live = LiveBlocksStore()
+        live.blocks = [LiveBlock(id: "a", kind: .thinking("before"))]
+        controller.press.source = live
+        controller.press.begin()
+        live.blocks.append(LiveBlock(id: "b", kind: .thinking("after")))
+        scroll.contentSize.height += 70
+        XCTAssertEqual(controller.press.frozen?.map(\.id), ["a"])
+        XCTAssertFalse(controller.shouldAutoFollow)
+        XCTAssertEqual(scroll.contentOffset.y, 2300, accuracy: 0.5)
+        controller.press.end()
+        XCTAssertNil(controller.press.frozen)
+        XCTAssertEqual(live.blocks.count, 2)
+    }
+
+    func testBottomButtonTracksSettledOffsetAndViewportChanges() async {
+        let (controller, scrollView, _) = makeScrollFixture(initialOffset: 2300)
+        func settle() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        scrollView.contentOffset.y = 2230
+        await settle()
+        XCTAssertFalse(controller.isNearBottom)
+        scrollView.contentOffset.y = 2300
+        await settle()
+        XCTAssertTrue(controller.isNearBottom)
+        controller.detachFollow()
+        scrollView.bounds.size.height = 580
+        await settle()
+        XCTAssertFalse(controller.isNearBottom)
+        scrollView.bounds.size.height = 700
+        await settle()
+        XCTAssertTrue(controller.isNearBottom)
+    }
+
     func testExpandKeepsTappedHeaderViewportYAfterLayoutShift() {
         let (controller, scrollView, header) = makeScrollFixture(
             viewportHeight: 700,
@@ -435,7 +483,7 @@ final class ChatScrollControllerTests: XCTestCase {
         XCTAssertEqual(scrollView.contentOffset.y, 4200, accuracy: 0.5)
     }
 
-    func testLatestTurnShortExpandedRestoresAutoFollowWhenStillAtBottomAfterHeaderAnchor() {
+    func testShortLiveExpansionPausesFollowUntilExplicitBottom() {
         let (controller, scrollView, header) = makeScrollFixture(
             viewportHeight: 700,
             contentHeight: 2000,
@@ -465,11 +513,12 @@ final class ChatScrollControllerTests: XCTestCase {
             isFinal: true
         )
         XCTAssertEqual(controller.headerViewportY(for: groupId, in: scrollView) ?? -1, 560, accuracy: 0.5)
-        XCTAssertTrue(controller.stickToBottom)
-        XCTAssertTrue(controller.shouldAutoFollow)
-
-        // Next steps streaming in auto-follow continuously.
+        XCTAssertFalse(controller.stickToBottom)
+        XCTAssertFalse(controller.shouldAutoFollow)
         scrollView.contentSize = CGSize(width: 390, height: 2450)
+        XCTAssertEqual(scrollView.contentOffset.y, 1300, accuracy: 0.5)
+        controller.scrollToBottom(animated: false)
+        XCTAssertTrue(controller.shouldAutoFollow)
         XCTAssertEqual(scrollView.contentOffset.y, 1750, accuracy: 0.5)
     }
 
@@ -570,4 +619,168 @@ final class ChatScrollControllerTests: XCTestCase {
         XCTAssertFalse(controller.blocksAutoFollowForExpansion)
         XCTAssertTrue(controller.shouldAutoFollow)
     }
+
+    func testFirstLayoutWaitsForAttachmentAndNonzeroViewport() async throws {
+        let controller = ChatScrollController()
+        controller.configureSession("conv-270")
+        controller.requestInitialBottom()
+        let scroll = UIScrollView(frame: .zero)
+        scroll.contentSize = CGSize(width: 390, height: 3100)
+        controller.attach(to: scroll)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(scroll.contentOffset.y, 0)
+        scroll.bounds.size = CGSize(width: 390, height: 700)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 2400, accuracy: 1)
+        scroll.contentSize.height = 6000
+        scroll.bounds.size.height = 390
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 5610, accuracy: 1)
+        scroll.bounds.size.height = 700
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(scroll.contentOffset.y, 5300, accuracy: 1)
+    }
+
+    func testPendingFirstLayoutDoesNotStealJumpOrUserScroll() async throws {
+        let (controller, scroll, _) = makeScrollFixture()
+        controller.requestInitialBottom()
+        let jump = controller.beginTurnJump()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+        controller.finishTurnJump(sessionKey: jump.sessionKey, generation: jump.generation)
+        scroll.bounds.size.height = 380
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+        controller.requestInitialBottom()
+        controller.configureSession("conv-110")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentOffset.y, 500)
+    }
+
+    func testStatusBarScrollToTopAtBottomDetachesAutoFollowAndKeepsScrollsToTopUnique() {
+        let (controller, scrollView, _) = makeScrollFixture(
+            viewportHeight: 700,
+            contentHeight: 3000,
+            initialOffset: 2300
+        )
+        let nestedHorizontal = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 30))
+        nestedHorizontal.scrollsToTop = true
+        scrollView.addSubview(nestedHorizontal)
+        controller.disableDescendantScrollsToTop(in: scrollView)
+
+        XCTAssertTrue(scrollView.scrollsToTop)
+        XCTAssertFalse(nestedHorizontal.scrollsToTop)
+        XCTAssertEqual(scrollView.keyboardDismissMode, .onDrag)
+        XCTAssertTrue(scrollView.alwaysBounceVertical)
+        XCTAssertTrue(controller.stickToBottom)
+
+        // Simulate iOS status-bar tap scrolling upward without tracking/dragging/decelerating flags.
+        scrollView.contentOffset = CGPoint(x: 0, y: 2180)
+        XCTAssertFalse(controller.stickToBottom)
+        XCTAssertFalse(controller.shouldAutoFollow)
+
+        // Subsequent LazyVStack content growth while scrolling toward top must NOT yank back to bottom.
+        scrollView.contentSize = CGSize(width: 390, height: 3400)
+        XCTAssertEqual(scrollView.contentOffset.y, 2180, accuracy: 0.5)
+    }
+
+    func testBottomBounceOverscrollIsNotInterruptedByContentSizeChange() {
+        let (controller, scrollView, _) = makeScrollFixture(
+            viewportHeight: 700,
+            contentHeight: 3000,
+            initialOffset: 2300
+        )
+        var simulated = (tracking: false, dragging: false, decelerating: false)
+        controller.interactionStateProvider = { _ in simulated }
+        XCTAssertTrue(controller.stickToBottom)
+
+        // Verify bounce detection past both edges.
+        scrollView.contentOffset = CGPoint(x: 0, y: -24)
+        XCTAssertTrue(controller.isBouncing(scrollView))
+
+        // Simulate fast swipe decelerating into rubber-band overscroll past bottom (y > maxOffset = 2300).
+        simulated = (tracking: false, dragging: false, decelerating: true)
+        scrollView.contentOffset = CGPoint(x: 0, y: 2345)
+        XCTAssertTrue(controller.isBouncing(scrollView))
+        XCTAssertEqual(controller.activeWriter, .userInertia)
+
+        #if DEBUG
+        controller.clearDebugDiagnostics()
+        #endif
+        // Streaming content grows beyond the overscroll offset (maxOffset = 2500) during deceleration:
+        // controller must not jump to 2500 or emit autoFollow writes while UIKit is bouncing/decelerating.
+        scrollView.contentSize = CGSize(width: 390, height: 3200)
+        XCTAssertEqual(scrollView.contentOffset.y, 2345, accuracy: 0.5)
+        #if DEBUG
+        XCTAssertFalse(controller.debugDiagnostics.contains { $0.writer == .autoFollow && $0.event == "auto_follow_size_change" })
+        #endif
+
+        // Even after deceleration ends, controller emits no autoFollow write while overscrolled past bottom.
+        simulated = (tracking: false, dragging: false, decelerating: false)
+        scrollView.contentOffset = CGPoint(x: 0, y: 2545)
+        XCTAssertTrue(controller.isBouncing(scrollView))
+        #if DEBUG
+        controller.clearDebugDiagnostics()
+        #endif
+        scrollView.contentSize = CGSize(width: 390, height: 3220)
+        #if DEBUG
+        XCTAssertFalse(controller.debugDiagnostics.contains { $0.writer == .autoFollow && $0.event == "auto_follow_size_change" })
+        #endif
+    }
+
+    func testStepExpansionCounteractsImmediateBottomShiftWithoutFlashingToBottom() {
+        let (controller, scrollView, header) = makeScrollFixture(
+            viewportHeight: 700,
+            contentHeight: 2000,
+            initialOffset: 1300
+        )
+        let groupId = "turn-7-steps-0"
+        let headerId = TurnStepsCollapseGroup.headerScrollId(for: groupId)
+        header.frame.origin.y = 1860 // viewport Y = 560
+        controller.registerCapsule(groupId, view: header)
+
+        controller.beginExpansion(turnId: "turn-7", groupId: groupId, headerScrollId: headerId)
+        // Simulate `.defaultScrollAnchor(.bottom)` shifting offset down when steps grow by 450pt.
+        scrollView.contentSize = CGSize(width: 390, height: 2450)
+        scrollView.contentOffset = CGPoint(x: 0, y: 1750)
+
+        // Controller synchronously pinned the header back to viewport Y = 560 (offset = 1300).
+        XCTAssertEqual(scrollView.contentOffset.y, 1300, accuracy: 0.5)
+        XCTAssertEqual(controller.headerViewportY(for: groupId, in: scrollView) ?? -1, 560, accuracy: 0.5)
+        XCTAssertFalse(controller.stickToBottom)
+    }
+
+    func testPrependEarlierTurnsPreservesTopVisibleTurnAnchorAndBlocksAutoFollow() {
+        let (controller, scrollView, _) = makeScrollFixture(
+            viewportHeight: 700,
+            contentHeight: 2000,
+            initialOffset: 80
+        )
+        let turnView = UIView(frame: CGRect(x: 0, y: 120, width: 390, height: 140))
+        scrollView.addSubview(turnView)
+        controller.registerTurnAnchor("turn-40", view: turnView)
+
+        let token = controller.beginPrependAnchor(orderedVisibleTurnIds: ["turn-40"])
+        XCTAssertEqual(controller.activeWriter, .prependAnchor)
+        XCTAssertFalse(controller.stickToBottom)
+        XCTAssertFalse(controller.shouldAutoFollow)
+
+        // Simulate 30 earlier turns prepended (1200pt tall), shifting turn-40 downward in content space.
+        controller.completePrependAnchor(sessionKey: token.sessionKey, generation: token.generation)
+        scrollView.contentSize = CGSize(width: 390, height: 3200)
+        turnView.frame.origin.y = 1320
+        controller.performPrependCorrectionPass(
+            sessionKey: token.sessionKey,
+            generation: token.generation,
+            isFinal: true,
+            scrollToId: nil
+        )
+
+        // turn-40 stays at original viewport Y = 40 (120 - 80), so offset shifts to 1280 instead of jumping to bottom (2500).
+        XCTAssertEqual(controller.turnViewportY(for: "turn-40", in: scrollView) ?? -1, 40, accuracy: 0.5)
+        XCTAssertEqual(scrollView.contentOffset.y, 1280, accuracy: 0.5)
+        XCTAssertFalse(controller.stickToBottom)
+        XCTAssertEqual(controller.activeWriter, .none)
+    }
+
 }

@@ -379,6 +379,7 @@ private struct CodeBlockCard<LabelView: View>: View {
     let content: String
     let label: LabelView
     let palette: CodegPalette
+    @State private var expanded = false
     @State private var copied = false
 
     var body: some View {
@@ -416,14 +417,25 @@ private struct CodeBlockCard<LabelView: View>: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                label
-                    .fixedSize(horizontal: false, vertical: true)
-                    .markdownTextStyle {
-                        FontFamilyVariant(.monospaced)
-                        FontSize(12.5)
-                        ForegroundColor(palette.text)
+                Group {
+                    if !expanded, let preview = ReplyLayout.preview(content) {
+                        Text(verbatim: preview).font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(palette.text).textSelection(.enabled).padding(12)
+                    } else {
+                        label.fixedSize(horizontal: false, vertical: true)
+                            .markdownTextStyle {
+                                FontFamilyVariant(.monospaced)
+                                FontSize(12.5)
+                                ForegroundColor(palette.text)
+                            }
+                            .padding(12)
                     }
-                    .padding(12)
+                }
+                .background(DisableScrollsToTop())
+            }
+            if ReplyLayout.preview(content) != nil {
+                Button(expanded ? "收起代码" : "展开完整代码") { expanded.toggle() }
+                    .font(CodegTheme.caption).foregroundStyle(palette.accent).padding(10)
             }
         }
         .background(palette.codeBackground)
@@ -432,6 +444,94 @@ private struct CodeBlockCard<LabelView: View>: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.75)
         )
+    }
+}
+
+// Keep settled paragraphs stable while the last text fragment grows. The
+// final Markdown renderer always receives the original, unsplit source.
+final class StreamingChunks {
+    private var settled: [String] = []
+    private var prefix = ""
+
+    func parts(_ text: String) -> [String] {
+        if !text.utf8.starts(with: prefix.utf8) {
+            settled.removeAll()
+            prefix = ""
+        }
+        let boundary = text.utf8.index(text.utf8.startIndex, offsetBy: prefix.utf8.count)
+        guard let start = String.Index(boundary, within: text) else {
+            prefix = ""
+            settled.removeAll()
+            return parts(text)
+        }
+        var tail = text[start...]
+        while let cap = tail.index(tail.startIndex, offsetBy: 1024, limitedBy: tail.endIndex), cap < tail.endIndex {
+            let end = tail[..<cap].lastIndex(where: { $0.isNewline }).map { tail.index(after: $0) } ?? cap
+            let chunk = String(tail[..<end])
+            settled.append(chunk)
+            prefix.append(chunk)
+            tail = tail[end...]
+        }
+        return settled + [String(tail)]
+    }
+}
+
+private struct StreamFragment: View, Equatable {
+    let text: String
+    var body: some View {
+        Text(verbatim: text).font(.system(size: 15.5)).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct BoundedToolText: View {
+    let source: String
+    @State private var expanded = false
+
+    var body: some View {
+        let preview = ReplyLayout.preview(source)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: expanded ? source : (preview ?? source)).textSelection(.enabled)
+            if preview != nil {
+                Button(expanded ? "收起" : "展开全文") { expanded.toggle() }.font(CodegTheme.caption)
+                Button("复制全文") { UIPasteboard.general.string = source }.font(CodegTheme.caption)
+            }
+        }
+    }
+}
+
+private struct ReplySection: View, Equatable {
+    let source: String
+    let palette: CodegPalette
+    var body: some View {
+        Markdown(AssistantPaths.markdown(source))
+            .markdownTheme(.codeg(palette: palette))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Disables `scrollsToTop` on the nearest enclosing `UIScrollView` so only the primary vertical
+/// transcript scroll view responds to iOS status-bar taps.
+struct DisableScrollsToTop: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            var current: UIView? = uiView.superview
+            while let node = current {
+                if let sv = node as? UIScrollView {
+                    if sv.scrollsToTop { sv.scrollsToTop = false }
+                    break
+                }
+                current = node.superview
+            }
+        }
     }
 }
 
@@ -447,16 +547,62 @@ struct MarkdownText: View {
 
     var body: some View {
         if isStreaming {
-            // Full Markdown parsing on every token is the main streaming cost; render plain
-            // text while the turn is live, then switch to Markdown once it finalizes.
-            Text(text)
-                .font(.system(size: 15.5))
-                .foregroundStyle(palette.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            streamingBody
         } else {
             markdownBody
+        }
+    }
+
+    @ViewBuilder
+    private var streamingBody: some View {
+        let chunks = StreamingMarkdownLayout.splitSpecAware(text, isStreaming: true)
+        if chunks.count == 1, case .markdown(let raw, _) = chunks[0] {
+            streamingMarkdownBlocks(raw)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(chunks.indices, id: \.self) { index in
+                    switch chunks[index] {
+                    case .markdown(let md, let isComplete):
+                        if isComplete {
+                            sections(md)
+                        } else {
+                            streamingMarkdownBlocks(md)
+                        }
+                    case .spec(let spec):
+                        JsonRenderSpecView(specText: spec, streaming: isStreaming)
+                    case .pendingSpec:
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.mini).tint(palette.accent)
+                            Text("正在生成卡片…")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func streamingMarkdownBlocks(_ raw: String) -> some View {
+        let blocks = StreamingMarkdownLayout.split(raw)
+        if blocks.count == 1, let only = blocks.first {
+            let source = only.isComplete ? only.text : StreamingMarkdownLayout.repairIncomplete(only.text)
+            ReplySection(source: source, palette: palette).equatable()
+        } else {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(blocks.indices, id: \.self) { index in
+                    let block = blocks[index]
+                    let source = block.isComplete ? block.text : StreamingMarkdownLayout.repairIncomplete(block.text)
+                    ReplySection(source: source, palette: palette).equatable()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -464,23 +610,32 @@ struct MarkdownText: View {
     private var markdownBody: some View {
         let segments = MarkdownSpecSegment.split(text)
         if segments.count == 1, case .markdown(_, let raw) = segments[0] {
-            Markdown(AssistantPaths.markdown(raw))
-                .markdownTheme(.codeg(palette: palette))
-                .frame(maxWidth: .infinity, alignment: .leading)
+            sections(raw)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(segments) { seg in
                     switch seg {
                     case .markdown(_, let md):
-                        Markdown(AssistantPaths.markdown(md))
-                            .markdownTheme(.codeg(palette: palette))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        sections(md)
                     case .spec(_, let spec):
-                        JsonRenderSpecView(specText: spec)
+                        JsonRenderSpecView(specText: spec, streaming: isStreaming)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func sections(_ raw: String) -> some View {
+        if raw.utf8.count < 4096 {
+            ReplySection(source: raw, palette: palette).equatable()
+        } else {
+            let parts = ReplyLayout.sections(raw)
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(parts.indices, id: \.self) { index in
+                    ReplySection(source: parts[index], palette: palette).equatable()
+                }
+            }
         }
     }
 }

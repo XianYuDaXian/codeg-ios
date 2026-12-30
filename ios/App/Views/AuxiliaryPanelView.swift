@@ -65,37 +65,6 @@ final class AuxPanelController: ObservableObject {
 
 /// GPU-composited slide-over host that observes `AuxPanelController` in complete
 /// isolation from `ChatView` and `ChatContent`, guaranteeing locked 120fps open/close.
-/// Pure height budget for the Auxiliary Panel's Subagents tab so the subagent list and preview
-/// scroll independently while keeping the bottom "进入子会话" action pinned above the safe area.
-struct SubagentPaneLayout: Equatable {
-    static let footerBarHeight: CGFloat = 62
-    static let minListHeight: CGFloat = 104
-    static let maxListCap: CGFloat = 224
-    static let minPreviewHeight: CGFloat = 132
-
-    let listMaxHeight: CGFloat
-    let previewMinHeight: CGFloat
-
-    static func compute(
-        panelHeight: CGFloat,
-        listContentHeight: CGFloat?,
-        hasFooterAction: Bool
-    ) -> SubagentPaneLayout {
-        let usablePanel = panelHeight > 220 ? panelHeight : 560
-        let footerReserve: CGFloat = hasFooterAction ? footerBarHeight : 0
-        let available = max(minListHeight + minPreviewHeight, usablePanel - footerReserve)
-        let dynamicCap = min(maxListCap, max(minListHeight, min(available * 0.38, available - minPreviewHeight)))
-        let listHeight: CGFloat
-        if let content = listContentHeight, content > 0 {
-            listHeight = min(content, dynamicCap)
-        } else {
-            listHeight = dynamicCap
-        }
-        let previewMin = max(minPreviewHeight, available - listHeight - 1)
-        return SubagentPaneLayout(listMaxHeight: listHeight, previewMinHeight: previewMin)
-    }
-}
-
 struct AuxiliaryPanelOverlay: View {
     @ObservedObject var controller: AuxPanelController
     let session: ChatSession?
@@ -180,17 +149,8 @@ struct AuxiliaryPanelView: View {
     @State private var cachedNavTurns: [NavTurnItem] = []
     @State private var buildingNavTurns = false
 
-    // Subagent tab state
-    @State private var selectedSubagentId: String?
-    @State private var subagentListHeight: CGFloat?
-    @State private var subagentPanelHeight: CGFloat = 640
-    @State private var childTurns: [Int: [MessageTurn]] = [:]
-    @State private var loadingChildId: Int?
-    @State private var showSubagentPrompt = false
-
     // Cached Workspace File Tree & Preview state (never rebuilt in body / drag)
     @StateObject private var fileBrowser = AuxFileBrowserStore()
-    @State private var showImageFullscreen = false
     @State private var downloadingFile = false
     @State private var downloadFailure: String?
     @State private var shareFileItem: ShareURLItem?
@@ -213,9 +173,7 @@ struct AuxiliaryPanelView: View {
     private var activeTab: AuxiliaryPanelTab { controller.activeTab }
 
     private var workspaceRoot: String? {
-        let p = session.folderPath ?? model.draftFolder?.path
-        let trimmed = p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+        session.previewWorkspace(in: model)
     }
 
     var body: some View {
@@ -303,24 +261,24 @@ struct AuxiliaryPanelView: View {
         .task {
             // Let the slide-in spring animation run at locked 120fps before kicking off heavy work
             try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
             transitionSettled = true
             await rebuildNavCache()
+            guard !Task.isCancelled else { return }
             if let pending = controller.pendingFileTarget {
                 controller.pendingFileTarget = nil
-                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: model.apiClient)
-            } else {
-                await refreshActiveTab()
+                await fileBrowser.openFileLinkTarget(pending, workspaceRoot: workspaceRoot, client: session.client, recoverRoot: session.recoverPreviewWorkspace)
             }
             await loadBranch()
         }
-        .onChange(of: controller.activeTab) { _, _ in
+        .task(id: transitionSettled ? controller.activeTab : nil) {
             guard transitionSettled else { return }
-            Task { await refreshActiveTab() }
+            await refreshActiveTab()
         }
         .onChange(of: controller.pendingFileTarget) { _, target in
             guard let target, transitionSettled else { return }
             controller.pendingFileTarget = nil
-            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: model.apiClient) }
+            Task { await fileBrowser.openFileLinkTarget(target, workspaceRoot: workspaceRoot, client: session.client, recoverRoot: session.recoverPreviewWorkspace) }
         }
         .onChange(of: session.historyRevision) { _, _ in
             guard transitionSettled else { return }
@@ -468,8 +426,10 @@ struct AuxiliaryPanelView: View {
             overviewTab
         case .nav:
             navTab
+                .task(id: session.historyRevision) { await session.loadNavOutlineIfNeeded() }
         case .subagents:
-            subagentsTab
+            SubagentCards(session: session, onOpenConversation: onOpenConversation, onClose: onClose)
+                .id(ObjectIdentifier(session))
         case .tasks:
             tasksTab
         case .files:
@@ -646,7 +606,8 @@ struct AuxiliaryPanelView: View {
     private func rebuildNavCache() async {
         navGeneration += 1
         let generation = navGeneration
-        let loaded = session.turns
+        let prefix = session.historyPrefixCount(session.turns, inFlight: session.inFlightUserTurnId)
+        let loaded = Array(session.turns.prefix(prefix))
         let earlier = session.navOutlineTurns
         let live = session.liveNavMessages
         let inFlight = session.inFlightUserTurnId
@@ -751,204 +712,6 @@ struct AuxiliaryPanelView: View {
     }
 
     // MARK: - 2. 子代理 (Subagents)
-
-    private var activeSubagent: SubagentItem? {
-        if let id = selectedSubagentId, let found = session.visibleSubagents.first(where: { $0.id == id }) {
-            return found
-        }
-        return session.visibleSubagents.last
-    }
-
-    private var subagentsTab: some View {
-        Group {
-            if session.visibleSubagents.isEmpty {
-                ContentUnavailableView(
-                    "暂无子代理",
-                    systemImage: "square.stack.3d.up",
-                    description: Text("当主智能体拉起子代理或委托任务时，会在此收纳展示。")
-                )
-            } else {
-                let current = activeSubagent
-                let hasEnterConversation = current?.childConversationId != nil && onOpenConversation != nil
-                let hasGrokChild = current?.childSessionId != nil && session.agentType == "grok"
-                let hasFooter = hasEnterConversation || hasGrokChild
-                let layout = SubagentPaneLayout.compute(
-                    panelHeight: subagentPanelHeight,
-                    listContentHeight: subagentListHeight,
-                    hasFooterAction: hasFooter
-                )
-
-                VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(spacing: 6) {
-                            ForEach(session.visibleSubagents) { sub in
-                                let active = sub.id == current?.id
-                                Button {
-                                    selectedSubagentId = sub.id
-                                    if let cid = sub.childConversationId {
-                                        Task { await loadChildTurns(cid) }
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        if sub.isRunning {
-                                            ProgressView().controlSize(.mini).tint(palette.accent)
-                                        } else {
-                                            Circle()
-                                                .fill(subagentDotColor(sub))
-                                                .frame(width: 7, height: 7)
-                                        }
-                                        Text(sub.title)
-                                            .font(CodegTheme.caption.weight(active ? .semibold : .medium))
-                                            .foregroundStyle(active ? palette.accent : palette.text)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        Text(subagentStatusLabel(sub.status))
-                                            .font(CodegTheme.micro)
-                                            .foregroundStyle(subagentDotColor(sub))
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 40)
-                                    .background(active ? palette.accentSoft : palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
-                                .buttonStyle(CodegButtonStyle())
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            subagentListHeight = height
-                        }
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxHeight: layout.listMaxHeight)
-
-                    Divider().overlay(palette.border)
-
-                    if let item = current {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    Text(item.title)
-                                        .font(.system(size: 14.5, weight: .semibold))
-                                        .foregroundStyle(palette.text)
-                                    Spacer()
-                                    Text("\(item.agentName) · \(subagentStatusLabel(item.status))")
-                                        .font(CodegTheme.micro)
-                                        .foregroundStyle(subagentDotColor(item))
-                                }
-
-                                if let prompt = item.prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Button {
-                                            withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
-                                                showSubagentPrompt.toggle()
-                                            }
-                                        } label: {
-                                            HStack {
-                                                Label("分配任务", systemImage: "text.quote")
-                                                    .font(CodegTheme.caption.weight(.semibold))
-                                                    .foregroundStyle(palette.textSecondary)
-                                                Spacer()
-                                                Image(systemName: "chevron.down")
-                                                    .font(.system(size: 10))
-                                                    .foregroundStyle(palette.textTertiary)
-                                                    .rotationEffect(.degrees(showSubagentPrompt ? 180 : 0))
-                                            }
-                                        }
-                                        .buttonStyle(CodegButtonStyle())
-                                        Text(showSubagentPrompt ? prompt : CodegPlainText.cleanSummary(prompt, maxChars: 110))
-                                            .font(CodegTheme.secondary)
-                                            .foregroundStyle(showSubagentPrompt ? palette.text : palette.textSecondary)
-                                            .lineLimit(showSubagentPrompt ? nil : 2)
-                                            .textSelection(.enabled)
-                                    }
-                                    .padding(10)
-                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
-
-                                if let cid = item.childConversationId {
-                                    if loadingChildId == cid && (childTurns[cid]?.isEmpty ?? true) {
-                                        ProgressView("加载子会话记录…")
-                                            .padding(.top, 16)
-                                    } else if let turns = childTurns[cid], !turns.isEmpty {
-                                        ForEach(turns) { turn in
-                                            TurnView(turn: turn)
-                                        }
-                                    } else {
-                                        Text("子会话暂无输出")
-                                            .font(CodegTheme.secondary)
-                                            .foregroundStyle(palette.textSecondary)
-                                    }
-                                } else {
-                                    if !item.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        ThinkingBlock(text: item.thinkingText, isStreaming: item.isRunning)
-                                    }
-                                    if !item.outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        MarkdownText(item.outputText)
-                                    } else if !item.isRunning {
-                                        Text(item.status == "cancelled" ? "该子代理已被停止。" : "子代理暂未返回输出。")
-                                            .font(CodegTheme.secondary)
-                                            .foregroundStyle(palette.textSecondary)
-                                    }
-                                    if item.isRunning {
-                                        HStack(spacing: 6) {
-                                            ProgressView().controlSize(.mini).tint(palette.accent)
-                                            Text("子代理正在执行…")
-                                                .font(CodegTheme.caption)
-                                                .foregroundStyle(palette.textSecondary)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(14)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .layoutPriority(1)
-                        .task(id: item.childConversationId) {
-                            if let cid = item.childConversationId {
-                                await loadChildTurns(cid)
-                            }
-                        }
-
-                        if hasFooter {
-                            VStack(spacing: 0) {
-                                Divider().overlay(palette.border)
-                                Group {
-                                    if let cid = item.childConversationId, let onOpenConversation {
-                                        Button {
-                                            onOpenConversation(cid)
-                                            onClose()
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: "arrow.up.right.square")
-                                                    .font(.system(size: 13.5, weight: .semibold))
-                                                Text("进入子会话")
-                                                    .font(.system(size: 14, weight: .semibold))
-                                            }
-                                            .foregroundStyle(palette.accentForeground)
-                                            .frame(maxWidth: .infinity, minHeight: 42)
-                                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        }
-                                        .buttonStyle(CodegButtonStyle())
-                                    } else if let id = item.childSessionId, session.agentType == "grok" {
-                                        GrokChildPanelLink(session: session, childId: id, label: "进入子会话")
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                            }
-                            .background(palette.surface)
-                        }
-                    }
-                }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    subagentPanelHeight = height
-                }
-            }
-        }
-    }
 
     // MARK: - 2b. 计划与后台任务 (Tasks & Plan)
 
@@ -1155,7 +918,7 @@ struct AuxiliaryPanelView: View {
                                             await fileBrowser.openFilePreview(
                                                 row.relPath,
                                                 workspaceRoot: workspaceRoot,
-                                                client: model.apiClient
+                                                client: session.client
                                             )
                                         }
                                     }
@@ -1243,7 +1006,7 @@ struct AuxiliaryPanelView: View {
                                                 await fileBrowser.openFilePreview(
                                                     row.relPath,
                                                     workspaceRoot: workspaceRoot,
-                                                    client: model.apiClient
+                                                    client: session.client
                                                 )
                                             }
                                         } label: {
@@ -1349,7 +1112,7 @@ struct AuxiliaryPanelView: View {
 
                 if fileBrowser.previewInsideWorkspace && workspaceRoot != nil {
                     Button {
-                        fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: model.apiClient)
+                        fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: session.client)
                     } label: {
                         Image(systemName: "folder.badge.gearshape")
                             .font(.system(size: 13))
@@ -1430,9 +1193,7 @@ struct AuxiliaryPanelView: View {
             } else if let img = fileBrowser.previewImage {
                 VStack(spacing: 12) {
                     Spacer()
-                    Button {
-                        showImageFullscreen = true
-                    } label: {
+                    PreviewablePhoto(image: img, title: (relPath as NSString).lastPathComponent, radius: 12, fitted: true) {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFit()
@@ -1440,21 +1201,12 @@ struct AuxiliaryPanelView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
                     }
-                    .buttonStyle(CodegButtonStyle())
                     Text("轻点图片可全屏多指缩放 · \(Int(img.size.width)) × \(Int(img.size.height))")
                         .font(CodegTheme.micro)
                         .foregroundStyle(palette.textTertiary)
                     Spacer()
                 }
                 .padding(16)
-                .fullScreenCover(isPresented: $showImageFullscreen) {
-                    ImageAttachmentLightbox(
-                        image: img,
-                        title: (relPath as NSString).lastPathComponent,
-                        onEditImage: nil,
-                        onClose: { showImageFullscreen = false }
-                    )
-                }
             } else if let pdfData = fileBrowser.previewPDFData {
                 PDFPreviewRepresentable(data: pdfData)
             } else if let mediaURL = fileBrowser.previewLocalURL {
@@ -1584,7 +1336,7 @@ struct AuxiliaryPanelView: View {
 
                     if fileBrowser.previewInsideWorkspace && workspaceRoot != nil {
                         Button {
-                            fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: model.apiClient)
+                            fileBrowser.revealInFileTree(relPath: relPath, workspaceRoot: workspaceRoot, client: session.client)
                         } label: {
                             Label("在文件树定位", systemImage: "folder")
                                 .font(CodegTheme.caption.weight(.semibold))
@@ -1598,7 +1350,7 @@ struct AuxiliaryPanelView: View {
 
                 if allowRetry {
                     Button {
-                        Task { await fileBrowser.retryCurrentPreview(workspaceRoot: workspaceRoot, client: model.apiClient) }
+                        Task { await fileBrowser.retryCurrentPreview(workspaceRoot: workspaceRoot, client: session.client) }
                     } label: {
                         Label("重试预览", systemImage: "arrow.clockwise")
                             .font(CodegTheme.caption.weight(.semibold))
@@ -1703,7 +1455,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func downloadAndShare(rootPath: String, relPath: String, isDir: Bool) async {
-        guard let client = model.apiClient, !downloadingFile else { return }
+        guard !downloadingFile else { return }
+        let client = session.client
         downloadingFile = true
         let windows = FileLinkTarget.normalizePath(rootPath).dropFirst().hasPrefix(":/")
         ClientLog.shared.record("download", "start dir=\(isDir) windows=\(windows) driveSlash=\(rootPath.hasPrefix("/") && windows) depth=\(relPath.split(separator: "/").count)")
@@ -1970,37 +1723,31 @@ struct AuxiliaryPanelView: View {
     // MARK: - Data Loading
 
     private func refreshActiveTab(force: Bool = false) async {
-        let shouldLoadFiles = force || fileBrowser.allWorkspaceFiles.isEmpty
-        if activeTab == .files && shouldLoadFiles {
-            await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: model.apiClient, force: force)
+        switch activeTab {
+        case .files:
+            if force || fileBrowser.allWorkspaceFiles.isEmpty {
+                await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: session.client, force: force)
+            }
+        case .changes: await loadChanges()
+        case .commits: await loadCommits()
+        case .subagents:
+            if force { await session.refreshChildConversations() }
+        case .nav:
+            if force { await rebuildNavCache() }
+        case .overview, .tasks: break
         }
-        await loadBranch()
-        await session.refreshChildConversations()
-        if let cid = activeSubagent?.childConversationId {
-            await loadChildTurns(cid)
-        }
-        if activeTab != .files && shouldLoadFiles {
-            await fileBrowser.loadFiles(workspaceRoot: workspaceRoot, client: model.apiClient, force: force)
-        }
-        await loadChanges()
-        if force || gitLogs.isEmpty {
-            await loadCommits()
-        }
+        if force { await loadBranch() }
     }
 
     private func loadBranch() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         gitBranch = try? await client.getGitBranch(path: root)
     }
 
-    private func loadChildTurns(_ childId: Int) async {
-        loadingChildId = childId
-        childTurns[childId] = await session.loadChildConversationTurns(conversationId: childId)
-        if loadingChildId == childId { loadingChildId = nil }
-    }
-
     private func loadChanges() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         loadingChanges = true
         defer { loadingChanges = false }
         if let list = try? await client.gitStatus(path: root) {
@@ -2009,7 +1756,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func openDiff(for file: String) async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         selectedDiffFile = file
         loadingDiff = true
         defer { loadingDiff = false }
@@ -2017,7 +1765,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func loadCommits() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         loadingLogs = true
         defer { loadingLogs = false }
         if let res = try? await client.gitLog(path: root, limit: 30) {
@@ -2026,7 +1775,8 @@ struct AuxiliaryPanelView: View {
     }
 
     private func performCommitAll() async {
-        guard let root = workspaceRoot, let client = model.apiClient else { return }
+        guard let root = workspaceRoot else { return }
+        let client = session.client
         let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }
         committing = true
@@ -2051,25 +1801,6 @@ struct AuxiliaryPanelView: View {
             return suffix.isEmpty ? "." : suffix
         }
         return full
-    }
-
-    private func subagentDotColor(_ item: SubagentItem) -> Color {
-        if item.isRunning { return palette.accent }
-        switch item.status.lowercased() {
-        case "failed", "error": return palette.destructive
-        case "cancelled", "stopped": return palette.textTertiary
-        default: return palette.success
-        }
-    }
-
-    private func subagentStatusLabel(_ status: String) -> String {
-        switch status.lowercased() {
-        case "running", "in_progress", "pending": return "运行中"
-        case "completed": return "已完成"
-        case "failed", "error": return "失败"
-        case "cancelled", "stopped": return "已停止"
-        default: return status
-        }
     }
 
     private func diffBadgeColor(_ badge: String) -> Color {

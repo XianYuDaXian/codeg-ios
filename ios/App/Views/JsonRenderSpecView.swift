@@ -252,7 +252,10 @@ struct JsonRenderSpecView: View {
     @State private var localTabs: [String: String] = [:]
     @State private var expandedIds: Set<String> = []
 
-    init(specText: String) {
+    let streaming: Bool
+
+    init(specText: String, streaming: Bool = false) {
+        self.streaming = streaming
         self.specText = specText
         let parsed = JsonRenderSpecDocument.parse(specText)
         _doc = State(initialValue: parsed)
@@ -415,6 +418,14 @@ struct JsonRenderSpecView: View {
             return AnyView(renderCollapsible(el, in: doc, scope: scope, depth: depth))
         case "Carousel":
             return AnyView(renderCarousel(el, in: doc, scope: scope, depth: depth))
+        case "AreaChart", "BarChart", "LineChart", "PieChart", "RadarChart", "RadialChart", "ScatterChart":
+            var props = el.props.compactMapValues { resolveValue($0, scope: scope) }
+            let height = min(600, max(120, resolvedNumber(props["height"], scope: scope) ?? 250))
+            props["height"] = height
+            let extra = ["PieChart", "RadarChart", "RadialChart"].contains(el.type) && props["legend"] as? Bool == true
+            let chart: [String: Any] = ["type": el.type, "props": props, "streaming": streaming]
+            return AnyView(AssistantRenderer(payload: ["chart": chart])
+                .frame(maxWidth: .infinity).frame(height: CGFloat(height) + (extra ? 50 : 0)))
         case "Table":
             return AnyView(renderTable(el, scope: scope))
         default:
@@ -942,20 +953,7 @@ struct JsonRenderSpecView: View {
         let alt = resolvedString(el.props["alt"], scope: scope) ?? "图片"
         return Group {
             if let url = URL(string: src), url.scheme == "http" || url.scheme == "https" {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    default:
-                        HStack(spacing: 6) {
-                            Image(systemName: "photo").foregroundStyle(palette.textTertiary)
-                            Text(alt).font(CodegTheme.caption).foregroundStyle(palette.textSecondary)
-                        }
-                        .padding(10)
-                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
+                RenderPhoto(url: url, title: alt)
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "photo").foregroundStyle(palette.textTertiary)
@@ -1672,5 +1670,34 @@ enum MarkdownSpecSegment: Identifiable {
         }
         flushBuffer()
         return segments
+    }
+}
+
+
+private struct RenderPhoto: View {
+    let url: URL
+    let title: String
+    @State private var image: UIImage?
+    @Environment(\.codegPalette) private var palette
+
+    var body: some View {
+        Group {
+            if let image {
+                PreviewablePhoto(image: image, title: title) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            } else {
+                Label(title, systemImage: "photo").font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary).padding(10)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .task(id: url) {
+            image = nil
+            if let (data, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled {
+                image = UIImage(data: data)
+            }
+        }
     }
 }

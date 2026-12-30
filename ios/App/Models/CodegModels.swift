@@ -55,15 +55,16 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let externalId: String?
     let messageCount: Int
     let createdAt: String?
-    let updatedAt: String?
+    var updatedAt: String?
     let pinnedAt: String?
     let source: String?
     let parentId: Int?
+    let parentToolUseId: String?
     let searchSnippet: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, folderId, title, agentType, status, kind, model, gitBranch
-        case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, searchSnippet
+        case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, parentToolUseId, searchSnippet
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +84,7 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
         pinnedAt = try container.decodeIfPresent(String.self, forKey: .pinnedAt)
         source = try container.decodeIfPresent(String.self, forKey: .source)
         parentId = try container.decodeIfPresent(Int.self, forKey: .parentId)
+        parentToolUseId = try container.decodeIfPresent(String.self, forKey: .parentToolUseId)
         searchSnippet = try container.decodeIfPresent(String.self, forKey: .searchSnippet)
     }
 }
@@ -125,6 +127,18 @@ struct TurnUsage: Decodable, Equatable {
     let cacheCreationInputTokens: Int
     let cacheReadInputTokens: Int
 
+    init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheCreationInputTokens: Int = 0,
+        cacheReadInputTokens: Int = 0
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
+        self.cacheReadInputTokens = cacheReadInputTokens
+    }
+
     private enum CodingKeys: String, CodingKey {
         case inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens
     }
@@ -140,6 +154,15 @@ struct TurnUsage: Decodable, Equatable {
     var hasCounts: Bool {
         inputTokens + outputTokens + cacheCreationInputTokens + cacheReadInputTokens > 0
     }
+
+    func adding(_ other: TurnUsage) -> TurnUsage {
+        TurnUsage(
+            inputTokens: inputTokens + other.inputTokens,
+            outputTokens: outputTokens + other.outputTokens,
+            cacheCreationInputTokens: cacheCreationInputTokens + other.cacheCreationInputTokens,
+            cacheReadInputTokens: cacheReadInputTokens + other.cacheReadInputTokens
+        )
+    }
 }
 
 struct MessageTurn: Decodable, Identifiable, Equatable {
@@ -153,6 +176,30 @@ struct MessageTurn: Decodable, Identifiable, Equatable {
     let sourceTurnId: String?
     let usage: TurnUsage?
     let keysmithSpans: [[KsRewriteSpan]]?
+
+    init(
+        id: String,
+        role: String,
+        blocks: [ContentBlock],
+        timestamp: String? = nil,
+        model: String? = nil,
+        durationMs: Int? = nil,
+        completedAt: String? = nil,
+        sourceTurnId: String? = nil,
+        usage: TurnUsage? = nil,
+        keysmithSpans: [[KsRewriteSpan]]? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.blocks = blocks
+        self.timestamp = timestamp
+        self.model = model
+        self.durationMs = durationMs
+        self.completedAt = completedAt
+        self.sourceTurnId = sourceTurnId
+        self.usage = usage
+        self.keysmithSpans = keysmithSpans
+    }
 
     var actionTurnId: String {
         if let s = sourceTurnId, !s.isEmpty { return s }
@@ -363,7 +410,12 @@ struct PromptAttachment: Identifiable, Equatable {
 enum PromptBlocks {
     /// Port of `buildFileUri`: `\` → `/`, RFC 3986-encode each component, then `file://` or `file:///`.
     static func fileURI(_ path: String) -> String {
-        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        var normalized = path.replacingOccurrences(of: "\\", with: "/")
+        if normalized.lowercased().hasPrefix("//?/unc/") {
+            normalized = "//" + normalized.dropFirst(8)
+        } else if normalized.hasPrefix("//?/"), normalized.dropFirst(4).dropFirst().hasPrefix(":/") {
+            normalized = String(normalized.dropFirst(4))
+        }
         if normalized.hasPrefix("//") {
             let encoded = encodePath(String(normalized.dropFirst(2)))
             return "file://\(encoded)"
@@ -375,31 +427,25 @@ enum PromptBlocks {
         return "file:///\(encoded)"
     }
 
+    // Match the Web composer: file references are inline prose, images travel separately.
+    static func message(text: String, attachments: [PromptAttachment]) -> String {
+        let links = attachments.filter { !$0.isImage }.map {
+            MentionMarkdown.referenceLink(label: $0.name, uri: fileURI($0.path), prefixAt: false)
+        }
+        return (links + [text]).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static func images(_ attachments: [PromptAttachment]) -> [[String: Any]] {
+        attachments.filter(\.isImage).map {
+            ["type": "image", "data": "", "mime_type": $0.mimeType ?? "", "uri": fileURI($0.path)]
+        }
+    }
+
     static func blocks(text: String, attachments: [PromptAttachment]) -> [[String: Any]] {
-        var result: [[String: Any]] = []
-        if !text.isEmpty {
-            result.append(["type": "text", "text": text])
-        }
-        for attachment in attachments {
-            let uri = fileURI(attachment.path)
-            let mime = attachment.mimeType ?? ""
-            if attachment.isImage {
-                result.append([
-                    "type": "image",
-                    "data": "",
-                    "mime_type": mime,
-                    "uri": uri,
-                ])
-            } else {
-                result.append([
-                    "type": "resource_link",
-                    "uri": uri,
-                    "name": attachment.name,
-                    "mime_type": mime,
-                ])
-            }
-        }
-        return result
+        let body = message(text: text, attachments: attachments)
+        var blocks = images(attachments)
+        if !body.isEmpty { blocks.insert(["type": "text", "text": body], at: 0) }
+        return blocks
     }
 
     private static func encodePath(_ path: String) -> String {
@@ -705,6 +751,8 @@ struct SubagentItem: Identifiable, Equatable {
     var childConversationId: Int?
     var childSessionId: String? = nil
     var stopTaskId: String? = nil
+    var parentToolUseId: String? = nil
+    var activityDate: Date? = nil
 
     var isRunning: Bool {
         status == "running" || status == "in_progress" || status == "pending" || status == "queued"
@@ -1093,11 +1141,6 @@ struct ServerLogRecord: Decodable, Equatable, Identifiable {
     }
 }
 
-struct SpeechPolishResponse: Decodable, Equatable {
-    let text: String
-    let polished: Bool
-}
-
 struct ServerIosSettings: Codable, Equatable {
     var barkEnabled: Bool
     var barkUrl: String
@@ -1106,11 +1149,6 @@ struct ServerIosSettings: Codable, Equatable {
     var notifyOnWaiting: Bool
     var notifyOnCompleted: Bool
     var notifyOnFailed: Bool
-    var speechEnabled: Bool
-    var speechUrl: String
-    var speechConfigured: Bool
-    var speechPolishEnabled: Bool
-    var speechPolishConfigured: Bool
     var ttsEnabled: Bool
     var ttsUrl: String
     var ttsHasApiKey: Bool
@@ -1120,8 +1158,6 @@ struct ServerIosSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case barkEnabled, barkUrl, serverId
         case notifyOnRunning, notifyOnWaiting, notifyOnCompleted, notifyOnFailed
-        case speechEnabled, speechUrl, speechConfigured
-        case speechPolishEnabled, speechPolishConfigured
         case ttsEnabled, ttsUrl, ttsHasApiKey, ttsConfigured
         case barkConfigured
     }
@@ -1134,11 +1170,6 @@ struct ServerIosSettings: Codable, Equatable {
         notifyOnWaiting: Bool,
         notifyOnCompleted: Bool,
         notifyOnFailed: Bool,
-        speechEnabled: Bool = true,
-        speechUrl: String = "",
-        speechConfigured: Bool = false,
-        speechPolishEnabled: Bool = false,
-        speechPolishConfigured: Bool = false,
         ttsEnabled: Bool = true,
         ttsUrl: String = "",
         ttsHasApiKey: Bool = false,
@@ -1152,11 +1183,6 @@ struct ServerIosSettings: Codable, Equatable {
         self.notifyOnWaiting = notifyOnWaiting
         self.notifyOnCompleted = notifyOnCompleted
         self.notifyOnFailed = notifyOnFailed
-        self.speechEnabled = speechEnabled
-        self.speechUrl = speechUrl
-        self.speechConfigured = speechConfigured
-        self.speechPolishEnabled = speechPolishEnabled
-        self.speechPolishConfigured = speechPolishConfigured
         self.ttsEnabled = ttsEnabled
         self.ttsUrl = ttsUrl
         self.ttsHasApiKey = ttsHasApiKey
@@ -1173,11 +1199,6 @@ struct ServerIosSettings: Codable, Equatable {
         notifyOnWaiting = try c.decodeIfPresent(Bool.self, forKey: .notifyOnWaiting) ?? true
         notifyOnCompleted = try c.decodeIfPresent(Bool.self, forKey: .notifyOnCompleted) ?? true
         notifyOnFailed = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFailed) ?? true
-        speechEnabled = try c.decodeIfPresent(Bool.self, forKey: .speechEnabled) ?? true
-        speechUrl = try c.decodeIfPresent(String.self, forKey: .speechUrl) ?? ""
-        speechConfigured = try c.decodeIfPresent(Bool.self, forKey: .speechConfigured) ?? false
-        speechPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .speechPolishEnabled) ?? false
-        speechPolishConfigured = try c.decodeIfPresent(Bool.self, forKey: .speechPolishConfigured) ?? false
         ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
         ttsUrl = try c.decodeIfPresent(String.self, forKey: .ttsUrl) ?? ""
         ttsHasApiKey = try c.decodeIfPresent(Bool.self, forKey: .ttsHasApiKey) ?? false
@@ -1374,5 +1395,351 @@ struct KsRulesResponse: Decodable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         entries = try c.decodeIfPresent([KsUserRule].self, forKey: .entries) ?? []
         official = try c.decodeIfPresent([KsOfficialRule].self, forKey: .official) ?? []
+    }
+}
+
+// MARK: - 跨智能体切换与连接跟随模型
+
+extension String {
+    /// 从实例标识（如 `codex@work` 或 `grok`）中提取智能体类型前缀。
+    var agentTypeFromInstance: String {
+        if let at = firstIndex(of: "@") {
+            return String(self[..<at])
+        }
+        return self
+    }
+}
+
+/// 跨智能体接续时的上下文携带方式。
+enum Carried: String, Codable, Equatable {
+    case native
+    case recent
+    case sinceThen = "since_then"
+
+    /// 供配置面板展示的完整中文说明。
+    var displaySummary: String {
+        switch self {
+        case .native:
+            return "接续原有会话，保留完整上下文"
+        case .recent:
+            return "开启新会话并带入近期对话上下文"
+        case .sinceThen:
+            return "回到此前会话并补齐之后的对话记录"
+        }
+    }
+
+    /// 供横幅展示的简短中文标签。
+    var shortBadge: String {
+        switch self {
+        case .native: return "完整接续"
+        case .recent: return "带入近期上下文"
+        case .sinceThen: return "补齐后续记录"
+        }
+    }
+}
+
+/// 会话不可切换智能体的原因。
+enum CannotSwitch: String, Decodable, Equatable {
+    case subAgent = "sub_agent"
+    case assistant
+    case other
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = CannotSwitch(rawValue: raw) ?? .other
+    }
+
+    var localizedReason: String {
+        switch self {
+        case .subAgent: return "子智能体会话跟随父会话，不支持单独切换"
+        case .assistant: return "固定助手会话已绑定智能体，不支持切换"
+        case .other: return "当前会话暂不支持切换智能体"
+        }
+    }
+}
+
+/// 会话上次运行使用的参数快照（保留动态选项原始键名）。
+struct ConversationSettings: Decodable, Equatable {
+    let mode: String?
+    let nextMode: String?
+    let options: [String: String]
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case nextMode = "next_mode"
+        case options
+    }
+
+    init(mode: String? = nil, nextMode: String? = nil, options: [String: String] = [:]) {
+        self.mode = mode
+        self.nextMode = nextMode
+        self.options = options
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        nextMode = try c.decodeIfPresent(String.self, forKey: .nextMode)
+        options = try c.decodeIfPresent([String: String].self, forKey: .options) ?? [:]
+    }
+}
+
+/// 切换目标智能体时的初始配置（模型之外的权限模式与动态选项）。
+struct SwitchStart: Codable, Equatable {
+    var mode: String?
+    var unlistedOk: Bool
+    var options: [String: String]
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case unlistedOk = "unlisted_ok"
+        case options
+    }
+
+    init(mode: String? = nil, unlistedOk: Bool = false, options: [String: String] = [:]) {
+        self.mode = mode
+        self.unlistedOk = unlistedOk
+        self.options = options
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        unlistedOk = try c.decodeIfPresent(Bool.self, forKey: .unlistedOk) ?? false
+        options = try c.decodeIfPresent([String: String].self, forKey: .options) ?? [:]
+    }
+
+    var isEmpty: Bool {
+        (mode?.isEmpty ?? true) && !unlistedOk && options.isEmpty
+    }
+
+    /// 序列化为后端期望的 snake_case JSON 对象。
+    func toJSONDictionary() -> [String: Any] {
+        var dict: [String: Any] = [:]
+        if let mode, !mode.isEmpty { dict["mode"] = mode }
+        if unlistedOk { dict["unlisted_ok"] = true }
+        if !options.isEmpty { dict["options"] = options }
+        return dict
+    }
+}
+
+/// 预约在下一条消息生效的目标实例与启动参数。
+struct NextPick: Decodable, Equatable {
+    let instance: String
+    let model: String?
+    let start: SwitchStart
+
+    private enum CodingKeys: String, CodingKey {
+        case instance, model, start
+    }
+
+    init(instance: String, model: String? = nil, start: SwitchStart = SwitchStart()) {
+        self.instance = instance
+        self.model = model
+        self.start = start
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instance = try c.decode(String.self, forKey: .instance)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        start = try c.decodeIfPresent(SwitchStart.self, forKey: .start) ?? SwitchStart()
+    }
+
+    var agentType: String { instance.agentTypeFromInstance }
+}
+
+/// 会话当前绑定的来源与待切换状态。
+struct ConversationSource: Decodable, Equatable {
+    let conversationId: Int
+    let instance: String
+    let next: NextPick?
+    let stays: Bool
+    let gone: String?
+    let settings: ConversationSettings?
+    let unsettled: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId = "conversation_id"
+        case instance, next, stays, gone, settings, unsettled
+    }
+
+    init(
+        conversationId: Int,
+        instance: String,
+        next: NextPick? = nil,
+        stays: Bool = false,
+        gone: String? = nil,
+        settings: ConversationSettings? = nil,
+        unsettled: String? = nil
+    ) {
+        self.conversationId = conversationId
+        self.instance = instance
+        self.next = next
+        self.stays = stays
+        self.gone = gone
+        self.settings = settings
+        self.unsettled = unsettled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decode(Int.self, forKey: .conversationId)
+        instance = try c.decode(String.self, forKey: .instance)
+        next = try c.decodeIfPresent(NextPick.self, forKey: .next)
+        stays = try c.decodeIfPresent(Bool.self, forKey: .stays) ?? false
+        gone = try c.decodeIfPresent(String.self, forKey: .gone)
+        settings = try c.decodeIfPresent(ConversationSettings.self, forKey: .settings)
+        unsettled = try c.decodeIfPresent(String.self, forKey: .unsettled)
+    }
+
+    var agentType: String { instance.agentTypeFromInstance }
+}
+
+/// 可用于下一条消息接续的候选智能体信息。
+struct AgentOption: Decodable, Equatable, Identifiable {
+    let agent: String
+    let instance: String?
+    let carried: Carried?
+    let start: SwitchStart
+    let model: String?
+    let asksMode: Bool
+
+    var id: String { agent }
+
+    private enum CodingKeys: String, CodingKey {
+        case agent, instance, carried, start, model
+        case asksMode = "asks_mode"
+    }
+
+    init(
+        agent: String,
+        instance: String? = nil,
+        carried: Carried? = nil,
+        start: SwitchStart = SwitchStart(),
+        model: String? = nil,
+        asksMode: Bool = false
+    ) {
+        self.agent = agent
+        self.instance = instance
+        self.carried = carried
+        self.start = start
+        self.model = model
+        self.asksMode = asksMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(String.self, forKey: .agent)
+        instance = try c.decodeIfPresent(String.self, forKey: .instance)
+        carried = try c.decodeIfPresent(Carried.self, forKey: .carried)
+        start = try c.decodeIfPresent(SwitchStart.self, forKey: .start) ?? SwitchStart()
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        asksMode = try c.decodeIfPresent(Bool.self, forKey: .asksMode) ?? false
+    }
+}
+
+/// `agent_switch_options` 接口返回值。
+struct AgentSwitchOptions: Decodable, Equatable {
+    let refused: CannotSwitch?
+    let agents: [AgentOption]
+
+    private enum CodingKeys: String, CodingKey {
+        case refused, agents
+    }
+
+    init(refused: CannotSwitch? = nil, agents: [AgentOption] = []) {
+        self.refused = refused
+        self.agents = agents
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        refused = try c.decodeIfPresent(CannotSwitch.self, forKey: .refused)
+        agents = try c.decodeIfPresent([AgentOption].self, forKey: .agents) ?? []
+    }
+}
+
+/// 未决切换撤回后带回的用户原消息。
+struct SettledMessage: Decodable, Equatable {
+    let id: String
+    let text: String
+}
+
+/// `agent_switch_settle` 接口返回值。
+struct AgentSwitchSettled: Decodable, Equatable {
+    let source: ConversationSource
+    let message: SettledMessage?
+}
+
+/// `acp_find_connection_for_conversation` 在 `follow: true` 时的返回结构。
+struct ConversationConnectionInfo: Decodable, Equatable {
+    let connectionId: String?
+    let eventSeq: Int
+    let agentType: String
+    let agentInstance: String
+
+    private enum CodingKeys: String, CodingKey {
+        case connectionId = "connection_id"
+        case eventSeq = "event_seq"
+        case agentType = "agent_type"
+        case agentInstance = "agent_instance"
+    }
+
+    init(connectionId: String?, eventSeq: Int = 0, agentType: String, agentInstance: String) {
+        self.connectionId = connectionId
+        self.eventSeq = eventSeq
+        self.agentType = agentType
+        self.agentInstance = agentInstance
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        connectionId = try c.decodeIfPresent(String.self, forKey: .connectionId)
+        eventSeq = try c.decodeIfPresent(Int.self, forKey: .eventSeq) ?? 0
+        agentType = try c.decodeIfPresent(String.self, forKey: .agentType) ?? ""
+        agentInstance = try c.decodeIfPresent(String.self, forKey: .agentInstance) ?? agentType
+    }
+}
+
+/// `acp_connect` 在 `follow: true` 时的返回结构（camelCase）。
+struct ConnectedInfo: Decodable, Equatable {
+    let connectionId: String
+    let started: Bool
+    let agentType: String
+    let agentInstance: String
+}
+
+/// 后端 `source_*` 系列错误的结构化解析结果。
+enum SourceErrorInfo: Equatable {
+    case sourceGone(instance: String?, because: String)
+    case sourceAsk(candidates: [String])
+    case noSource(whyType: String)
+    case sourceNotSwitched(to: String, message: String, why: String?, mode: String?)
+    case sourceBusy(tasks: [String])
+
+    static func parse(code: String?, message: String, params: [String: Any]) -> SourceErrorInfo? {
+        switch code {
+        case "source_gone":
+            return .sourceGone(
+                instance: params["instance"] as? String,
+                because: (params["because"] as? String) ?? "other"
+            )
+        case "source_ask":
+            return .sourceAsk(candidates: params["candidates"] as? [String] ?? [])
+        case "no_source":
+            let why = (params["why"] as? [String: Any])?["type"] as? String ?? "other"
+            return .noSource(whyType: why)
+        case "source_not_switched":
+            guard let to = params["to"] as? String, !to.isEmpty else { return nil }
+            let detail = (params["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? message
+            let why = params["why"] as? String
+            let mode = params["mode"] as? String
+            return .sourceNotSwitched(to: to, message: detail, why: why, mode: mode)
+        case "source_busy":
+            return .sourceBusy(tasks: params["tasks"] as? [String] ?? [])
+        default:
+            return nil
+        }
     }
 }

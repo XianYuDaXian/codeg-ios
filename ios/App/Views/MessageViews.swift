@@ -26,11 +26,12 @@ struct ToolPieceData: Identifiable, Equatable {
         self.toolCallId = toolCallId
         self.childSessionId = childSessionId
         self.id = id
-        self.name = name
+        let question = QuestionPresentation.parse(name: name, input: input, output: output)
+        self.name = question == nil ? name : "用户问答"
         self.kind = kind
         self.status = status
-        self.input = input
-        self.output = output
+        self.input = question?.prompt ?? input
+        self.output = question == nil ? output : question?.answer
         self.isError = isError
     }
 
@@ -100,6 +101,7 @@ struct TurnPiece: Identifiable {
         case error(String)
         case plan([PlanEntry])
         case note(String)
+        case question(QuestionPresentation)
     }
 
     let id: String
@@ -114,6 +116,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         }
     }
     var used = Set<String>()
+    var plan = ToolPlanParser()
     var rawPieces: [TurnPiece] = []
     var pendingTools: [ToolPieceData] = []
     var pendingImages: [ImagePieceData] = []
@@ -138,7 +141,7 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         switch block {
         case .toolUse(let id, let name, let input, let status, let childId):
             flushImages(index)
-            if let planEntries = ToolPlanParser.parseEntries(toolName: name, input: input) {
+            if status != "failed", id.flatMap({ results[$0]?.1 }) != true, let planEntries = plan.apply(toolName: name, input: input) {
                 flushTools(index)
                 if let id, !id.isEmpty { used.insert(id) }
                 rawPieces.append(TurnPiece(id: "plan-tool-\(index)", body: .plan(planEntries)))
@@ -146,6 +149,11 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
             }
             let matched = id.flatMap { results[$0] }
             if let id, !id.isEmpty { used.insert(id) }
+            if let card = QuestionPresentation.parse(name: name, input: input, output: matched?.0) {
+                flushTools(index)
+                rawPieces.append(TurnPiece(id: "question-\(index)", body: .question(card)))
+                continue
+            }
             let isErr = matched?.1 ?? (status == "failed")
             let inferredStatus: String
             if let matched {
@@ -325,7 +333,35 @@ func assistantPlainText(_ blocks: [ContentBlock]) -> String {
     }.joined(separator: "\n")
 }
 
+struct TurnStepSegment {
+    let steps: [TurnPiece]
+    let finalOutputs: [TurnPiece]
+}
+
+struct PreparedAssistant {
+    let blocks: [ContentBlock]
+    let sections: [CompactionSection]
+    let sectionSegments: [[TurnStepSegment]]
+    let groups: [(steps: [TurnPiece], finalOutputs: [TurnPiece])]
+    let changedFiles: [ToolFileDiff]
+    let plain: String
+
+    init(_ blocks: [ContentBlock]) {
+        self.blocks = blocks
+        sections = CompactionSection.split(blocks)
+        let segmented = sections.map { TurnView.splitTurnSegments(turnPieces($0.blocks)) }
+        sectionSegments = segmented
+        groups = segmented.flatMap { $0.map { ($0.steps, $0.finalOutputs) } }
+        changedFiles = ToolDiffParser.aggregateTurnDiffs(from: blocks)
+        plain = assistantPlainText(blocks)
+    }
+
+    // Nonisolated async work runs on the generic executor, outside SwiftUI layout.
+    static func load(_ blocks: [ContentBlock]) async -> Self { Self(blocks) }
+}
+
 struct TurnView: View {
+    @Environment(\.executionPreview) private var executionPreview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.messageActions) private var messageActions
@@ -338,6 +374,7 @@ struct TurnView: View {
     @State private var shareItem: ShareTextItem?
     @State private var showModelPopover = false
     @State private var showUsagePopover = false
+    @State private var prepared: PreparedAssistant?
 
     var body: some View {
         VStack(alignment: role == "user" ? .trailing : .leading, spacing: CodegTheme.s8) {
@@ -345,8 +382,24 @@ struct TurnView: View {
                 userBody
             } else if role == "system" {
                 systemBody
+            } else if turn.blocks.count > 16 || turn.blocks.contains(where: { if case .toolUse = $0 { return true }; return false }) {
+                Group {
+                    if let prepared {
+                        assistantBody(prepared)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .task(id: turn.blocks) {
+                    if let prepared, prepared.blocks == turn.blocks { return }
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let result = await PreparedAssistant.load(turn.blocks)
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    ClientLog.shared.record("history", "prepared blocks=\(turn.blocks.count) sections=\(result.sections.count) outputs=\(result.groups.reduce(0) { $0 + $1.finalOutputs.count }) ms=\(elapsed) cancelled=\(Task.isCancelled)")
+                    if !Task.isCancelled { prepared = result }
+                }
             } else {
-                assistantBody
+                assistantBody(PreparedAssistant(turn.blocks))
             }
         }
         .frame(maxWidth: .infinity, alignment: role == "user" ? .trailing : .leading)
@@ -411,27 +464,32 @@ struct TurnView: View {
         return map
     }
 
-    private var assistantBody: some View {
-        let sections = CompactionSection.split(turn.blocks)
+    private func assistantBody(_ content: PreparedAssistant) -> some View {
+        let sections = content.sections
         let hasContent = sections.contains { !$0.blocks.isEmpty }
+        let totalStepGroups = content.groups.reduce(0) { $0 + ($1.steps.isEmpty ? 0 : 1) }
         return VStack(alignment: .leading, spacing: 10) {
-            ForEach(sections) { section in
-                let split = Self.splitTurnPieces(turnPieces(section.blocks))
-                if !split.steps.isEmpty {
-                    TurnStepsCollapseGroup(
-                        steps: split.steps,
-                        turnId: turn.id,
-                        groupId: "\(turn.id)-steps-\(section.id)",
-                        isLive: false,
-                        latestActionText: Self.latestActionSummary(from: split.steps, isLive: false),
-                        durationMs: sections.count == 1 ? turn.durationMs : nil
-                    )
+            ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                let segments = content.sectionSegments[index]
+                ForEach(Array(segments.enumerated()), id: \.offset) { segIndex, segment in
+                    if !segment.steps.isEmpty {
+                        TurnStepsCollapseGroup(
+                            steps: segment.steps,
+                            turnId: turn.id,
+                            groupId: segments.count == 1
+                                ? "\(turn.id)-steps-\(section.id)"
+                                : "\(turn.id)-steps-\(section.id)-\(segIndex)",
+                            isLive: false,
+                            latestActionText: Self.latestActionSummary(from: segment.steps, isLive: false),
+                            durationMs: totalStepGroups == 1 ? turn.durationMs : nil
+                        )
+                    }
+                    ForEach(segment.finalOutputs) { piece in pieceView(piece) }
                 }
-                ForEach(split.finalOutputs) { piece in pieceView(piece) }
                 if let status = section.status { CompactionDivider(status: status) }
             }
-            let changedFiles = ToolDiffParser.aggregateTurnDiffs(from: turn.blocks)
-            if !changedFiles.isEmpty {
+            let changedFiles = content.changedFiles
+            if !executionPreview && !changedFiles.isEmpty {
                 TurnChangedFilesCard(files: changedFiles)
             }
             if !messageChecks.isEmpty {
@@ -439,8 +497,8 @@ struct TurnView: View {
                     messageActions.onOpenCheckDetail?(check, checkTargetText, previousUserText)
                 }
             }
-            if hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
-                assistantFooterRow(stepsEmpty: Self.splitTurnPieces(turnPieces(turn.blocks)).steps.isEmpty)
+            if !executionPreview && hasContent && (!plain.isEmpty || messageActions.onForkTurn != nil || messageActions.onRewindTurn != nil || turn.usage?.hasCounts == true || turn.model != nil || completedTimeLabel != nil) {
+                assistantFooterRow(showDurationInFooter: totalStepGroups != 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -459,7 +517,7 @@ struct TurnView: View {
         return df.string(from: date)
     }
 
-    private func assistantFooterRow(stepsEmpty: Bool) -> some View {
+    private func assistantFooterRow(showDurationInFooter: Bool) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 if !plain.isEmpty {
@@ -678,7 +736,7 @@ struct TurnView: View {
                     .accessibilityLabel("跳转到上一条用户消息")
                 }
 
-                if stepsEmpty, let dur = turn.durationMs, dur > 0 {
+                if showDurationInFooter, let dur = turn.durationMs, dur > 0 {
                     HStack(spacing: 3) {
                         Image(systemName: "timer")
                             .font(.system(size: 10.5))
@@ -854,6 +912,8 @@ struct TurnView: View {
                 .fixedSize(horizontal: false, vertical: true)
         case .plan(let entries):
             PlanBlock(entries: entries)
+        case .question(let card):
+            AnsweredQuestionCard(card: card)
         case .note(let type):
             Text(type)
                 .font(CodegTheme.caption)
@@ -861,7 +921,10 @@ struct TurnView: View {
         }
     }
 
-    private var plain: String { assistantPlainText(turn.blocks) }
+    private var plain: String {
+        if let prepared, prepared.blocks == turn.blocks { return prepared.plain }
+        return assistantPlainText(turn.blocks)
+    }
 
     private var checkTargetText: String {
         if let c = canonicalCheckText, !c.isEmpty { return c }
@@ -873,12 +936,74 @@ struct TurnView: View {
         return text.isEmpty ? nil : text
     }
 
-    static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
+    /// Splits a compaction section into chronological step-group segments.
+    /// Questions stay at their tool position. Only errors and interrupted tools end a group.
+    nonisolated static func splitTurnSegments(_ pieces: [TurnPiece]) -> [TurnStepSegment] {
+        guard !pieces.isEmpty else { return [TurnStepSegment(steps: [], finalOutputs: [])] }
+
+        var normalized: [TurnPiece] = []
+        normalized.reserveCapacity(pieces.count)
+        for piece in pieces {
+            if case .toolGroup(let tools) = piece.body,
+               tools.count > 1,
+               tools.contains(where: \.isCancelled) {
+                var bucket: [ToolPieceData] = []
+                var partIdx = 0
+                for tool in tools {
+                    bucket.append(tool)
+                    if tool.isCancelled {
+                        normalized.append(TurnPiece(id: "\(piece.id)-seg\(partIdx)", body: .toolGroup(bucket)))
+                        bucket.removeAll(keepingCapacity: true)
+                        partIdx += 1
+                    }
+                }
+                if !bucket.isEmpty {
+                    normalized.append(TurnPiece(id: "\(piece.id)-seg\(partIdx)", body: .toolGroup(bucket)))
+                }
+            } else {
+                normalized.append(piece)
+            }
+        }
+
+        var segments: [TurnStepSegment] = []
+        var current: [TurnPiece] = []
+
+        func flushCurrent() {
+            guard !current.isEmpty else { return }
+            let split = splitTurnPieces(current)
+            segments.append(TurnStepSegment(steps: split.steps, finalOutputs: split.finalOutputs))
+            current.removeAll(keepingCapacity: true)
+        }
+
+        for (index, piece) in normalized.enumerated() {
+            current.append(piece)
+            switch piece.body {
+            case .error:
+                flushCurrent()
+            case .toolGroup(let tools) where tools.last?.isCancelled == true:
+                let nextIsError: Bool
+                if index + 1 < normalized.count, case .error = normalized[index + 1].body {
+                    nextIsError = true
+                } else {
+                    nextIsError = false
+                }
+                if !nextIsError {
+                    flushCurrent()
+                }
+            default:
+                break
+            }
+        }
+        flushCurrent()
+        return segments.isEmpty ? [TurnStepSegment(steps: [], finalOutputs: [])] : segments
+    }
+
+    nonisolated static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
         // Find the last non-step anchor (trailing text/image/error after the last thinking/tool/plan)
         var lastStepIdx = -1
         for (idx, piece) in pieces.enumerated() {
             switch piece.body {
-            case .thinking, .toolGroup, .plan, .note:
+            case .thinking, .toolGroup, .plan, .note, .question:
                 lastStepIdx = idx
             default:
                 break
@@ -887,9 +1012,7 @@ struct TurnView: View {
         guard lastStepIdx >= 0 else {
             return ([], pieces)
         }
-        let steps = Array(pieces[0...lastStepIdx])
-        let finals = lastStepIdx + 1 < pieces.count ? Array(pieces[(lastStepIdx + 1)...]) : []
-        return (steps, finals)
+        return (Array(pieces.prefix(lastStepIdx + 1)), Array(pieces.dropFirst(lastStepIdx + 1)))
     }
 
     static func latestActionSummary(from steps: [TurnPiece], isLive: Bool) -> String {
@@ -912,6 +1035,8 @@ struct TurnView: View {
                     return "更新了计划 · \(first.content) (\(done)/\(entries.count))"
                 }
                 return "更新了计划 (\(done)/\(entries.count))"
+            case .question(let card):
+                return "提问 · " + CodegPlainText.cleanSummary(card.answer ?? card.prompt, maxChars: 60)
             case .text(let text):
                 let cleaned = CodegPlainText.cleanSummary(text, maxChars: 60)
                 if !cleaned.isEmpty { return cleaned }
@@ -956,6 +1081,7 @@ struct ChatScrollActions {
     var beginExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String) -> Void = { _, _, _ in }
     var endExpansion: (_ turnId: String, _ groupId: String, _ headerScrollId: String, _ fromSideRail: Bool) -> Void = { _, _, _, _ in }
     var registerCapsule: (_ groupId: String, _ view: UIView) -> Void = { _, _ in }
+    var registerTurnAnchor: (_ turnId: String, _ view: UIView) -> Void = { _, _ in }
 }
 
 private struct CapsuleViewReporter: UIViewRepresentable {
@@ -972,6 +1098,20 @@ private struct CapsuleViewReporter: UIViewRepresentable {
     }
 }
 
+struct TurnAnchorReporter: UIViewRepresentable {
+    let turnId: String
+    let register: (_ turnId: String, _ view: UIView) -> Void
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        register(turnId, uiView)
+    }
+}
+
 private struct ChatScrollActionsKey: EnvironmentKey {
     static let defaultValue = ChatScrollActions()
 }
@@ -983,27 +1123,10 @@ extension EnvironmentValues {
     }
 }
 
-private struct StepCollapseRailButtonStyle: ButtonStyle {
-    let accentColor: Color
-    let reduceMotion: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .overlay(alignment: .center) {
-                Capsule()
-                    .fill(accentColor)
-                    .frame(width: configuration.isPressed ? 6 : 2)
-                    .frame(maxHeight: .infinity)
-                    .opacity(configuration.isPressed ? 0.55 : 0.2)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
-            }
-            .contentShape(Rectangle())
-    }
-}
-
 /// Collapsible turn-steps summary matching Codeg Web/Desktop:
 /// Collapsed by default into a compact pill ("进行中 N 步 >" / "已完成 N 步 · 42秒 >") with trailing-fade latest action preview.
 struct TurnStepsCollapseGroup: View {
+    @Environment(\.executionPreview) private var executionPreview
     static func headerScrollId(for groupId: String) -> String {
         "steps-header-\(groupId)"
     }
@@ -1017,7 +1140,15 @@ struct TurnStepsCollapseGroup: View {
     let isLive: Bool
     let latestActionText: String
     var durationMs: Int? = nil
-    @State private var expanded = false
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains(groupId) ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set(groupId, expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
 
     private var resolvedTurnId: String {
         turnId ?? groupId
@@ -1036,16 +1167,14 @@ struct TurnStepsCollapseGroup: View {
         }
     }
 
-    private var hasCancelledOnly: Bool {
+    private var hasInterruptedTail: Bool {
         guard !isLive else { return false }
-        var sawTool = false
-        for piece in steps {
-            if case .toolGroup(let tools) = piece.body {
-                sawTool = true
-                if !tools.allSatisfy(\.isCancelled) { return false }
+        for piece in steps.reversed() {
+            if case .toolGroup(let tools) = piece.body, let last = tools.last {
+                return last.isCancelled
             }
         }
-        return sawTool
+        return false
     }
 
     private var hasError: Bool {
@@ -1059,7 +1188,7 @@ struct TurnStepsCollapseGroup: View {
 
     private var pillLabel: String {
         if isLive { return "进行中 \(stepCount) 步" }
-        let base = hasCancelledOnly ? "已停止 \(stepCount) 步" : "已完成 \(stepCount) 步"
+        let base = hasInterruptedTail ? "已停止 \(stepCount) 步" : "已完成 \(stepCount) 步"
         if let dur = durationMs, dur >= 1000 {
             return "\(base) · \(CodegDurationFormatter.format(ms: dur))"
         }
@@ -1067,15 +1196,31 @@ struct TurnStepsCollapseGroup: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            collapsedRow
-                .id(headerScrollId)
-                .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
-            if expanded {
-                expandedSteps
+        if executionPreview {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(steps) { piece in
+                    if case .toolGroup(let tools) = piece.body {
+                        ForEach(tools) { tool in ActivityToolRow(tool: tool) }
+                    } else { stepPieceView(piece) }
+                }
             }
+            .padding(.leading, 28)
+            .background(alignment: .leading) { Rectangle().fill(palette.border).frame(width: 1).padding(.leading, 10) }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                collapsedRow
+                    .id(headerScrollId)
+                    .background(CapsuleViewReporter(groupId: groupId, actions: scrollActions))
+                if expanded {
+                    expandedSteps
+                } else {
+                    ForEach(steps.filter { if case .question = $0.body { return true }; return false }) { piece in
+                        stepPieceView(piece)
+                    }
+                }
+            }
+            .animation(nil, value: expanded)
         }
-        .animation(nil, value: expanded)
     }
 
     private var collapsedRow: some View {
@@ -1093,7 +1238,7 @@ struct TurnStepsCollapseGroup: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 10.5))
                             .foregroundStyle(palette.destructive)
-                    } else if hasCancelledOnly {
+                    } else if hasInterruptedTail {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.textTertiary)
@@ -1146,15 +1291,18 @@ struct TurnStepsCollapseGroup: View {
                     Spacer(minLength: 0)
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(CodegButtonStyle())
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "已展开" : "已收起")
     }
 
+    @ViewBuilder
     private var expandedSteps: some View {
         LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(steps) { piece in
-                stepPieceView(piece)
+            ForEach(Array(steps.enumerated()), id: \.element.id) { index, piece in
+                stepPieceView(piece, isLast: index == steps.count - 1)
             }
         }
         .padding(.leading, 30)
@@ -1162,20 +1310,22 @@ struct TurnStepsCollapseGroup: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
         .overlay(alignment: .leading) {
-            Button {
-                collapse(fromSideRail: true)
-            } label: {
-                Color.clear
-                    .frame(width: 26)
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(StepCollapseRailButtonStyle(
-                accentColor: isLive ? palette.accent : palette.textSecondary,
-                reduceMotion: reduceMotion
-            ))
-            .accessibilityLabel("轻点收起步骤")
+            // Keep the tap target inside the 30 pt gutter and leave pans to the transcript.
+            Capsule().fill(palette.border).frame(width: 2)
+                .frame(width: 20)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { collapse(fromSideRail: true) }
+                .accessibilityLabel("轻点竖线收起步骤")
+                .accessibilityAddTraits(.isButton)
+                .padding(.leading, 3)
         }
+        Button { collapse(fromSideRail: true) } label: {
+            Label("收起步骤", systemImage: "chevron.up").font(CodegTheme.caption)
+                .foregroundStyle(palette.textSecondary).padding(.horizontal, 12)
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func toggleExpanded() {
@@ -1201,20 +1351,22 @@ struct TurnStepsCollapseGroup: View {
     }
 
     @ViewBuilder
-    private func stepPieceView(_ piece: TurnPiece) -> some View {
-        stepPieceContent(piece)
+    private func stepPieceView(_ piece: TurnPiece, isLast: Bool = false) -> some View {
+        stepPieceContent(piece, isStreamingStep: isLive && isLast)
             .padding(.vertical, stepVerticalPadding(for: piece))
     }
 
     @ViewBuilder
-    private func stepPieceContent(_ piece: TurnPiece) -> some View {
+    private func stepPieceContent(_ piece: TurnPiece, isStreamingStep: Bool) -> some View {
         switch piece.body {
         case .text(let text):
-            MarkdownText(text, isStreaming: isLive)
+            MarkdownText(text, isStreaming: isStreamingStep)
         case .thinking(let text):
-            ThinkingBlock(text: text, isStreaming: isLive)
+            ThinkingBlock(text: text, isStreaming: isStreamingStep, disclosureID: "thinking-\(groupId)-\(piece.id)")
+                .equatable()
         case .toolGroup(let tools):
             ActivityToolsSegmentView(tools: tools)
+                .equatable()
         case .image(let data, let mime, let uri):
             BlockImage(data: data, mimeType: mime, uri: uri)
         case .imageGroup(let items):
@@ -1225,6 +1377,8 @@ struct TurnStepsCollapseGroup: View {
                 .foregroundStyle(palette.destructive)
         case .plan(let entries):
             PlanBlock(entries: entries)
+        case .question(let card):
+            AnsweredQuestionCard(card: card)
         case .note(let type):
             Text(type)
                 .font(CodegTheme.caption)
@@ -1261,15 +1415,30 @@ struct LiveTurnSegment: Identifiable {
     }
 }
 
+// Keep user choices across lazy row eviction and regrouping within this live turn.
+@Observable final class LiveDisclosures {
+    private(set) var open = Set<String>()
+    func set(_ id: String, expanded: Bool) {
+        if expanded { open.insert(id) } else { open.remove(id) }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var liveDisclosures: LiveDisclosures? = nil
+}
+
 struct LiveTurnView: View {
+    @State private var disclosures = LiveDisclosures()
     static let outerAnchorId = "chat-live-turn"
 
     @ObservedObject var live: LiveBlocksStore
     let isPrompting: Bool
+    var press: TranscriptPress? = nil
 
     var body: some View {
+        let displayed = press?.frozen ?? live.blocks
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(LiveTurnSegment.split(live.blocks)) { segment in
+            ForEach(LiveTurnSegment.split(ToolPlanParser.projecting(displayed))) { segment in
                 let active = segment.feedback == nil && segment.compactionStatus == nil
                 if !segment.blocks.isEmpty || active {
                     LiveAssistantSegment(
@@ -1278,12 +1447,14 @@ struct LiveTurnView: View {
                         turnId: Self.outerAnchorId,
                         groupId: "live-\(segment.id)"
                     )
+                    .equatable()
                     .id("live-segment-\(segment.id)")
                 }
                 if let item = segment.feedback { SteeringBubble(item: item).id("steering-\(item.id)") }
                 if let status = segment.compactionStatus { CompactionDivider(status: status) }
             }
         }
+        .environment(\.liveDisclosures, disclosures)
     }
 }
 
@@ -1315,7 +1486,7 @@ private struct SteeringBubble: View {
     }
 }
 
-private struct LiveAssistantSegment: View {
+private struct LiveAssistantSegment: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let blocks: [LiveBlock]
     let isPrompting: Bool
@@ -1337,6 +1508,8 @@ private struct LiveAssistantSegment: View {
             }
             ForEach(split.finalOutputs) { item in
                 switch item.body {
+                case .question(let card):
+                    AnsweredQuestionCard(card: card)
                 case .text(let text):
                     MarkdownText(text, isStreaming: isPrompting)
                 case .thinking(let text):
@@ -1362,13 +1535,17 @@ private struct LiveAssistantSegment: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isPrompting == rhs.isPrompting && lhs.turnId == rhs.turnId && lhs.groupId == rhs.groupId && lhs.blocks == rhs.blocks
+    }
+
     private var groupedLiveItems: [TurnPiece] {
         var result: [TurnPiece] = []
         var pending: [ToolPieceData] = []
 
-        func flush(_ idx: Int) {
+        func flush() {
             guard !pending.isEmpty else { return }
-            result.append(TurnPiece(id: "live-tools-\(idx)-\(pending[0].id)", body: .toolGroup(pending)))
+            result.append(TurnPiece(id: "live-tools-\(pending[0].id)", body: .toolGroup(pending)))
             pending.removeAll()
         }
 
@@ -1377,9 +1554,9 @@ private struct LiveAssistantSegment: View {
             case .steering:
                 break
             case .toolCall(let info):
-                if let planEntries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput) {
-                    flush(index)
-                    result.append(TurnPiece(id: "live-plan-\(info.id)", body: .plan(planEntries)))
+                if let card = QuestionPresentation.parse(name: info.title, input: info.rawInput, output: info.rawOutput, content: info.content) {
+                    flush()
+                    result.append(TurnPiece(id: "question-\(info.id)", body: .question(card)))
                 } else {
                     pending.append(ToolPieceData(
                         id: info.id,
@@ -1394,22 +1571,27 @@ private struct LiveAssistantSegment: View {
                     ))
                 }
             case .text(let text):
-                flush(index)
+                flush()
                 result.append(TurnPiece(id: block.id, body: .text(text)))
             case .thinking(let text):
-                flush(index)
-                result.append(TurnPiece(id: block.id, body: .thinking(text)))
+                flush()
+                result.append(TurnPiece(id: "live-thinking-\(index)", body: .thinking(text)))
             case .plan(let entries):
-                flush(index)
+                flush()
                 result.append(TurnPiece(id: block.id, body: .plan(entries)))
             }
         }
-        flush(blocks.count)
+        flush()
         return result
     }
 }
 
 struct UserBubbleCollapseLayout: Equatable {
+    static func preview(_ text: String) -> String? {
+        let prefix = text.prefix(1024)
+        return prefix.endIndex < text.endIndex ? String(prefix) : nil
+    }
+
     static let defaultCollapsedMaxHeight: CGFloat = 176
     static let overflowTolerance: CGFloat = 12
     static let fadeHeight: CGFloat = 46
@@ -1475,7 +1657,7 @@ struct UserBubble: View {
     }
 
     private var isOverflowing: Bool {
-        isCollapsible && collapseLayout.shouldCollapse
+        isCollapsible && (collapseLayout.shouldCollapse || UserBubbleCollapseLayout.preview(text) != nil)
     }
 
     private var isCollapsed: Bool {
@@ -1502,7 +1684,7 @@ struct UserBubble: View {
             Spacer(minLength: 48)
             VStack(alignment: .leading, spacing: 0) {
                 MentionInlineText(
-                    text: text,
+                    text: isCollapsed ? (UserBubbleCollapseLayout.preview(text) ?? text) : text,
                     fontSize: 15.5,
                     textColor: palette.userBubbleText,
                     isDark: palette.appearance != .paper,
@@ -1672,11 +1854,27 @@ struct TurnSpeakButton: View {
     }
 }
 
-struct ThinkingBlock: View {
+struct ThinkingBlock: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let text: String
     var isStreaming: Bool = false
-    @State private var expanded = false
+    var disclosureID: String? = nil
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get {
+            guard let disclosures, let disclosureID else { return localExpanded }
+            return disclosures.open.contains(disclosureID)
+        }
+        nonmutating set {
+            if let disclosures, let disclosureID { disclosures.set(disclosureID, expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.isStreaming == rhs.isStreaming && lhs.disclosureID == rhs.disclosureID
+    }
 
     private var previewLine: String {
         CodegPlainText.cleanSummary(text, maxChars: 72)
@@ -1741,17 +1939,21 @@ struct ThinkingBlock: View {
 /// Web-parity activity timeline segment: mirrors `groupActivitySteps` (`src/lib/activity/group.ts`).
 /// Consecutive explore calls (≥ 2) fold into `查看 N 个文件`; consecutive commands (≥ 2) fold into `运行了 N 条命令`;
 /// every edit, write, single read/search/command, and MCP/other tool stands on its own detailed row.
-struct ActivityToolsSegmentView: View {
+struct ActivityToolsSegmentView: View, Equatable {
     let tools: [ToolPieceData]
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tools == rhs.tools
+    }
+
     private enum Segment: Identifiable {
-        case single(ToolPieceData)
+        case single(ToolPieceData, ToolStepDescriptor)
         case exploreGroup(id: String, tools: [ToolPieceData])
         case commandGroup(id: String, tools: [ToolPieceData])
 
         var id: String {
             switch self {
-            case .single(let t): return t.id
+            case .single(let t, _): return t.id
             case .exploreGroup(let id, _): return id
             case .commandGroup(let id, _): return id
             }
@@ -1762,38 +1964,39 @@ struct ActivityToolsSegmentView: View {
         var out: [Segment] = []
         enum RunKind { case explore, command }
         var currentKind: RunKind?
-        var run: [ToolPieceData] = []
+        var run: [(ToolPieceData, ToolStepDescriptor)] = []
 
         func flush() {
             guard let rk = currentKind, !run.isEmpty else { return }
             if run.count >= 2 {
+                let items = run.map(\.0)
                 switch rk {
                 case .explore:
-                    out.append(.exploreGroup(id: "explore-\(run[0].id)", tools: run))
+                    out.append(.exploreGroup(id: "explore-\(items[0].id)", tools: items))
                 case .command:
-                    out.append(.commandGroup(id: "cmd-\(run[0].id)", tools: run))
+                    out.append(.commandGroup(id: "cmd-\(items[0].id)", tools: items))
                 }
             } else {
-                for item in run { out.append(.single(item)) }
+                for (item, desc) in run { out.append(.single(item, desc)) }
             }
             currentKind = nil
             run.removeAll()
         }
 
         for tool in tools {
-            let kind = ToolStepClassifier.describe(tool).kind
-            let family: RunKind? = kind.isExplore ? .explore : (kind.isCommand ? .command : nil)
+            let desc = ToolStepClassifier.describe(tool)
+            let family: RunKind? = desc.kind.isExplore ? .explore : (desc.kind.isCommand ? .command : nil)
             if let family {
                 if currentKind == family {
-                    run.append(tool)
+                    run.append((tool, desc))
                 } else {
                     flush()
                     currentKind = family
-                    run = [tool]
+                    run = [(tool, desc)]
                 }
             } else {
                 flush()
-                out.append(.single(tool))
+                out.append(.single(tool, desc))
             }
         }
         flush()
@@ -1801,15 +2004,18 @@ struct ActivityToolsSegmentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(segments) { seg in
                 switch seg {
-                case .single(let tool):
-                    ActivityToolRow(tool: tool)
+                case .single(let tool, let desc):
+                    ActivityToolRow(tool: tool, precomputedDescriptor: desc)
+                        .equatable()
                 case .exploreGroup(_, let items):
                     ActivityToolGroupRow(groupKind: .explore, tools: items)
+                        .equatable()
                 case .commandGroup(_, let items):
                     ActivityToolGroupRow(groupKind: .command, tools: items)
+                        .equatable()
                 }
             }
         }
@@ -2031,7 +2237,7 @@ struct ToolGroupCard: View {
                                 Text("输入")
                                     .font(CodegTheme.micro.weight(.semibold))
                                     .foregroundStyle(palette.textTertiary)
-                                Text(input)
+                                BoundedToolText(source: input)
                                     .font(CodegTheme.code)
                                     .foregroundStyle(palette.textSecondary)
                                     .textSelection(.enabled)
@@ -2041,7 +2247,7 @@ struct ToolGroupCard: View {
                                 Text("输出")
                                     .font(CodegTheme.micro.weight(.semibold))
                                     .foregroundStyle(palette.textTertiary)
-                                Text(output)
+                                BoundedToolText(source: output)
                                     .font(CodegTheme.code)
                                     .foregroundStyle(tool.isError ? palette.destructive : palette.text)
                                     .textSelection(.enabled)
@@ -2154,94 +2360,90 @@ struct PlanBlock: View {
     }
 }
 
+extension View {
+    func chatPhotoCover(_ gallery: Binding<ImageGalleryPayload?>) -> some View {
+        photoOverlay(item: gallery) { payload in
+            Group {
+                if payload.images.count == 1, let only = payload.images.first {
+                    ImageAttachmentLightbox(image: only, title: payload.titles.first ?? "图片",
+                                            onClose: { gallery.wrappedValue = nil })
+                } else {
+                    ImageGalleryLightbox(images: payload.images, titles: payload.titles, initialIndex: payload.initialIndex,
+                                         onClose: { gallery.wrappedValue = nil })
+                }
+            }
+            .environment(\.photoOrigin, payload.origin)
+        }
+    }
+}
+
+private struct GalleryButton<Label: View>: View {
+    @Environment(\.messageActions) private var actions
+    let items: [ImagePieceData]
+    var fittedSize: CGSize?
+    @State private var origin = PhotoOrigin()
+    @ViewBuilder let label: () -> Label
+    @State private var loading = false
+    @State private var gallery: ImageGalleryPayload?
+
+    var body: some View {
+        Button { loading = true } label: {
+            label().contentShape(RoundedRectangle(cornerRadius: items.count > 1 ? 16 : 14))
+        }
+            .photoSource(origin, radius: items.count > 1 ? 16 : 14, fit: fittedSize, stack: items.count > 1)
+            .buttonStyle(.plain)
+            .disabled(loading)
+            .overlay { if loading { ProgressView() } }
+            .task(id: loading) {
+                guard loading else { return }
+                let payload = await ChatImages.shared.originals(items)
+                guard !Task.isCancelled else { return }
+                loading = false
+                guard var payload else { return }
+                payload.origin = origin.capture()
+                PhotoOrigin.present {
+                    if let open = actions.onOpenImages { open(payload) }
+                    else { gallery = payload }
+                }
+            }
+            .onDisappear { loading = false }
+            .chatPhotoCover($gallery)
+    }
+}
+
 struct BlockImage: View {
     @Environment(\.codegPalette) private var palette
-    @Environment(\.messageActions) private var messageActions
-    let data: String?
-    let rawData: Data?
-    let mimeType: String?
-    let uri: String?
-    @State private var showFullscreen = false
-
-    private static let decodedCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 48
-        cache.totalCostLimit = 40 * 1024 * 1024
-        return cache
-    }()
+    private let item: ImagePieceData
+    @State private var preview: UIImage?
 
     init(data: String? = nil, rawData: Data? = nil, mimeType: String?, uri: String? = nil) {
-        self.data = data
-        self.rawData = rawData
-        self.mimeType = mimeType
-        self.uri = uri
-    }
-
-    static func decodeCachedImage(data: String?, rawData: Data?) -> UIImage? {
-        if let rawData {
-            let key = "raw-\(rawData.count)-\(rawData.prefix(32).base64EncodedString())" as NSString
-            if let cached = decodedCache.object(forKey: key) { return cached }
-            if let image = UIImage(data: rawData) {
-                decodedCache.setObject(image, forKey: key)
-                return image
-            }
-        }
-        if let raw = data, !raw.isEmpty {
-            let key = "b64-\(raw.count)-\(raw.prefix(48))" as NSString
-            if let cached = decodedCache.object(forKey: key) { return cached }
-            if let bytes = Data(base64Encoded: raw), let image = UIImage(data: bytes) {
-                decodedCache.setObject(image, forKey: key)
-                return image
-            }
-        }
-        return nil
-    }
-
-    private var resolvedImage: UIImage? {
-        Self.decodeCachedImage(data: data, rawData: rawData)
+        item = ImagePieceData(id: "single", data: data, rawData: rawData, mimeType: mimeType, uri: uri)
     }
 
     var body: some View {
-        if let image = resolvedImage {
-            Button {
-                if let openImages = messageActions.onOpenImages {
-                    openImages(ImageGalleryPayload(images: [image], titles: [caption], initialIndex: 0))
-                } else {
-                    showFullscreen = true
+        Group {
+            if let preview {
+                GalleryButton(items: [item], fittedSize: preview.size) {
+                    Image(uiImage: preview)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 260, maxHeight: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.borderStrong, lineWidth: 0.5))
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 260, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(palette.borderStrong, lineWidth: 0.5)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                Label(item.caption, systemImage: "photo")
+                    .font(CodegTheme.secondary)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
             }
-            .buttonStyle(.plain)
-            .fullScreenCover(isPresented: $showFullscreen) {
-                ImageAttachmentLightbox(
-                    image: image,
-                    title: caption,
-                    onEditImage: nil,
-                    onClose: { showFullscreen = false }
-                )
-            }
-        } else {
-            Label(caption, systemImage: "photo")
-                .font(CodegTheme.secondary)
-                .foregroundStyle(palette.textSecondary)
-                .lineLimit(2)
         }
-    }
-
-    private var caption: String {
-        if let mimeType, !mimeType.isEmpty { return mimeType }
-        if let uri, !uri.isEmpty { return uri }
-        return "图片"
+        .task(id: item) {
+            let result = await ChatImages.shared.thumbnail(item)
+            if !Task.isCancelled { preview = result }
+        }
     }
 }
 
@@ -2308,46 +2510,24 @@ struct PhotoStackCardMetrics: Equatable {
 /// swipeable gallery where each photo supports pinch-to-zoom and direct thumbnail selection.
 struct PhotoStackView: View {
     @Environment(\.codegPalette) private var palette
-    @Environment(\.messageActions) private var messageActions
     let items: [ImagePieceData]
     var alignment: HorizontalAlignment = .trailing
-
-    @State private var showGallery = false
-
-    private var decodedPhotos: [(item: ImagePieceData, image: UIImage)] {
-        items.compactMap { item in
-            guard let img = BlockImage.decodeCachedImage(data: item.data, rawData: item.rawData) else { return nil }
-            return (item, img)
-        }
-    }
+    @State private var previews: [UIImage] = []
 
     var body: some View {
-        let photos = decodedPhotos
-        if photos.isEmpty {
-            Label("\(items.count) 张图片", systemImage: "photo.on.rectangle.angled")
-                .font(CodegTheme.secondary)
-                .foregroundStyle(palette.textSecondary)
-        } else if photos.count == 1, let only = photos.first {
-            BlockImage(data: only.item.data, rawData: only.item.rawData, mimeType: only.item.mimeType, uri: only.item.uri)
-        } else {
-            let previewSlice = Array(photos.prefix(PhotoStackCardMetrics.maxVisibleCards))
-            let deckSize = PhotoStackCardMetrics.containerSize(visibleCount: previewSlice.count)
-            Button {
-                if let openImages = messageActions.onOpenImages {
-                    openImages(ImageGalleryPayload(
-                        images: photos.map(\.image),
-                        titles: photos.map(\.item.caption),
-                        initialIndex: 0
-                    ))
-                } else {
-                    showGallery = true
-                }
-            } label: {
+        let deckSize = PhotoStackCardMetrics.containerSize(visibleCount: items.count)
+        GalleryButton(items: items) {
+            if previews.isEmpty {
+                Label("\(items.count) 张图片", systemImage: "photo.on.rectangle.angled")
+                    .font(CodegTheme.secondary)
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: deckSize.width, height: deckSize.height)
+            } else {
                 ZStack(alignment: .leading) {
-                    ForEach(Array(previewSlice.enumerated().reversed()), id: \.element.item.id) { idx, entry in
+                    ForEach(Array(previews.enumerated().reversed()), id: \.offset) { idx, entry in
                         let card = PhotoStackCardMetrics.metrics(for: idx)
 
-                        Image(uiImage: entry.image)
+                        Image(uiImage: entry)
                             .resizable()
                             .scaledToFill()
                             .frame(width: PhotoStackCardMetrics.cardWidth, height: PhotoStackCardMetrics.cardHeight)
@@ -2367,7 +2547,7 @@ struct PhotoStackView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("\(photos.count) 张")
+                        Text("\(items.count) 张")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -2385,15 +2565,15 @@ struct PhotoStackView: View {
                 .frame(width: deckSize.width, height: deckSize.height, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
-            .fullScreenCover(isPresented: $showGallery) {
-                ImageGalleryLightbox(
-                    images: photos.map(\.image),
-                    titles: photos.map(\.item.caption),
-                    onClose: { showGallery = false }
-                )
+        }
+        .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
+        .task(id: items) {
+            var images: [UIImage] = []
+            for item in ChatImages.previewItems(items) {
+                if let image = await ChatImages.shared.thumbnail(item) { images.append(image) }
+                guard !Task.isCancelled else { return }
             }
+            previews = images
         }
     }
 }
@@ -2403,7 +2583,9 @@ struct ImageGalleryLightbox: View {
     let images: [UIImage]
     let titles: [String]
     let initialIndex: Int
+    var onPage: ((Int) -> Void)?
     var onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)?
+    var onDeleteImageAt: ((Int) -> Void)?
     var onClose: () -> Void
 
     @State private var currentIndex: Int
@@ -2414,139 +2596,149 @@ struct ImageGalleryLightbox: View {
         images: [UIImage],
         titles: [String],
         initialIndex: Int = 0,
+        onPage: ((Int) -> Void)? = nil,
         onEditImageAt: ((_ index: Int, _ editedImage: UIImage) -> Void)? = nil,
+        onDeleteImageAt: ((Int) -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.images = images
         self.titles = titles
         let clamped = images.isEmpty ? 0 : max(0, min(initialIndex, images.count - 1))
         self.initialIndex = clamped
+        self.onPage = onPage
         self.onEditImageAt = onEditImageAt
+        self.onDeleteImageAt = onDeleteImageAt
         self.onClose = onClose
         self._currentIndex = State(initialValue: clamped)
         self._activeImages = State(initialValue: images)
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            TabView(selection: $currentIndex) {
-                ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, image in
-                    ZoomableImageScrollView(image: image)
-                        .ignoresSafeArea()
-                        .tag(idx)
-                }
+        if activeImages.indices.contains(currentIndex) {
+            PhotoBrowserView(images: activeImages, currentIndex: $currentIndex, onClose: onClose) { close in
+                galleryTopBar(close: close)
+            } bottomChrome: { _ in
+                galleryBottomStrip
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
-
-            VStack {
-                HStack(spacing: 12) {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(.white.opacity(0.16), in: Circle())
-                    }
-
-                    Spacer()
-
-                    if activeImages.count > 1 {
-                        Text("\(min(currentIndex + 1, activeImages.count)) / \(activeImages.count)")
-                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.white.opacity(0.14), in: Capsule())
-                    } else if let title = titles.first, !title.isEmpty {
-                        Text(title)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
-                        Button {
-                            showEditor = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "pencil.tip.crop.circle")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("编辑")
-                                    .font(.system(size: 13.5, weight: .semibold))
+            .onChange(of: currentIndex) { _, index in onPage?(index) }
+            .fullScreenCover(isPresented: $showEditor) {
+                if activeImages.indices.contains(currentIndex) {
+                    let targetIdx = currentIndex
+                    ImageAnnotationEditorSheet(
+                        sourceImage: activeImages[targetIdx],
+                        onSave: { edited in
+                            if activeImages.indices.contains(targetIdx) {
+                                activeImages[targetIdx] = edited
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(.white.opacity(0.18), in: Capsule())
+                            showEditor = false
+                            onEditImageAt?(targetIdx, edited)
+                        },
+                        onCancel: {
+                            showEditor = false
                         }
-                    } else {
-                        Color.clear.frame(width: 38, height: 38)
-                    }
+                    )
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-
-                Spacer()
-
-                if activeImages.count > 1 {
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, img in
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            currentIndex = idx
-                                        }
-                                    } label: {
-                                        Image(uiImage: img)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 48, height: 48)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.25), lineWidth: idx == currentIndex ? 2 : 0.7)
-                                            )
-                                            .opacity(idx == currentIndex ? 1.0 : 0.58)
-                                    }
-                                    .id(idx)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        }
-                        .background(.black.opacity(0.52))
-                        .onChange(of: currentIndex) { _, next in
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(next, anchor: .center)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .fullScreenCover(isPresented: $showEditor) {
-            if activeImages.indices.contains(currentIndex) {
-                let targetIdx = currentIndex
-                ImageAnnotationEditorSheet(
-                    sourceImage: activeImages[targetIdx],
-                    onSave: { edited in
-                        if activeImages.indices.contains(targetIdx) {
-                            activeImages[targetIdx] = edited
-                        }
-                        showEditor = false
-                        onEditImageAt?(targetIdx, edited)
-                    },
-                    onCancel: {
-                        showEditor = false
-                    }
-                )
             }
         }
     }
+
+    private func galleryTopBar(close: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.16), in: Circle())
+            }
+
+            Spacer()
+
+            if activeImages.count > 1 {
+                Text("\(min(currentIndex + 1, activeImages.count)) / \(activeImages.count)")
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.white.opacity(0.14), in: Capsule())
+            } else if let title = titles.first, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if let onDeleteImageAt, activeImages.indices.contains(currentIndex) {
+                Button { onDeleteImageAt(currentIndex) } label: {
+                    Image(systemName: "trash").font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.white).frame(width: 40, height: 40)
+                        .background(.white.opacity(0.16), in: Circle())
+                }
+                .accessibilityLabel("移除当前图片")
+                .accessibilityIdentifier("draft.deletePhoto")
+            }
+            if onEditImageAt != nil, activeImages.indices.contains(currentIndex) {
+                Button {
+                    showEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil.tip.crop.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("编辑")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(.white.opacity(0.18), in: Capsule())
+                }
+            } else {
+                Color.clear.frame(width: 38, height: 38)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var galleryBottomStrip: some View {
+        if activeImages.count > 1 {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(activeImages.enumerated()), id: \.offset) { idx, img in
+                            Button {
+                                currentIndex = idx
+                            } label: {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(idx == currentIndex ? Color.white : Color.white.opacity(0.25), lineWidth: idx == currentIndex ? 2 : 0.7)
+                                    )
+                                    .opacity(idx == currentIndex ? 1.0 : 0.58)
+                            }
+                            .id(idx)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .background(.black.opacity(0.52))
+                .onChange(of: currentIndex) { _, next in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(next, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
 }

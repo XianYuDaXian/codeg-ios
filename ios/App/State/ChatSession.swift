@@ -2,7 +2,44 @@ import Combine
 import Foundation
 
 final class LiveBlocksStore: ObservableObject {
-    @Published var blocks: [LiveBlock] = []
+    @Published var blocks: [LiveBlock] = [] {
+        didSet { updateEditedFileCount() }
+    }
+    private(set) var editedFileCount: Int = 0
+    private var editPathCache: [String: (length: Int, path: String?)] = [:]
+
+    private func updateEditedFileCount() {
+        if blocks.isEmpty {
+            editPathCache.removeAll(keepingCapacity: true)
+            editedFileCount = 0
+            return
+        }
+        var paths = Set<String>()
+        for block in blocks {
+            guard case .toolCall(let info) = block.kind else { continue }
+            let lower = info.title.lowercased()
+            guard lower.contains("edit") || lower.contains("write") || lower.contains("patch") else { continue }
+            guard let raw = info.rawInput else { continue }
+            let len = raw.utf8.count
+            if let cached = editPathCache[info.id], cached.length == len {
+                if let p = cached.path { paths.insert(p) }
+                continue
+            }
+            var found: String? = nil
+            if let data = raw.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for key in ["Path", "path", "file_path", "filePath", "TargetFile"] {
+                    if let p = dict[key] as? String, !p.isEmpty {
+                        found = p
+                        break
+                    }
+                }
+            }
+            editPathCache[info.id] = (len, found)
+            if let found { paths.insert(found) }
+        }
+        editedFileCount = paths.count
+    }
 }
 
 struct PendingUserImage: Identifiable, Equatable {
@@ -112,6 +149,7 @@ struct ActivitySignal {
     var summaryText: String
     var pendingActionTitle: String?
     var pendingRequestId: String?
+    var detail: IslandDetail? = nil
     var pendingAllowOptionId: String?
     var pendingDenyOptionId: String?
     var connectionId: String?
@@ -123,6 +161,28 @@ struct ActivitySignal {
     var commandDescription: String? = nil
 }
 
+/// 切换智能体遇到后台运行任务时待用户确认的上下文。
+struct PendingBusySwitch: Identifiable, Equatable {
+    let targetAgent: String
+    let targetInstance: String
+    let targetModel: String?
+    let targetStart: SwitchStart
+    let tasks: [String]
+    let retrySend: Bool
+
+    var id: String {
+        "\(targetInstance)|\(retrySend)|\(tasks.joined(separator: ","))"
+    }
+}
+
+/// 切换目标智能体需要用户确认权限模式时的提示状态。
+struct PendingModeNotice: Equatable {
+    let targetAgent: String
+    let targetInstance: String
+    let mode: String?
+    let message: String
+}
+
 /// One agent conversation: history, live stream, config options, Keysmith toggles, and pending cards.
 @MainActor
 final class ChatSession: ObservableObject {
@@ -130,24 +190,77 @@ final class ChatSession: ObservableObject {
         case idle, connecting, connected, failed(String), closed
     }
 
-    let agentType: String
-    let agentDisplayName: String
-    @Published private(set) var conversationId: Int?
-    @Published private(set) var contextUsage = ChatContextUsage()
-    private(set) var folderId: Int?
+    @Published private(set) var agentType: String
+    @Published private(set) var agentDisplayName: String
+    @Published private(set) var agentInstance: String?
+    @Published private(set) var conversationId: Int? {
+        didSet {
+            if oldValue == nil, conversationId != nil, !draftClosedBtw.isEmpty {
+                rememberClosedBtw(draftClosedBtw)
+                draftClosedBtw.removeAll()
+            }
+        }
+    }
+    /// Live usage updates live in their own store so non-Grok `usage_update` events
+    /// only redraw `ChatContextUsageBar` without invalidating `ChatContent`.
+    let usageStore = ChatContextUsageStore()
+    private(set) var contextUsage: ChatContextUsage {
+        get { usageStore.value }
+        set { if usageStore.value != newValue { usageStore.value = newValue } }
+    }
+    @Published private(set) var folderId: Int?
     private(set) var folderName: String?
-    private(set) var folderPath: String?
-    private(set) var title: String?
+    @Published private(set) var folderPath: String?
+    @Published private(set) var title: String?
+    private(set) var parentConversationId: Int?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isLoadingHistory: Bool = false
-    @Published private(set) var turns: [MessageTurn] = []
+    private(set) var transcriptRevision = 0
+    @Published private(set) var turns: [MessageTurn] = [] {
+        didSet { transcriptRevision += 1 }
+    }
+    private var cachedDisplayKey: (revision: Int, prefixCount: Int) = (-1, -1)
+    private var cachedDisplayTurns: [DisplayTurn] = []
+    private var cachedDisplayIdByRawId: [String: String] = [:]
+
+    func displayHistoryTurns(prefixCount: Int? = nil) -> [DisplayTurn] {
+        let count = min(prefixCount ?? historyPrefixCount(turns, inFlight: inFlightUserTurnId), turns.count)
+        if cachedDisplayKey.revision == transcriptRevision && cachedDisplayKey.prefixCount == count {
+            return cachedDisplayTurns
+        }
+        let grouped = TurnDisplayGrouper.group(turns.prefix(count))
+        var map: [String: String] = [:]
+        map.reserveCapacity(count)
+        for item in grouped {
+            for rawId in item.memberIds {
+                map[rawId] = item.id
+            }
+        }
+        cachedDisplayKey = (transcriptRevision, count)
+        cachedDisplayTurns = grouped
+        cachedDisplayIdByRawId = map
+        return grouped
+    }
+
+    func displayTurnId(forRawTurnId rawId: String) -> String? {
+        _ = displayHistoryTurns()
+        return cachedDisplayIdByRawId[rawId]
+    }
     /// Streamed blocks live in their own observable store so token updates only
     /// invalidate the live turn view, never the whole transcript.
     let liveStore = LiveBlocksStore()
     var liveBlocks: [LiveBlock] {
         get { liveStore.blocks }
-        set { liveStore.blocks = newValue }
+        set {
+            let active = newValue.contains { block in
+                guard case .toolCall(let tool) = block.kind else { return false }
+                return ContextCompaction.active(tool.status) && ContextCompaction.matches(tool.title)
+            }
+            liveStore.blocks = newValue
+            // The composer observes the session, while streaming rows observe liveStore.
+            if hasActiveCompaction != active { hasActiveCompaction = active }
+        }
     }
     @Published private(set) var pendingPermission: PendingPermission?
     @Published private(set) var pendingQuestion: PendingQuestion?
@@ -155,23 +268,57 @@ final class ChatSession: ObservableObject {
     @Published private(set) var pendingUserText: String?
     @Published private(set) var pendingUserKeysmithSpans: [[KsRewriteSpan]]?
     @Published private(set) var pendingUserImages: [PendingUserImage] = []
-    private(set) var promptMessageId: String?
-    private(set) var inFlightUserTurnId: String?
+    @Published private(set) var promptMessageId: String?
+    @Published private(set) var inFlightUserTurnId: String?
+
+    // History may already contain the prompt, partial steps and steering shown by the live turn.
+    func historyPrefixCount(_ history: [MessageTurn], inFlight: String?) -> Int {
+        guard let id = promptMessageId, !id.isEmpty, id == inFlight,
+              pendingUserText?.isEmpty == false || !pendingUserImages.isEmpty else { return history.count }
+        return history.lastIndex { $0.role == "user" && $0.id == id } ?? history.count
+    }
+
     private(set) var historyRevision = 0
+    private var historyRequest = 0
+    private var historyHash: String?
+    private var outlineUserCount: Int?
+    private var openingTicket: String?
+
+    func beginOpeningHistory() {
+        guard let id = conversationId else { return }
+        openingTicket = ChatOpenMarker(server: serverId).begin(id)
+    }
+
+    func finishOpeningHistory() {
+        guard let ticket = openingTicket else { return }
+        ChatOpenMarker(server: serverId).finish(ticket)
+        openingTicket = nil
+    }
+
+    private(set) var historyOffset = 0
+    @Published private(set) var loadingEarlier = false
+    private func cacheKey(_ id: Int) -> NSString { HistoryWindow.key(server: serverId, conversation: id) }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
     /// Turns above the loaded history window (message navigator outline).
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
     private var completedSummary: String?
     private var activityCommand: String?
-    var isCompacting: Bool {
-        isPrompting && liveBlocks.contains { block in
-            guard case .toolCall(let tool) = block.kind else { return false }
-            return ContextCompaction.matches(tool.title) && ContextCompaction.active(tool.status)
-        }
-    }
+    private var activityDetail: IslandDetail?
+    private var activityBlockID: String?
+    @Published private var hasActiveCompaction = false
+    var isCompacting: Bool { isPrompting && hasActiveCompaction }
     @Published private(set) var isPrompting: Bool = false
+    @Published private(set) var isCancelling: Bool = false
     @Published private(set) var errorMessage: String?
+
+    // 跨智能体切换与未决状态
+    @Published private(set) var conversationSource: ConversationSource?
+    @Published private(set) var agentSwitchOptions: AgentSwitchOptions?
+    @Published private(set) var isLoadingAgentSwitchOptions: Bool = false
+    @Published private(set) var isSwitchingAgent: Bool = false
+    @Published var pendingBusySwitch: PendingBusySwitch?
+    @Published var pendingModeNotice: PendingModeNotice?
 
     // Live session options, Keysmith, background tasks & subagents
     @Published private(set) var modes: SessionModeStateInfo?
@@ -200,9 +347,11 @@ final class ChatSession: ObservableObject {
     var onActivity: ((ActivitySignal) -> Void)?
     var onTurnStartedChanged: ((Int?, Int64?) -> Void)?
     var onStopped: (() -> Void)?
+    var agentNameResolver: ((String) -> String)?
+    var onRecoverDraftText: ((String) -> Void)?
 
-    private let client: CodegClient
-    private let serverId: UUID
+    let client: CodegClient
+    let serverId: UUID
     private var preferredModeId: String?
     private var preferredConfigValues: [String: String]
     private var workingDir: String?
@@ -212,12 +361,45 @@ final class ChatSession: ObservableObject {
     private var socket: CodegEventSocket?
     private var subscriptionId = UUID().uuidString
     private var lastAppliedSeq = 0
+    private var lastTranscriptSeq = 0
     private var hasOpened = false
+
+    /// 追踪 Scheme A 转写项的类型与已追加字节偏移，确保 reasoning 与 assistant_text 准确分流。
+    private struct TranscriptItemMeta {
+        var kind: String
+        var parentId: String?
+        var textBytes: Int
+        var lastText: String
+    }
+
+    private var transcriptItems: [String: TranscriptItemMeta] = [:]
+    private var transcriptRequestKinds: [String: String] = [:]
+    private var cancelRequestedEpoch: UInt64?
+    private var cancelGuardTask: Task<Void, Never>?
+    private var deferredSendDraft: QueuedFollowupMessage?
+
+    private struct PendingToolUpdate {
+        var title: String?
+        var status: String?
+        var content: String?
+        var rawInput: String?
+        var rawOutput: String?
+        var appendOutput: Bool = false
+        var childSessionId: String?
+        var inputChanged: Bool = false
+        var statusChanged: Bool = false
+    }
+
     private var pendingTextChunks: [(text: String, thinking: Bool)] = []
+    private var pendingToolUpdates: [String: PendingToolUpdate] = [:]
+    private var pendingToolOrder: [String] = []
     private var textFlushTask: Task<Void, Never>?
-    private var lastTextActivityAt = Date.distantPast
+    private var trailingActivity: Task<Void, Never>?
+    private var lastTextActivityAt: TimeInterval = -.infinity
     private var lastTextActivityThinking: Bool?
     private var connecting = false
+    private var ownerRetries = ChatRetryBudget()
+    private var ownerReconnect: Task<Void, Never>?
     private var stopped = false
     private var optimisticUserText: String?
     private var ksSyncTask: Task<Void, Never>?
@@ -236,6 +418,33 @@ final class ChatSession: ObservableObject {
 
     var isDraft: Bool {
         conversationId == nil && turns.isEmpty && liveBlocks.isEmpty && !isPrompting && pendingUserText == nil && pendingUserImages.isEmpty
+    }
+
+    /// 预约在下一条消息生效的其他智能体（若与当前智能体相同则返回 nil）。
+    var nextAgentPick: NextPick? {
+        guard let next = conversationSource?.next else { return nil }
+        return next.agentType != agentType ? next : nil
+    }
+
+    /// 供输入框与配置面板使用的目标智能体类型。
+    var effectiveComposerAgentType: String {
+        nextAgentPick?.agentType ?? agentType
+    }
+
+    /// 预约目标智能体对应的候选项（用于读取上下文携带说明与 asksMode 标记）。
+    var nextAgentOption: AgentOption? {
+        guard let target = nextAgentPick?.agentType else { return nil }
+        return agentSwitchOptions?.agents.first(where: { $0.agent == target })
+    }
+
+    /// 未决切换的目标智能体类型（后端存在未确认送达的跨智能体消息）。
+    var unsettledAgentType: String? {
+        conversationSource?.unsettled?.agentTypeFromInstance
+    }
+
+    /// 当前已有会话是否允许在下一条消息切换智能体。
+    var canSwitchAgentNextMessage: Bool {
+        !isDraft && conversationId != nil && parentConversationId == nil && agentSwitchOptions?.refused == nil
     }
 
     var isKeysmithEligible: Bool {
@@ -294,31 +503,21 @@ final class ChatSession: ObservableObject {
 
     /// Most recent plan/checklist entries across live turn blocks and persisted turns (including `update_steps` / `TodoWrite`).
     var latestPlanEntries: [PlanEntry] {
-        for block in liveBlocks.reversed() {
-            switch block.kind {
-            case .plan(let entries) where !entries.isEmpty:
-                return entries
-            case .toolCall(let info):
-                if let entries = ToolPlanParser.parseEntries(toolName: info.title, input: info.rawInput), !entries.isEmpty {
-                    return entries
-                }
-            default:
-                continue
-            }
+        for block in ToolPlanParser.projecting(liveBlocks).reversed() {
+            if case .plan(let entries) = block.kind { return entries }
         }
         for turn in turns.reversed() {
-            for block in turn.blocks.reversed() {
+            var parser = ToolPlanParser()
+            var last: [PlanEntry]?
+            for block in turn.blocks {
                 switch block {
-                case .plan(let entries) where !entries.isEmpty:
-                    return entries
-                case .toolUse(_, let name, let input, _, _):
-                    if let entries = ToolPlanParser.parseEntries(toolName: name, input: input), !entries.isEmpty {
-                        return entries
-                    }
-                default:
-                    continue
+                case .plan(let entries): last = entries
+                case .toolUse(_, let name, let input, let status, _) where status != "failed":
+                    if let entries = parser.apply(toolName: name, input: input) { last = entries }
+                default: break
                 }
             }
+            if let last { return last }
         }
         return []
     }
@@ -336,7 +535,8 @@ final class ChatSession: ObservableObject {
         initialConfigOptions: [SessionConfigOptionInfo] = [],
         initialKeysmithInject: Bool? = nil,
         initialKeysmithRewrite: Bool? = nil,
-        initialTurnStartedAtMs: Int64? = nil
+        initialTurnStartedAtMs: Int64? = nil,
+        initialConversationId: Int? = nil
     ) {
         self.client = client
         self.serverId = serverId
@@ -347,10 +547,11 @@ final class ChatSession: ObservableObject {
         self.folderName = folder?.alias?.isEmpty == false ? folder?.alias : folder?.name
         self.resumeSessionId = conversation?.externalId
         self.agentSessionId = conversation?.externalId
-        self.conversationId = conversation?.id
+        self.conversationId = conversation?.id ?? initialConversationId
         self.isLoadingHistory = conversation != nil
         self.folderId = conversation?.folderId ?? folder?.id
         self.title = conversation?.title
+        self.parentConversationId = conversation?.parentId
         self.preferredModeId = preferredModeId
         self.turnStartedAtMs = initialTurnStartedAtMs
         var merged = preferredConfigValues
@@ -369,6 +570,43 @@ final class ChatSession: ObservableObject {
         self.preferredConfigValues = merged
         self.modes = initialModes
         self.configOptions = initialConfigOptions
+        if let row = conversation, let cached = client.historyCache.object(forKey: cacheKey(row.id)),
+           row.externalId == cached.externalId, Date().timeIntervalSince(cached.validatedAt) < 300 {
+            turns = cached.turns
+            historyOffset = cached.offset
+            historyHash = cached.hash
+            navOutlineTurns = cached.outline
+            isLoadingHistory = false
+            if supportsNativeChildren { rebuildHistoricalSubagents() }
+        }
+    }
+
+    func promoteFromActivityObserver(folder: FolderDetail?, agentDisplayName: String?) {
+        activityObserver = false
+        keepAliveInBackground = false
+        stopped = false
+        socket?.limitRetries = true
+        if let folder {
+            if self.folderId == nil { self.folderId = folder.id }
+            if self.folderName == nil {
+                self.folderName = folder.alias?.isEmpty == false ? folder.alias : folder.name
+            }
+            if self.folderPath == nil { self.folderPath = Self.workingDirectory(folder.path) }
+            if self.workingDir == nil { self.workingDir = Self.workingDirectory(folder.path) }
+        }
+        if let agentDisplayName, !agentDisplayName.isEmpty {
+            self.agentDisplayName = agentDisplayName
+        }
+        if !turns.isEmpty || !liveBlocks.isEmpty || isPrompting {
+            isLoadingHistory = false
+        }
+    }
+
+    func prewarmHistoryIfNeeded() {
+        guard !stopped, conversationId != nil, turns.isEmpty, historyRequest == 0 else { return }
+        Task { [weak self] in
+            await self?.loadHistory()
+        }
     }
 
     func start() async {
@@ -382,12 +620,26 @@ final class ChatSession: ObservableObject {
             await reconnect()
             return
         }
-        if conversationId != nil {
-            await loadHistory()
-            Task { [weak self] in await self?.loadMessageChecks() }
-        }
         if connectionIdValue != nil {
-            resumeSocket()
+            // Keep an already-open live WebSocket warm without flickering back to `.connecting`.
+            if socket == nil || socket?.state != .open || phase != .connected {
+                resumeSocket()
+            }
+            if conversationId != nil {
+                Task { [weak self] in
+                    await self?.loadHistory()
+                    await self?.loadMessageChecks()
+                    await self?.refreshConversationSource(includeSwitchOptions: false)
+                }
+            }
+            return
+        }
+        if conversationId != nil {
+            async let historyTask: Void = loadHistory()
+            async let connectTask: Void = connect()
+            async let sourceTask: Void = refreshConversationSource(includeSwitchOptions: false)
+            _ = await (historyTask, connectTask, sourceTask)
+            Task { [weak self] in await self?.loadMessageChecks() }
             return
         }
         await connect()
@@ -399,6 +651,10 @@ final class ChatSession: ObservableObject {
     }
 
     func reconnect() async {
+        ownerReconnect?.cancel()
+        cancelGuardTask?.cancel()
+        cancelGuardTask = nil
+        ownerRetries = ChatRetryBudget()
         stopped = false
         // Other clients may still be using this connection. Only detach our subscription.
         socket?.detach(subscriptionId: subscriptionId)
@@ -408,58 +664,76 @@ final class ChatSession: ObservableObject {
         lastSyncedKsSignature = ""
         hasOpened = false
         lastAppliedSeq = 0
+        lastTranscriptSeq = 0
+        transcriptItems.removeAll()
+        transcriptRequestKinds.removeAll()
         contextUsage.live = nil
         errorMessage = nil
         isPrompting = false
+        isCancelling = false
         if conversationId != nil {
             await loadHistory()
+            await refreshConversationSource(includeSwitchOptions: false)
         }
         await connect()
     }
 
     func loadHistory(fromIndex: Int? = nil) async {
         guard !stopped, let id = conversationId else { return }
-        let isInitialLoad = turns.isEmpty
-        if isInitialLoad {
-            isLoadingHistory = true
-        }
-        let startedAt = Date()
-        defer { isLoadingHistory = false }
+        historyRequest += 1
+        let request = historyRequest
+        isLoadingHistory = turns.isEmpty && liveBlocks.isEmpty && !isPrompting
+        defer { if historyRequest == request { isLoadingHistory = false } }
+        let key = cacheKey(id)
         do {
             var args = ["conversationId": id]
+            var base: HistoryWindow?
             if let fromIndex { args["fromIndex"] = fromIndex }
-            else { args["tailTurns"] = 80 }
-            let history: ChatHistoryWithUsage = try await client.call("get_folder_conversation", args: args)
+            else if turns.count > HistoryWindow.initial, let cached = client.historyCache.object(forKey: key),
+                    historyOffset < cached.offset {
+                // Preserve older pages opened in this session when a turn completes.
+                args["fromIndex"] = historyOffset
+            }
+            else if let cached = client.historyCache.object(forKey: key),
+                    cached.externalId == resumeSessionId, let index = cached.refreshIndex {
+                base = cached
+                args["fromIndex"] = index
+            } else {
+                args["tailTurns"] = turns.isEmpty ? HistoryWindow.coldStart : HistoryWindow.initial
+            }
+            ClientLog.shared.record("history", "request id=\(id) req=\(request) tail=\(args["tailTurns"] ?? -1) from=\(args["fromIndex"] ?? -1) cached=\(turns.count) offset=\(historyOffset)")
+            var (history, bytes) = try await client.history(args)
+            guard !stopped, conversationId == id, request == historyRequest else { return }
+            if let cached = base, let index = args["fromIndex"], !cached.accepts(history.detail, at: index) {
+                base = nil
+                ClientLog.shared.record("history", "retry id=\(id) req=\(request) tail=\(HistoryWindow.initial) reason=seam")
+                (history, bytes) = try await client.history(["conversationId": id, "tailTurns": HistoryWindow.initial])
+            }
             let detail = history.detail
-            guard !stopped, conversationId == id else { return }
+            guard !stopped, conversationId == id, request == historyRequest,
+                  detail.summary.id == id, !Task.isCancelled else { return }
+            if folderId == nil { folderId = detail.summary.folderId }
+            let window = HistoryWindow(detail: detail, bytes: bytes, base: base)
+            if window.turns.count <= 80, window.bytes <= 12 * 1024 * 1024 {
+                client.historyCache.setObject(window, forKey: key, cost: window.bytes)
+            } else { client.historyCache.removeObject(forKey: key) }
             if let external = detail.summary.externalId, !external.isEmpty, connectionIdValue == nil {
                 resumeSessionId = external
                 agentSessionId = external
-            }
-            // Let any in-flight sidebar drawer close transition finish smoothly before committing a heavy turn batch
-            if isInitialLoad && detail.turns.count > 12 {
-                let elapsed = Date().timeIntervalSince(startedAt)
-                if elapsed < 0.22 {
-                    try? await Task.sleep(nanoseconds: UInt64((0.22 - elapsed) * 1_000_000_000))
-                }
-                guard !stopped, conversationId == id else { return }
             }
             if let stats = history.stats, stats != contextUsage.stats {
                 contextUsage.stats = stats
             }
             inFlightUserTurnId = detail.inFlightUserTurnId
             historyRevision += 1
-            let revision = historyRevision
-            navOutlineTurns = []
-            turns = detail.turns
+            if base == nil { outlineUserCount = detail.userTurnsBeforeOffset }
+            let reuseOutline = historyHash != nil && historyHash == window.hash && navOutlineTurns.count == window.offset
+            historyOffset = window.offset
+            historyHash = window.hash
+            if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
+            if turns != window.turns { turns = window.turns }
+            ClientLog.shared.record("history", "applied id=\(id) req=\(request) bytes=\(bytes) returned=\(detail.turns.count) offset=\(historyOffset) turns=\(turns.count) blocks=\(turns.reduce(0) { $0 + $1.blocks.count }) revision=\(transcriptRevision)")
             if title == nil { title = detail.summary.title }
-            if let before = detail.turnsOffset, before > 0 {
-                Task { [weak self] in
-                    await self?.loadNavOutline(conversationId: id, beforeIndex: before,
-                                               hash: detail.prefixHash, count: detail.userTurnsBeforeOffset,
-                                               revision: revision)
-                }
-            }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
@@ -467,22 +741,62 @@ final class ChatSession: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
+            guard !stopped, request == historyRequest else { return }
+            if let api = error as? CodegAPIError, [401, 403, 404].contains(api.status ?? 0) {
+                client.historyCache.removeObject(forKey: key)
+                turns = []
+                navOutlineTurns = []
+                historyOffset = 0
+            }
             errorMessage = readable(error)
         }
     }
 
-    private func loadNavOutline(conversationId id: Int, beforeIndex: Int, hash: String?, count: Int?, revision: Int) async {
+    func loadEarlier() async {
+        guard !loadingEarlier, !stopped, let id = conversationId, historyOffset > 0 else { return }
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        let before = historyOffset, request = historyRequest
+        do {
+            ClientLog.shared.record("history", "earlier id=\(id) before=\(before) limit=\(HistoryWindow.initial)")
+            let page: OlderTurnsPage = try await client.call("get_folder_conversation_turns", args: [
+                "conversationId": id, "beforeIndex": before, "limit": HistoryWindow.initial
+            ])
+            guard !stopped, conversationId == id, request == historyRequest, before == historyOffset else { return }
+            guard page.prefixHashBeforeIndex == historyHash, page.turnsOffset >= 0,
+                  !page.turns.isEmpty, page.turnsOffset + page.turns.count == before else {
+                client.historyCache.removeObject(forKey: cacheKey(id))
+                await loadHistory()
+                return
+            }
+            historyRevision += 1
+            historyHash = page.prefixHash
+            historyOffset = page.turnsOffset
+            navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
+            turns = page.turns + turns
+            ClientLog.shared.record("history", "prepended id=\(id) added=\(page.turns.count) offset=\(historyOffset) turns=\(turns.count)")
+            outlineUserCount = nil
+            rebuildHistoricalSubagents()
+        } catch let api as CodegAPIError where api.status == 404 {
+            if request == historyRequest { await loadHistory(fromIndex: max(0, before - HistoryWindow.initial)) }
+        } catch { if !Task.isCancelled { errorMessage = readable(error) } }
+    }
+
+    func loadNavOutlineIfNeeded() async {
+        guard !stopped, let id = conversationId, historyOffset > 0, navOutlineTurns.isEmpty else { return }
+        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision, count = outlineUserCount
         let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex)
-        guard !stopped, conversationId == id, historyRevision == revision else { return }
+        guard !Task.isCancelled, !stopped, conversationId == id, historyRevision == revision, historyOffset == beforeIndex else { return }
         if let outline, outline.turns.count == beforeIndex,
            hash == nil || hash == outline.prefixHash,
            count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
             historyRevision += 1
             navOutlineTurns = outline.turns
-        } else {
-            // A legacy server or a rewritten prefix needs a single consistent window.
-            await loadHistory(fromIndex: 0)
-        }
+            if let cached = client.historyCache.object(forKey: cacheKey(id)), cached.hash == hash,
+               cached.offset == beforeIndex, beforeIndex < 3000 {
+                cached.outline = outline.turns
+            }
+        } // A missing or stale outline must never trigger a full transcript download.
     }
 
     func resolveNavTarget(_ target: String) async -> Bool {
@@ -495,47 +809,28 @@ final class ChatSession: ObservableObject {
         guard !stopped, let id = conversationId else { return }
         guard let children = try? await client.listChildConversations(parentConversationId: id) else { return }
         guard !stopped, conversationId == id else { return }
-        for child in children {
-            let itemId = "conv-\(child.id)"
-            let label = (child.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? "\(child.agentType.capitalized) 子会话 #\(child.id)"
-            let status: String
-            switch (child.status ?? "").lowercased() {
-            case "running", "in_progress", "prompting":
-                status = isPrompting ? "running" : "completed"
-            case "failed", "error":
-                status = "failed"
-            case "cancelled", "stopped":
-                status = "cancelled"
-            default:
-                status = "completed"
-            }
-            if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
-                subagents[idx].title = label
-                subagents[idx].status = status
-                if child.agentType == "grok", let nativeId = GrokChildReference.clean(child.externalId) {
-                    subagents[idx].childSessionId = nativeId
-                }
-            } else {
-                subagents.append(SubagentItem(
-                    id: itemId,
-                    source: .childConversation(conversationId: child.id),
-                    title: label,
-                    agentName: child.agentType.capitalized,
-                    prompt: nil,
-                    status: status,
-                    thinkingText: "",
-                    outputText: "",
-                    toolCalls: [],
-                    childConversationId: child.id,
-                    childSessionId: child.agentType == "grok" ? GrokChildReference.clean(child.externalId) : nil
-                ))
-            }
+        var agents = subagents.filter { agent in
+            if case .childConversation = agent.source { return false }
+            return true
         }
+        for child in children where child.parentId == nil || child.parentId == id {
+            let label = child.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let status = SubagentItem.normalizedStatus(child.status)
+            agents.append(SubagentItem(
+                id: "conv-\(child.id)", source: .childConversation(conversationId: child.id),
+                title: label.isEmpty ? "\(child.agentType.capitalized) 子会话 #\(child.id)" : label,
+                agentName: child.agentType.capitalized, prompt: nil, status: status,
+                thinkingText: "", outputText: "", toolCalls: [], childConversationId: child.id,
+                childSessionId: child.agentType == agentType && supportsNativeChildren ? GrokChildReference.clean(child.externalId) : nil,
+                parentToolUseId: child.parentToolUseId,
+                activityDate: ChineseTime.parseDate(child.updatedAt) ?? ChineseTime.parseDate(child.createdAt)
+            ))
+        }
+        if subagents != agents { subagents = agents }
     }
 
-    func loadGrokChildTurns(sessionId: String) async throws -> [MessageTurn] {
-        try await client.grokChildTranscript(sessionId: sessionId).turns
+    func loadNativeChildTurns(sessionId: String) async throws -> [MessageTurn] {
+        try await client.nativeChildTranscript(agentType: agentType, sessionId: sessionId).turns
     }
 
     func loadChildConversationTurns(conversationId childId: Int) async -> [MessageTurn] {
@@ -594,7 +889,10 @@ final class ChatSession: ObservableObject {
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
-        let optimistic: String? = shown.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : shown
+        let display = PromptBlocks.message(text: shown, attachments: attachments)
+        let optimistic: String? = display.isEmpty ? (optimisticImages.isEmpty ? "[附件]" : nil) : display
+        let clientMessageId = UUID().uuidString
+        promptMessageId = clientMessageId
         pendingUserText = optimistic
         pendingUserKeysmithSpans = ksOptimisticSpans
         pendingUserImages = optimisticImages
@@ -603,8 +901,15 @@ final class ChatSession: ObservableObject {
         let startMs = Int64(Date().timeIntervalSince1970 * 1000)
         turnEpoch &+= 1
         let sendingEpoch = turnEpoch
+        cancelRequestedEpoch = nil
+        isCancelling = false
+        cancelGuardTask?.cancel()
+        cancelGuardTask = nil
         turnStartedAtMs = startMs
         onTurnStartedChanged?(conversationId, startMs)
+        if let id = conversationId {
+            onConversationStatusChanged?(id, "in_progress")
+        }
         errorMessage = nil
 
         var announced = false
@@ -615,19 +920,36 @@ final class ChatSession: ObservableObject {
                              turnId: nil, phaseLabel: cancelled ? "已取消" : "发送失败", summaryText: "", forceRefresh: true)
             }
             isPrompting = false
+            isCancelling = false
+            promptMessageId = nil
             pendingUserText = nil
             pendingUserKeysmithSpans = nil
             pendingUserImages = []
             optimisticUserText = nil
             turnStartedAtMs = nil
             onTurnStartedChanged?(conversationId, nil)
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "cancelled")
+            }
         }
+
+        let currentDraft = QueuedFollowupMessage(
+            text: text,
+            attachments: attachments,
+            ksSelectedTerms: ksSelectedTerms,
+            ksRules: ksRules,
+            ksOptimisticSpans: ksOptimisticSpans
+        )
 
         do {
             if case .closed = phase {
                 await reconnect()
             } else if case .failed = phase {
                 await reconnect()
+            }
+            if cancelRequestedEpoch == sendingEpoch {
+                finishUnsentTurn(cancelled: true)
+                return
             }
             if connectionIdValue == nil || conversationId == nil {
                 if conversationId == nil {
@@ -641,6 +963,7 @@ final class ChatSession: ObservableObject {
                             title = shown.isEmpty ? folderName : String(shown.prefix(36))
                         }
                         onTurnStartedChanged?(conversationId, startMs)
+                        onConversationStatusChanged?(newId, "in_progress")
                         onConversationChanged?()
                     } else {
                         let created = try await client.createChatConversation(agentType: agentType)
@@ -651,23 +974,38 @@ final class ChatSession: ObservableObject {
                         workingDir = folderPath
                         if title == nil { title = created.folder.name }
                         onTurnStartedChanged?(conversationId, startMs)
+                        onConversationStatusChanged?(created.conversationId, "in_progress")
                         onConversationChanged?()
                     }
                 }
+                if cancelRequestedEpoch == sendingEpoch {
+                    finishUnsentTurn(cancelled: true)
+                    return
+                }
                 await connectIfNeeded()
             }
-            guard let cid = connectionIdValue else {
+            if cancelRequestedEpoch == sendingEpoch {
+                finishUnsentTurn(cancelled: true)
+                return
+            }
+            let cid = connectionIdValue
+            if cid == nil && conversationId == nil {
                 finishUnsentTurn(cancelled: false)
                 if errorMessage == nil { errorMessage = "尚未连接到代理" }
                 return
             }
-            // Synchronize Keysmith skipped terms AFTER obtaining connectionId and BEFORE prompt
-            // so brand-new draft sessions and in-flight toggles never race with backend rewriting.
-            await syncKeysmithBeforePrompt(
-                connectionId: cid,
-                selected: ksSelectedTerms,
-                rules: ksRules
-            )
+            // 在建连后、发送前同步 Keysmith 跳过词，避免与后端重写竞争。
+            if let cid {
+                await syncKeysmithBeforePrompt(
+                    connectionId: cid,
+                    selected: ksSelectedTerms,
+                    rules: ksRules
+                )
+            }
+            if cancelRequestedEpoch == sendingEpoch {
+                finishUnsentTurn(cancelled: true)
+                return
+            }
             announced = true
             emitActivity(
                 state: CodegActivityState.running,
@@ -677,16 +1015,80 @@ final class ChatSession: ObservableObject {
                 newTurn: true,
                 forceRefresh: true
             )
-            try await client.prompt(
-                connectionId: cid,
-                blocks: blocks,
-                folderId: folderId,
-                conversationId: conversationId,
-                clientMessageId: UUID().uuidString
-            )
+            do {
+                try await client.prompt(
+                    connectionId: cid,
+                    blocks: blocks,
+                    folderId: folderId,
+                    conversationId: conversationId,
+                    clientMessageId: clientMessageId
+                )
+            } catch let api as CodegAPIError where api.isConnectionReplaced {
+                // 会话已切换至另一连接，跟随新连接后复用相同 clientMessageId 重试发送。
+                if let followed = await followConversationConnection(),
+                   cancelRequestedEpoch != sendingEpoch {
+                    try await client.prompt(
+                        connectionId: followed,
+                        blocks: blocks,
+                        folderId: folderId,
+                        conversationId: conversationId,
+                        clientMessageId: clientMessageId
+                    )
+                } else {
+                    throw api
+                }
+            }
+            // 预约了跨智能体切换时，发送完成后主动刷新来源与连接绑定。
+            if nextAgentPick != nil {
+                Task { [weak self] in
+                    await self?.refreshConversationSource(includeSwitchOptions: false)
+                    _ = await self?.followConversationConnection()
+                }
+            }
         } catch is CancellationError {
             finishUnsentTurn(cancelled: true)
             return
+        } catch let api as CodegAPIError {
+            guard turnEpoch == sendingEpoch else { return }
+            if let sourceError = api.sourceError {
+                switch sourceError {
+                case .sourceBusy(let tasks):
+                    finishUnsentTurn(cancelled: true)
+                    let target = nextAgentPick
+                    let targetInstance = target?.instance ?? agentInstance ?? agentType
+                    deferredSendDraft = currentDraft
+                    pendingBusySwitch = PendingBusySwitch(
+                        targetAgent: targetInstance.agentTypeFromInstance,
+                        targetInstance: targetInstance,
+                        targetModel: target?.model,
+                        targetStart: target?.start ?? SwitchStart(),
+                        tasks: tasks,
+                        retrySend: true
+                    )
+                    return
+                case .sourceNotSwitched(let to, let message, let why, let mode):
+                    finishUnsentTurn(cancelled: true)
+                    if why == "mode" {
+                        pendingModeNotice = PendingModeNotice(
+                            targetAgent: to.agentTypeFromInstance,
+                            targetInstance: to,
+                            mode: mode,
+                            message: message
+                        )
+                        showTransientNotice("请在会话设置中确认目标智能体权限模式后再发送")
+                    } else if why == "unsettled" {
+                        Task { [weak self] in await self?.refreshConversationSource(includeSwitchOptions: false) }
+                        showTransientNotice("上一次跨智能体切换尚未确认，请先决定继续或撤回")
+                    } else {
+                        errorMessage = message
+                    }
+                    return
+                default:
+                    break
+                }
+            }
+            finishUnsentTurn(cancelled: false)
+            errorMessage = readable(api)
         } catch {
             guard turnEpoch == sendingEpoch else { return }
             finishUnsentTurn(cancelled: false)
@@ -694,13 +1096,140 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    /// 终止当前生成回合：兼容建连中取消、连接切换跟随、失效连接收敛与超时核验。
     func cancel() async {
-        guard let cid = connectionIdValue else { return }
-        try? await client.cancel(connectionId: cid)
+        guard isPrompting || isCompacting else { return }
+        guard !isCancelling else { return }
+        isCancelling = true
+        let endingEpoch = turnEpoch
+        cancelRequestedEpoch = endingEpoch
+        ClientLog.shared.record("chat", "cancel id=\(conversationId ?? 0) cid=\(connectionIdValue ?? "nil")")
+
+        var targetCid = connectionIdValue
+        if targetCid == nil, conversationId != nil {
+            targetCid = await followConversationConnection()
+        }
+        guard let cid = targetCid else {
+            // 尚未真正建立连接（例如仍在建连/创建会话阶段），直接本地收敛。
+            settleCancelledLocally(endingEpoch: endingEpoch)
+            return
+        }
+
+        do {
+            try await client.cancel(connectionId: cid)
+            scheduleCancelConvergenceGuard(endingEpoch: endingEpoch)
+        } catch let api as CodegAPIError where api.isConnectionReplaced {
+            if let followed = await followConversationConnection() {
+                do {
+                    try await client.cancel(connectionId: followed)
+                    scheduleCancelConvergenceGuard(endingEpoch: endingEpoch)
+                } catch {
+                    handleCancelFailure(error, endingEpoch: endingEpoch)
+                }
+            } else {
+                settleCancelledLocally(endingEpoch: endingEpoch)
+            }
+        } catch let api as CodegAPIError where api.isConnectionNotFound {
+            // 服务端连接已不存在，立即收敛本地状态避免界面卡在运行态。
+            settleCancelledLocally(endingEpoch: endingEpoch)
+            Task { [weak self] in await self?.loadHistory() }
+        } catch {
+            // 若会话实际已转移至新连接，优先切往新连接再补停一次。
+            if let followed = await followConversationConnection(), followed != cid {
+                do {
+                    try await client.cancel(connectionId: followed)
+                    scheduleCancelConvergenceGuard(endingEpoch: endingEpoch)
+                    return
+                } catch {
+                    handleCancelFailure(error, endingEpoch: endingEpoch)
+                    return
+                }
+            }
+            handleCancelFailure(error, endingEpoch: endingEpoch)
+        }
     }
 
-    /// Mid-turn interjection ("插话") while the agent is actively prompting.
-    /// Negotiate attachments through the active connection; only queue a definite refusal.
+    private func handleCancelFailure(_ error: Error, endingEpoch: UInt64) {
+        guard turnEpoch == endingEpoch else { return }
+        if let api = error as? CodegAPIError, api.isConnectionNotFound {
+            settleCancelledLocally(endingEpoch: endingEpoch)
+            Task { [weak self] in await self?.loadHistory() }
+            return
+        }
+        isCancelling = false
+        showTransientNotice("停止生成失败：\(readable(error))")
+    }
+
+    private func settleCancelledLocally(endingEpoch: UInt64) {
+        guard turnEpoch == endingEpoch else { return }
+        cancelGuardTask?.cancel()
+        cancelGuardTask = nil
+        clearTurnState()
+        finalizeRunningInlineSubagents(status: "cancelled")
+        turnStartedAtMs = nil
+        onTurnStartedChanged?(conversationId, nil)
+        if let id = conversationId {
+            onConversationStatusChanged?(id, "cancelled")
+        }
+        emitActivity(
+            state: CodegActivityState.cancelled,
+            turnId: nil,
+            phaseLabel: "已停止生成",
+            summaryText: "",
+            forceRefresh: true
+        )
+    }
+
+    /// 发送取消指令后如短时间内未收到回合结束帧，主动与服务端对齐真实状态避免按钮卡死。
+    private func scheduleCancelConvergenceGuard(endingEpoch: UInt64) {
+        cancelGuardTask?.cancel()
+        cancelGuardTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, let self, !self.stopped,
+                  self.turnEpoch == endingEpoch, self.isPrompting, self.isCancelling else { return }
+            if let id = self.conversationId {
+                do {
+                    let info = try await self.client.findConversationConnection(
+                        conversationId: id,
+                        agentType: self.agentType,
+                        sessionId: self.resumeSessionId,
+                        follow: true
+                    )
+                    guard !Task.isCancelled, !self.stopped,
+                          self.turnEpoch == endingEpoch, self.isPrompting else { return }
+                    if let cid = info?.connectionId {
+                        if cid != self.connectionIdValue {
+                            self.adoptReplacedConnection(
+                                byConnectionId: cid,
+                                instance: info?.agentInstance ?? self.agentType
+                            )
+                        } else if self.socket?.state == .open {
+                            self.reconcileTerminalSnapshot = true
+                            self.attach(sinceSeq: nil)
+                        } else {
+                            self.reconcileTerminalSnapshot = true
+                            self.resumeSocket()
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled, !self.stopped,
+                              self.turnEpoch == endingEpoch, self.isPrompting, self.isCancelling else { return }
+                        self.isCancelling = false
+                    } else {
+                        self.settleCancelledLocally(endingEpoch: endingEpoch)
+                        await self.loadHistory()
+                    }
+                } catch {
+                    if self.turnEpoch == endingEpoch {
+                        self.isCancelling = false
+                    }
+                }
+            } else {
+                self.isCancelling = false
+            }
+        }
+    }
+
+    /// 生成中途插话：v0.61.0 全智能体（含 Grok）统一走 `submit_session_feedback`。
     @discardableResult
     func sendFeedback(
         text: String,
@@ -712,7 +1241,7 @@ final class ChatSession: ObservableObject {
         guard !isCompacting else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
-        guard isPrompting, let cid = connectionIdValue else {
+        guard isPrompting, var cid = connectionIdValue else {
             await send(
                 text: text,
                 attachments: attachments,
@@ -728,24 +1257,32 @@ final class ChatSession: ObservableObject {
             guard att.isImage, let data = att.previewData, !data.isEmpty else { return nil }
             return PendingUserImage(id: att.id.uuidString, data: data, mimeType: att.mimeType ?? "image/jpeg")
         }
-        let apiText = trimmed.isEmpty ? "[附件]" : trimmed
+        let body = PromptBlocks.message(text: trimmed, attachments: attachments)
+        let apiText = body.isEmpty ? "[附件]" : body
+        let requestId = UUID().uuidString
         let started = turnStartedAtMs
         do {
-            if agentType.lowercased() == "grok" {
-                let result = try await client.sendGrokInteraction(
-                    connectionId: cid, command: GrokInteractionResult.interjectCommand(text: apiText, blocks: blocks)
+            let outcome: (kind: String, item: LiveFeedbackBubble?, reason: String?)
+            do {
+                outcome = try await client.submitSessionFeedback(
+                    connectionId: cid,
+                    text: apiText,
+                    blocks: blocks,
+                    requestId: requestId
                 )
-                guard result.isAcceptedInterjection else {
-                    showTransientNotice("插话失败：\(result.reason ?? result.status)")
-                    return false
+            } catch let api as CodegAPIError where api.isConnectionReplaced {
+                if let followed = await followConversationConnection() {
+                    cid = followed
+                    outcome = try await client.submitSessionFeedback(
+                        connectionId: cid,
+                        text: apiText,
+                        blocks: blocks,
+                        requestId: requestId
+                    )
+                } else {
+                    throw api
                 }
-                guard isPrompting, connectionIdValue == cid, started == turnStartedAtMs else { return true }
-                liveBlocks.adoptFeedback(LiveFeedbackBubble(id: result.id, text: result.text ?? apiText,
-                                                          images: feedbackImages, status: result.status))
-                showTransientNotice(result.status == "queued" ? "Grok 已接收插话，等待处理" : "已发送插话")
-                return true
             }
-            let outcome = try await client.submitSessionFeedback(connectionId: cid, text: apiText, blocks: blocks)
             if outcome.kind == "rerouted" {
                 if isPrompting {
                     enqueueFollowup(
@@ -767,18 +1304,38 @@ final class ChatSession: ObservableObject {
                 )
                 return true
             }
+            if outcome.kind == "denied" {
+                let reason = outcome.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                showTransientNotice((reason?.isEmpty == false) ? "插话被拒绝：\(reason!)" : "插话已被拒绝")
+                return false
+            }
             guard outcome.kind == "submitted" else {
                 showTransientNotice("插话未被接受")
                 return false
             }
-            if let item = outcome.item, isPrompting, connectionIdValue == cid, started == turnStartedAtMs {
-                guard item.isVisible else {
-                    showTransientNotice("插话未确认：\(item.status)")
-                    return false
+            if isPrompting, connectionIdValue == cid, started == turnStartedAtMs {
+                if let item = outcome.item {
+                    guard item.isVisible else {
+                        showTransientNotice("插话未确认：\(item.status)")
+                        return false
+                    }
+                    let mergedImages = item.images.isEmpty ? feedbackImages : item.images
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(
+                        id: item.id,
+                        text: item.text.isEmpty ? apiText : item.text,
+                        images: mergedImages,
+                        status: item.status
+                    ))
+                } else {
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(
+                        id: requestId,
+                        text: apiText,
+                        images: feedbackImages,
+                        status: "queued"
+                    ))
                 }
-                liveBlocks.adoptFeedback(item)
             }
-            showTransientNotice("已提交插话")
+            showTransientNotice("已发送插话")
         } catch let err as CodegAPIError where err.status == 400 || err.status == 409 {
             if !isPrompting {
                 await send(
@@ -891,6 +1448,326 @@ final class ChatSession: ObservableObject {
             try await client.setConfigOption(connectionId: cid, configId: configId, valueId: valueId)
         } catch {
             errorMessage = readable(error)
+        }
+    }
+
+    // MARK: - 已有会话下一条消息切换智能体
+
+    /// 刷新会话来源状态，可选同时拉取可切换的目标智能体列表。
+    func refreshConversationSource(includeSwitchOptions: Bool = false) async {
+        guard !stopped, let id = conversationId else { return }
+        if let source = try? await client.conversationSourceGet(conversationId: id),
+           !stopped, conversationId == id {
+            applyConversationSource(source)
+        }
+        guard includeSwitchOptions, !stopped, conversationId == id else { return }
+        isLoadingAgentSwitchOptions = true
+        defer { isLoadingAgentSwitchOptions = false }
+        if let options = try? await client.agentSwitchOptions(conversationId: id),
+           !stopped, conversationId == id {
+            agentSwitchOptions = options
+        }
+    }
+
+    /// 应用服务端返回或广播的 `ConversationSource`。
+    func applyConversationSource(_ source: ConversationSource) {
+        guard !stopped, conversationId == source.conversationId else { return }
+        conversationSource = source
+        agentInstance = source.instance
+        updateAgentIdentity(agentType: source.agentType, instance: source.instance)
+        if source.next == nil || source.next?.agentType == agentType {
+            pendingModeNotice = nil
+        }
+    }
+
+    /// 预约下一条消息切换为指定智能体；若选回当前智能体则撤回预约。
+    func selectNextAgent(
+        _ option: AgentOption,
+        stopBackgroundWork: Bool = false,
+        allowUnlistedMode: Bool = false
+    ) async {
+        guard let id = conversationId else { return }
+        if option.agent == agentType {
+            await cancelNextAgentSwitch()
+            return
+        }
+        guard let targetInstance = option.instance, !targetInstance.isEmpty else {
+            showTransientNotice("目标智能体当前没有可用的接入来源")
+            return
+        }
+        var start = option.start
+        if allowUnlistedMode {
+            start.unlistedOk = true
+        }
+        await performSourceSwitch(
+            conversationId: id,
+            targetAgent: option.agent,
+            targetInstance: targetInstance,
+            model: option.model,
+            start: start,
+            stopBackgroundWork: stopBackgroundWork,
+            retrySend: false
+        )
+    }
+
+    /// 撤回“下一条消息切换智能体”的预约，恢复由当前智能体继续。
+    func cancelNextAgentSwitch() async {
+        guard let id = conversationId else { return }
+        let currentInstance = conversationSource?.instance ?? agentInstance ?? agentType
+        isSwitchingAgent = true
+        defer { isSwitchingAgent = false }
+        do {
+            let updated = try await client.sourceSwitch(
+                conversationId: id,
+                to: currentInstance,
+                model: nil,
+                when: "next_message",
+                stopBackgroundWork: nil,
+                start: nil
+            )
+            applyConversationSource(updated)
+            pendingModeNotice = nil
+            pendingBusySwitch = nil
+            showTransientNotice("已取消下一条消息切换")
+        } catch {
+            showTransientNotice("取消切换失败：\(readable(error))")
+        }
+    }
+
+    /// 更新已预约目标智能体的模型或动态配置项（如思考强度），写入 `source_switch`。
+    func updateNextAgentConfig(optionId: String, value: String, isModelOption: Bool) async {
+        guard let id = conversationId, let pick = nextAgentPick else { return }
+        var nextModel = pick.model
+        var nextStart = pick.start
+        if isModelOption {
+            nextModel = value
+        } else {
+            nextStart.options[optionId] = value
+        }
+        await performSourceSwitch(
+            conversationId: id,
+            targetAgent: pick.agentType,
+            targetInstance: pick.instance,
+            model: nextModel,
+            start: nextStart,
+            stopBackgroundWork: false,
+            retrySend: false
+        )
+    }
+
+    /// 更新已预约目标智能体的权限模式，写入 `source_switch`。
+    func updateNextAgentMode(_ modeId: String) async {
+        guard let id = conversationId, let pick = nextAgentPick else { return }
+        var nextStart = pick.start
+        nextStart.mode = modeId
+        await performSourceSwitch(
+            conversationId: id,
+            targetAgent: pick.agentType,
+            targetInstance: pick.instance,
+            model: pick.model,
+            start: nextStart,
+            stopBackgroundWork: false,
+            retrySend: false
+        )
+    }
+
+    /// 确认目标智能体存在更高或未知权限模式（`asks_mode` / `unlisted_ok`）。
+    func confirmNextAgentUnlistedMode() async {
+        guard let id = conversationId, let pick = nextAgentPick else { return }
+        var nextStart = pick.start
+        nextStart.unlistedOk = true
+        await performSourceSwitch(
+            conversationId: id,
+            targetAgent: pick.agentType,
+            targetInstance: pick.instance,
+            model: pick.model,
+            start: nextStart,
+            stopBackgroundWork: false,
+            retrySend: false
+        )
+    }
+
+    /// 用户确认停止后台任务后继续切换（必要时自动重发被拦截的消息）。
+    func confirmBusySwitch() async {
+        guard let pending = pendingBusySwitch, let id = conversationId else { return }
+        pendingBusySwitch = nil
+        let succeeded = await performSourceSwitch(
+            conversationId: id,
+            targetAgent: pending.targetAgent,
+            targetInstance: pending.targetInstance,
+            model: pending.targetModel,
+            start: pending.targetStart,
+            stopBackgroundWork: true,
+            retrySend: pending.retrySend
+        )
+        if succeeded, pending.retrySend, let draft = deferredSendDraft {
+            deferredSendDraft = nil
+            await send(
+                text: draft.text,
+                attachments: draft.attachments,
+                ksSelectedTerms: draft.ksSelectedTerms,
+                ksRules: draft.ksRules,
+                ksOptimisticSpans: draft.ksOptimisticSpans
+            )
+        }
+    }
+
+    func dismissBusySwitch() {
+        pendingBusySwitch = nil
+        deferredSendDraft = nil
+    }
+
+    /// 结算未决的跨智能体切换：`goesOn == true` 继续用目标智能体，`false` 退回原智能体并取回原消息。
+    @discardableResult
+    func settleUnsettledAgentSwitch(goesOn: Bool) async -> SettledMessage? {
+        guard let id = conversationId else { return nil }
+        isSwitchingAgent = true
+        defer { isSwitchingAgent = false }
+        do {
+            let settled = try await client.agentSwitchSettle(conversationId: id, goesOn: goesOn)
+            applyConversationSource(settled.source)
+            _ = await followConversationConnection()
+            if let message = settled.message, !message.text.isEmpty {
+                onRecoverDraftText?(message.text)
+                showTransientNotice("已撤回切换并恢复原消息")
+            } else {
+                showTransientNotice(goesOn ? "已确认由目标智能体继续" : "已退回原智能体")
+            }
+            onConversationChanged?()
+            return settled.message
+        } catch {
+            showTransientNotice("处理切换状态失败：\(readable(error))")
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func performSourceSwitch(
+        conversationId id: Int,
+        targetAgent: String,
+        targetInstance: String,
+        model: String?,
+        start: SwitchStart,
+        stopBackgroundWork: Bool,
+        retrySend: Bool
+    ) async -> Bool {
+        isSwitchingAgent = true
+        defer { isSwitchingAgent = false }
+        do {
+            let updated = try await client.sourceSwitch(
+                conversationId: id,
+                to: targetInstance,
+                model: model,
+                when: "next_message",
+                stopBackgroundWork: stopBackgroundWork ? true : nil,
+                start: start.isEmpty ? nil : start
+            )
+            applyConversationSource(updated)
+            pendingModeNotice = nil
+            return true
+        } catch let api as CodegAPIError {
+            if let sourceError = api.sourceError {
+                switch sourceError {
+                case .sourceBusy(let tasks):
+                    pendingBusySwitch = PendingBusySwitch(
+                        targetAgent: targetAgent,
+                        targetInstance: targetInstance,
+                        targetModel: model,
+                        targetStart: start,
+                        tasks: tasks,
+                        retrySend: retrySend
+                    )
+                    return false
+                case .sourceNotSwitched(let to, let message, let why, let mode):
+                    if why == "mode" {
+                        pendingModeNotice = PendingModeNotice(
+                            targetAgent: to.agentTypeFromInstance,
+                            targetInstance: to,
+                            mode: mode,
+                            message: message
+                        )
+                    }
+                    showTransientNotice(message)
+                    return false
+                default:
+                    break
+                }
+            }
+            showTransientNotice("切换智能体失败：\(readable(api))")
+            return false
+        } catch {
+            showTransientNotice("切换智能体失败：\(readable(error))")
+            return false
+        }
+    }
+
+    private func updateAgentIdentity(agentType newType: String, instance newInstance: String?) {
+        let trimmed = newType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, self.agentType != trimmed {
+            self.agentType = trimmed
+            if let resolved = agentNameResolver?(trimmed), !resolved.isEmpty {
+                self.agentDisplayName = resolved
+            } else {
+                self.agentDisplayName = trimmed
+            }
+        }
+        if let newInstance, !newInstance.isEmpty {
+            self.agentInstance = newInstance
+        }
+    }
+
+    /// 主动向服务端查询当前会话的新连接并切换本地 WebSocket 订阅。
+    @discardableResult
+    private func followConversationConnection() async -> String? {
+        guard !stopped, let id = conversationId else { return connectionIdValue }
+        do {
+            let info = try await client.findConversationConnection(
+                conversationId: id,
+                agentType: agentType,
+                sessionId: resumeSessionId,
+                follow: true
+            )
+            guard !stopped, conversationId == id else { return nil }
+            if let info {
+                updateAgentIdentity(agentType: info.agentType, instance: info.agentInstance)
+                if let cid = info.connectionId, !cid.isEmpty {
+                    if cid != connectionIdValue {
+                        adoptReplacedConnection(byConnectionId: cid, instance: info.agentInstance)
+                    }
+                    return cid
+                }
+            }
+        } catch {
+            ClientLog.shared.record("chat", "follow failed: \(readable(error))")
+        }
+        return connectionIdValue
+    }
+
+    /// 将当前会话平滑切换到后端新替换的连接，重置序列游标并重新订阅实时事件。
+    private func adoptReplacedConnection(byConnectionId newCid: String, instance: String) {
+        guard !newCid.isEmpty, connectionIdValue != newCid else { return }
+        ClientLog.shared.record("chat", "connection replaced -> \(newCid) instance=\(instance)")
+        ownerReconnect?.cancel()
+        socket?.detach(subscriptionId: subscriptionId)
+        socket?.disconnect()
+        socket = nil
+        connectionIdValue = newCid
+        lastSyncedKsSignature = ""
+        hasOpened = false
+        lastAppliedSeq = 0
+        lastTranscriptSeq = 0
+        transcriptItems.removeAll()
+        transcriptRequestKinds.removeAll()
+        if !instance.isEmpty {
+            updateAgentIdentity(agentType: instance.agentTypeFromInstance, instance: instance)
+        }
+        openSocket()
+        Task { [weak self] in
+            await self?.refreshConversationSource(includeSwitchOptions: false)
+            if let self, self.isKeysmithEligible {
+                await self.refreshKeysmithStatus(connectionId: newCid)
+            }
+            self?.onConversationChanged?()
         }
     }
 
@@ -1024,6 +1901,11 @@ final class ChatSession: ObservableObject {
             return
         }
         let pendingId = UUID().uuidString
+        sendingBtw.insert(pendingId)
+        defer {
+            sendingBtw.remove(pendingId)
+            closedWhileSending.remove(pendingId)
+        }
         let pendingText = "旁问：\(trimmed)"
         grokInteractions.append(GrokInteractionResult(
             id: pendingId,
@@ -1041,6 +1923,12 @@ final class ChatSession: ObservableObject {
                 ]
             )
             grokInteractions.removeAll { $0.id == pendingId }
+            if closedWhileSending.contains(pendingId) {
+                // The optimistic card and its server result have different IDs.
+                rememberClosedBtw([result.id])
+                grokInteractions.removeAll { $0.kind == "btw" && $0.id == result.id }
+                return
+            }
             // 服务端返回的等待结果不带问题文本，补上本地提问便于区分多次旁问。
             let shown = result.text == nil
                 ? GrokInteractionResult(id: result.id, kind: result.kind, status: result.status,
@@ -1138,13 +2026,36 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private var sendingBtw = Set<String>()
+    private var closedWhileSending = Set<String>()
+    private var draftClosedBtw = Set<String>()
+
+    private var closedBtwKey: String? {
+        conversationId.map { "codeg.ios.closedBtw.\(serverId.uuidString).\($0)" }
+    }
+
+    private var closedBtw: Set<String> {
+        guard let key = closedBtwKey else { return draftClosedBtw }
+        return Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+
+    private func rememberClosedBtw(_ ids: Set<String>) {
+        guard let key = closedBtwKey else { draftClosedBtw.formUnion(ids); return }
+        UserDefaults.standard.set(Array(closedBtw.union(ids)), forKey: key)
+    }
+
     func dismissInteraction(_ id: String) {
+        if sendingBtw.contains(id) {
+            closedWhileSending.insert(id)
+        } else if grokInteractions.contains(where: { $0.kind == "btw" && $0.id == id }) {
+            rememberClosedBtw([id])
+        }
         grokInteractions.removeAll { $0.id == id }
     }
 
     private func upsertGrokInteraction(_ result: GrokInteractionResult) {
         // 插话结果走实时反馈气泡；其他客户端发的插话会随快照回来，不能当目标/旁问卡片。
-        guard result.kind != "interject" else { return }
+        guard !result.isInterjection, result.kind != "btw" || !closedBtw.contains(result.id) else { return }
         if let idx = grokInteractions.firstIndex(where: { $0.id == result.id }) {
             let prior = grokInteractions[idx]
             // 请求返回的等待状态不能覆盖已先到达的完成事件。
@@ -1391,19 +2302,24 @@ final class ChatSession: ObservableObject {
                   self.turnStartedAtMs == start, !self.connecting else { return }
             if running != self.isPrompting {
                 do {
-                    let owner = try await self.client.findConnectionForConversation(
-                        conversationId: id, agentType: self.agentType, sessionId: self.resumeSessionId)
+                    let info = try await self.client.findConversationConnection(
+                        conversationId: id,
+                        agentType: self.agentType,
+                        sessionId: self.resumeSessionId,
+                        follow: true
+                    )
                     guard !Task.isCancelled, !self.stopped, self.conversationId == id,
                           self.turnStartedAtMs == start, running != self.isPrompting else { return }
-                    if let owner {
+                    if let info {
+                        self.updateAgentIdentity(agentType: info.agentType, instance: info.agentInstance)
+                    }
+                    if let owner = info?.connectionId, !owner.isEmpty {
                         self.reconcileTerminalSnapshot = !running
                         if self.connectionIdValue != owner {
-                            self.socket?.disconnect()
-                            self.socket = nil
-                            self.connectionIdValue = owner
-                            self.lastAppliedSeq = 0
-                            self.hasOpened = false
-                            self.openSocket()
+                            self.adoptReplacedConnection(
+                                byConnectionId: owner,
+                                instance: info?.agentInstance ?? self.agentType
+                            )
                         } else if self.socket?.state == .open {
                             self.attach(sinceSeq: nil)
                         } else {
@@ -1424,8 +2340,21 @@ final class ChatSession: ObservableObject {
     }
 
     func stop() {
+        if let id = conversationId, supportsNativeChildren {
+            let children = visibleSubagents.filter { $0.childConversationId == nil && $0.childSessionId != nil }
+            if !children.isEmpty {
+                client.recentNativeChildren.setObject(NativeChildSnapshot(children), forKey: HistoryWindow.key(server: serverId, conversation: id))
+            }
+        }
         ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
+        ownerReconnect?.cancel()
+        cancelGuardTask?.cancel()
+        cancelGuardTask = nil
+        isCancelling = false
+        transcriptItems.removeAll()
+        transcriptRequestKinds.removeAll()
+        historyRequest += 1
         clearPendingText()
         workspaceSyncTask?.cancel()
         checkPollTask?.cancel()
@@ -1449,7 +2378,7 @@ final class ChatSession: ObservableObject {
         await connect()
     }
 
-    private func connect() async {
+    private func connect(recovering: Bool = false) async {
         if connectionIdValue != nil {
             resumeSocket()
             return
@@ -1466,30 +2395,38 @@ final class ChatSession: ObservableObject {
         phase = .connecting
         errorMessage = nil
         do {
-            let existing: String?
+            var existing: String?
             if let conversationId {
                 do {
-                    existing = try await client.findConnectionForConversation(
-                        conversationId: conversationId, agentType: agentType, sessionId: resumeSessionId)
+                    if let found = try await client.findConversationConnection(
+                        conversationId: conversationId,
+                        agentType: agentType,
+                        sessionId: resumeSessionId,
+                        follow: true
+                    ) {
+                        updateAgentIdentity(agentType: found.agentType, instance: found.agentInstance)
+                        existing = found.connectionId
+                    }
                 } catch let error as CodegAPIError where error.status == 404 {
                     existing = nil
                 }
-            } else {
-                existing = nil
             }
             guard !stopped, !Task.isCancelled else { return }
             let cid: String
-            if let existing {
+            if let existing, !existing.isEmpty {
                 cid = existing
             } else {
-                cid = try await client.connect(
+                let connected = try await client.connectFollowing(
                     agentType: agentType,
                     workingDir: workingDir,
                     sessionId: resumeSessionId,
                     preferredModeId: preferredModeId,
                     preferredConfigValues: preferredConfigValues.isEmpty ? nil : preferredConfigValues,
-                    conversationId: conversationId
+                    conversationId: conversationId,
+                    follow: true
                 )
+                updateAgentIdentity(agentType: connected.agentType, instance: connected.agentInstance)
+                cid = connected.connectionId
             }
             guard !stopped, !Task.isCancelled else { return }
             connectionIdValue = cid
@@ -1503,6 +2440,8 @@ final class ChatSession: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
+            guard !stopped, !Task.isCancelled else { return }
+            if recovering { recoverOwner(); return }
             let message = readable(error)
             phase = .failed(message)
             errorMessage = message
@@ -1518,6 +2457,110 @@ final class ChatSession: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: UInt64(250_000_000 * (attempt + 1)))
         }
+    }
+
+    private var activityObserver = false
+    private var keepAliveInBackground = false
+
+    func setKeepAliveInBackground(_ enabled: Bool) {
+        keepAliveInBackground = enabled
+        socket?.limitRetries = !(activityObserver || keepAliveInBackground)
+        if enabled, !stopped, connectionIdValue != nil,
+           socket == nil || socket?.state == .closed || socket?.state == .exhausted {
+            resumeSocket()
+        }
+    }
+
+    func ensureObserverAlive() {
+        guard !stopped, connectionIdValue != nil else { return }
+        if socket == nil || socket?.state == .closed || socket?.state == .exhausted {
+            resumeSocket()
+        }
+    }
+
+    func applyRemoteMetadata(
+        title: String?,
+        agentType: String?,
+        agentDisplayName: String?,
+        externalId: String?,
+        folderId: Int?,
+        parentId: Int? = nil
+    ) {
+        var changed = false
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, self.title != title {
+            self.title = title
+            changed = true
+        }
+        if let agentType = agentType?.trimmingCharacters(in: .whitespacesAndNewlines), !agentType.isEmpty,
+           self.agentType != agentType {
+            self.agentType = agentType
+            changed = true
+        }
+        if let agentDisplayName = agentDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !agentDisplayName.isEmpty, self.agentDisplayName != agentDisplayName {
+            self.agentDisplayName = agentDisplayName
+            changed = true
+        }
+        if let externalId, !externalId.isEmpty {
+            if self.resumeSessionId == nil { self.resumeSessionId = externalId }
+            if self.agentSessionId == nil { self.agentSessionId = externalId }
+        }
+        if self.folderId == nil, let folderId { self.folderId = folderId }
+        if self.parentConversationId == nil, let parentId { self.parentConversationId = parentId }
+        guard changed, !stopped, isPrompting else { return }
+        if let perm = pendingPermission {
+            let allowOpt = perm.options.first(where: { !isRejectOption($0.kind) })?.optionId
+            let denyOpt = perm.options.first(where: { isRejectOption($0.kind) })?.optionId
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: perm.requestId,
+                phaseLabel: "等待权限审批",
+                summaryText: perm.toolCallTitle ?? "需要你的确认才能继续",
+                pendingActionTitle: perm.toolCallTitle,
+                pendingRequestId: perm.requestId,
+                pendingAllowOptionId: allowOpt,
+                pendingDenyOptionId: denyOpt,
+                forceRefresh: true
+            )
+        } else if let q = pendingQuestion {
+            let firstQ = q.questions.first?.question ?? "智能体提出了一个问题"
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: q.questionId,
+                phaseLabel: "智能体询问",
+                summaryText: firstQ,
+                pendingActionTitle: firstQ,
+                pendingRequestId: q.questionId,
+                forceRefresh: true
+            )
+        } else if let plan = pendingPlanApproval {
+            let preview = String(plan.planMarkdown.prefix(120))
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: plan.approvalId,
+                phaseLabel: "计划待批准",
+                summaryText: preview,
+                pendingActionTitle: preview.isEmpty ? "请确认执行计划" : preview,
+                pendingRequestId: plan.approvalId,
+                forceRefresh: true
+            )
+        } else {
+            emitActivity(
+                state: CodegActivityState.running,
+                turnId: nil,
+                phaseLabel: currentPhaseLabel(),
+                summaryText: currentSummaryExcerpt(),
+                forceRefresh: true
+            )
+        }
+    }
+
+    // Subscribe only to an existing owner. A passive activity must never start a turn or create a connection.
+    func observeActivity(connection: String) {
+        activityObserver = true
+        stopped = false
+        connectionIdValue = connection
+        openSocket()
     }
 
     private func resumeSocket() {
@@ -1542,6 +2585,8 @@ final class ChatSession: ObservableObject {
     private func openSocket() {
         if socket != nil { return }
         let created = CodegEventSocket(baseURL: client.baseURL, token: client.token)
+        created.limitRetries = !(activityObserver || keepAliveInBackground)
+        created.enableHeartbeat = true
         created.onState = { [weak self] state in
             self?.socketStateChanged(state)
         }
@@ -1560,6 +2605,9 @@ final class ChatSession: ObservableObject {
             attach(sinceSeq: since)
             phase = .connecting
             errorMessage = nil
+        case .exhausted:
+            if activityObserver { stop(); return }
+            reportDisconnect()
         case .connecting, .idle, .closed:
             phase = .connecting
         }
@@ -1573,7 +2621,13 @@ final class ChatSession: ObservableObject {
     // MARK: - Frames
 
     func handleFrame(_ frame: [String: Any]) {
-        guard !stopped, let type = frame["type"] as? String else { return }
+        guard !stopped else { return }
+        if let channel = frame["channel"] as? String, channel == "agent://event",
+           let payload = dictionary(frame["payload"]) {
+            applyTranscript(payload)
+            return
+        }
+        guard let type = frame["type"] as? String else { return }
         if let id = frame["connection_id"] as? String, id != connectionIdValue { return }
         if let sub = frame["subscription_id"] as? String, sub != subscriptionId { return }
         switch type {
@@ -1594,13 +2648,20 @@ final class ChatSession: ObservableObject {
 
     private func clearTurnState() {
         reconcileTerminalSnapshot = false
+        cancelGuardTask?.cancel()
+        cancelGuardTask = nil
+        isCancelling = false
         consumedFeedbackIds.removeAll()
+        transcriptItems.removeAll()
+        transcriptRequestKinds.removeAll()
         isPrompting = false
         clearPendingText()
-        lastTextActivityAt = .distantPast
+        lastTextActivityAt = -.infinity
         lastTextActivityThinking = nil
         liveBlocks = []
         activityCommand = nil
+        activityDetail = nil
+        activityBlockID = nil
         pendingPermission = nil
         pendingQuestion = nil
         pendingPlanApproval = nil
@@ -1614,29 +2675,37 @@ final class ChatSession: ObservableObject {
     private func applySnapshot(_ frame: [String: Any]) {
         guard let raw = dictionary(frame["snapshot"]) else { return }
         if let id = raw["connection_id"] as? String, id != connectionIdValue { return }
+        socket?.confirmSubscription()
         hasOpened = true
+        ownerRetries = ChatRetryBudget()
         phase = .connected
+        if let tseq = intValue(frame["transcript_seq"]), tseq > lastTranscriptSeq {
+            lastTranscriptSeq = tseq
+        }
         let seq = intValue(frame["event_seq"]) ?? 0
+        // An older snapshot must not rewind the cursor and replay already displayed steps.
+        guard seq >= lastAppliedSeq else { return }
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
         ClientLog.shared.record("snapshot", "seq=\(seq) active=\(snapshot.hasActiveTurn) blocks=\(snapshot.liveBlocks.count)")
-        if seq >= lastAppliedSeq {
-            contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
-            let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            promptSuggestion = suggested?.isEmpty == false ? suggested : nil
-        }
+        contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
+        let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        promptSuggestion = suggested?.isEmpty == false ? suggested : nil
         if reconcileTerminalSnapshot && !snapshot.hasActiveTurn { clearTurnState() }
         reconcileTerminalSnapshot = false
         consumedFeedbackIds.removeAll()
         lastAppliedSeq = snapshot.eventSeq
         clearPendingText()
-        lastTextActivityAt = .distantPast
+        lastTextActivityAt = -.infinity
         lastTextActivityThinking = nil
         liveBlocks = snapshot.liveBlocks
         activityCommand = ActivityPreview.command(in: liveBlocks)
+        activityDetail = ActivityPreview.detail(for: liveBlocks)
+        activityBlockID = liveBlocks.last?.id
         pendingPermission = snapshot.pendingPermission
         pendingQuestion = snapshot.pendingQuestion
         pendingPlanApproval = snapshot.pendingPlanApproval
-        promptMessageId = snapshot.pendingUserMessage?.messageId
+        if let message = snapshot.pendingUserMessage { promptMessageId = message.messageId }
+        else if optimisticUserText == nil && pendingUserImages.isEmpty { promptMessageId = nil }
         if let snapText = joinedUserText(snapshot.pendingUserMessage) {
             pendingUserText = snapText
         } else if optimisticUserText == nil && pendingUserImages.isEmpty {
@@ -1655,8 +2724,9 @@ final class ChatSession: ObservableObject {
         nativeSideAvailable = snapshot.nativeSideAvailable
         grokUnavailableInteractions = snapshot.grokUnavailableInteractions
         let existingById = Dictionary(grokInteractions.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let hidden = closedBtw
         let restoredInteractions = snapshot.grokInteractions
-            .filter { !$0.isInterjection }
+            .filter { !$0.isInterjection && ($0.kind != "btw" || !hidden.contains($0.id)) }
             .map { incoming -> GrokInteractionResult in
                 if incoming.text == nil, let prior = existingById[incoming.id], let priorText = prior.text {
                     return GrokInteractionResult(
@@ -1683,6 +2753,9 @@ final class ChatSession: ObservableObject {
         }
         syncLiveSubagentsFromBlocks()
         if isPrompting {
+            if snapshot.liveBlocks.isEmpty && pendingPermission == nil && pendingQuestion == nil && pendingPlanApproval == nil {
+                recoverTranscript(full: true)
+            }
             completedSummary = nil
             let hadTurnStart = turnStartedAtMs != nil
             if let snapStart = snapshot.liveStartedAtMs, snapStart > 0 {
@@ -1707,6 +2780,9 @@ final class ChatSession: ObservableObject {
                 turnEpoch &+= 1
             }
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "in_progress")
+            }
             if let perm = pendingPermission {
                 let allowOpt = perm.options.first(where: { !isRejectOption($0.kind) })?.optionId
                 let denyOpt = perm.options.first(where: { isRejectOption($0.kind) })?.optionId
@@ -1759,6 +2835,8 @@ final class ChatSession: ObservableObject {
     }
 
     private func applyReplay(_ frame: [String: Any]) {
+        socket?.confirmSubscription()
+        ownerRetries = ChatRetryBudget()
         phase = .connected
         let events = arrayOfDictionaries(frame["events"])
         for envelope in events {
@@ -1770,9 +2848,84 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private func reportDisconnect() {
+        let message = "连接失败，已重试 3 次，请重新连接"
+        phase = .failed(message)
+        errorMessage = message
+        let hadTurn = turnStartedAtMs != nil
+        if hadTurn {
+            emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
+        }
+        isPrompting = false
+        turnStartedAtMs = nil
+        onTurnStartedChanged?(conversationId, nil)
+        if hadTurn, let id = conversationId {
+            onConversationStatusChanged?(id, "cancelled")
+        }
+        finalizeRunningInlineSubagents(status: "cancelled")
+    }
+
+    private func recoverOwner() {
+        guard !stopped else { return }
+        guard let delay = ownerRetries.next() else { reportDisconnect(); return }
+        phase = .connecting
+        errorMessage = nil
+        ownerReconnect = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+            guard !Task.isCancelled, let self, !self.stopped, self.connectionIdValue == nil else { return }
+            self.reconcileTerminalSnapshot = true
+            await self.connect(recovering: true)
+        }
+    }
+
+    private func recoverTranscript(full: Bool = false) {
+        guard let cid = connectionIdValue else { return }
+        let since: Int? = full ? nil : (lastTranscriptSeq > 0 ? lastTranscriptSeq : nil)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await client.conversationTranscriptSnapshot(connectionId: cid, sinceSeq: since)
+                guard !stopped, connectionIdValue == cid else { return }
+                if let events = snapshot["events"] as? [[String: Any]] {
+                    for event in events { applyTranscript(event) }
+                }
+                applyTranscriptSnapshot(snapshot)
+                if let seq = intValue(snapshot["seq"]) ?? intValue(snapshot["transcript_seq"]),
+                   seq > lastTranscriptSeq {
+                    lastTranscriptSeq = seq
+                }
+            } catch {
+                ClientLog.shared.record("transcript", "recovery failed: \(readable(error))")
+            }
+        }
+    }
+
+    /// 从 `/api/conversation_transcript_snapshot` 快照中恢复当前未完成回合的转写项与开放请求。
+    private func applyTranscriptSnapshot(_ snapshot: [String: Any]) {
+        let turnsRaw = arrayOfDictionaries(snapshot["turns"])
+        let activeTurnId: String? = turnsRaw.last(where: { $0["stop_reason"] == nil || $0["stop_reason"] is NSNull })?["turn_id"] as? String
+        if let activeTurnId, !activeTurnId.isEmpty {
+            let itemsRaw = arrayOfDictionaries(snapshot["items"])
+            for rawItem in itemsRaw {
+                guard let parsed = CodegJSONRead.transcriptItem(rawItem) else { continue }
+                if parsed.turnId == nil || parsed.turnId == activeTurnId {
+                    applyTranscriptItem(parsed)
+                }
+            }
+            flushPendingText()
+        }
+        let openRequests = arrayOfDictionaries(snapshot["open_requests"])
+        for rawReq in openRequests {
+            if let parsed = CodegJSONRead.transcriptRequest(rawReq) {
+                applyTranscriptRequestOpen(requestId: parsed.requestId, payload: parsed.payload)
+            }
+        }
+    }
+
     private func handleDetached(_ reason: String?) {
         switch reason {
         case "connection_gone":
+            if activityObserver { stop(); return }
             socket?.detach(subscriptionId: subscriptionId)
             socket?.disconnect()
             socket = nil
@@ -1780,24 +2933,36 @@ final class ChatSession: ObservableObject {
             lastSyncedKsSignature = ""
             hasOpened = false
             lastAppliedSeq = 0
-            phase = .closed
-            errorMessage = "连接已断开"
-            isPrompting = false
-            if turnStartedAtMs != nil {
-                emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接已断开", summaryText: "", forceRefresh: true)
-            }
-            turnStartedAtMs = nil
-            onTurnStartedChanged?(conversationId, nil)
-            finalizeRunningInlineSubagents(status: "cancelled")
+            lastTranscriptSeq = 0
+            transcriptItems.removeAll()
+            transcriptRequestKinds.removeAll()
+            recoverOwner()
         case "lagged", "server_shutdown":
+            recoverTranscript()
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
         default:
+            recoverTranscript()
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
         }
+    }
+
+    private func applyTranscript(_ payload: [String: Any]) {
+        // 严格过滤非当前连接的转写广播，避免多会话串台并污染 lastTranscriptSeq。
+        if let cid = payload["connection_id"] as? String, !cid.isEmpty, cid != connectionIdValue {
+            return
+        }
+        if let seq = intValue(payload["seq"]) {
+            if seq <= lastTranscriptSeq { return }
+            lastTranscriptSeq = seq
+        }
+        var event = payload
+        event.removeValue(forKey: "seq")
+        event.removeValue(forKey: "connection_id")
+        apply(event)
     }
 
     func apply(_ envelope: [String: Any]) {
@@ -1810,9 +2975,15 @@ final class ChatSession: ObservableObject {
             let kind = Mirror(reflecting: event).children.first?.label ?? "event"
             ClientLog.shared.record("acp", "seq=\(lastAppliedSeq) id=\(conversationId ?? 0) \(kind)")
         }
-        // Preserve ordering: any non-text event flushes buffered streamed text first.
+        // Preserve ordering: flush buffered live updates before structural transcript events,
+        // without breaking throttling on out-of-band metadata like `usage_update`.
         switch event {
-        case .contentDelta, .thinking:
+        case .contentDelta, .thinking, .toolCallUpdate, .transcriptItemAppendText,
+             .transcriptItemAppendOutput, .unknown, .asyncTask,
+             .availableCommands, .sessionConfigOptions, .modeChanged, .grokModeChanged,
+             .configOptionRejected, .conversationStatusChanged, .promptSuggestion,
+             .forkSupported, .rewindSupported, .nativeSideCapability, .sessionStarted,
+             .conversationLinked, .permissionResolved, .questionResolved, .planApprovalResolved:
             break
         default:
             flushPendingText()
@@ -1837,13 +3008,18 @@ final class ChatSession: ObservableObject {
         case .toolCall(let info):
             if agentType == "codex", info.isStartupReport { return }
             upsertTool(info)
-            if info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+            if !mergeCodex(info), info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
-            isPrompting = true
+            if !isPrompting { isPrompting = true }
             refreshActivityCommand()
         case .toolCallUpdate(let toolCallId, let title, let status, let content, let rawInput, let rawOutput, let append, let childId):
-            updateTool(
+            // ACP can send a compaction entirely as updates, including a lone completion.
+            if let title, ContextCompaction.matches(title), !toolCallId.isEmpty {
+                flushPendingText()
+                if !isPrompting && ContextCompaction.active(status ?? "") { isPrompting = true }
+            }
+            enqueueToolUpdate(
                 id: toolCallId,
                 title: title,
                 status: status,
@@ -1853,17 +3029,53 @@ final class ChatSession: ObservableObject {
                 childSessionId: childId,
                 append: append
             )
-            updateInlineSubagent(
-                toolCallId: toolCallId,
-                title: title,
-                status: status,
-                content: content,
-                rawInput: rawInput,
-                rawOutput: rawOutput,
-                childSessionId: childId,
-                append: append
+        case .transcriptItemUpsert(let item):
+            applyTranscriptItem(item)
+        case .transcriptItemAppendText(let itemId, let channel, let from, let text):
+            applyTranscriptAppendText(itemId: itemId, channel: channel, from: from, text: text)
+        case .transcriptItemAppendOutput(let itemId, let text, let replace):
+            enqueueToolUpdate(
+                id: itemId,
+                title: nil,
+                status: nil,
+                content: text,
+                rawInput: nil,
+                rawOutput: text,
+                childSessionId: nil,
+                append: !replace
             )
-            refreshActivityCommand()
+        case .transcriptItemClose(let itemId, let status):
+            applyTranscriptItemClose(itemId: itemId, status: status)
+        case .transcriptItemRebind(let from, let to):
+            applyTranscriptItemRebind(from: from, to: to)
+        case .transcriptTurnStarted:
+            if !isPrompting {
+                promptSuggestion = nil
+                completedSummary = nil
+                isPrompting = true
+            }
+            if turnStartedAtMs == nil {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                turnStartedAtMs = nowMs
+                turnEpoch &+= 1
+                onTurnStartedChanged?(conversationId, nowMs)
+            }
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "in_progress")
+            }
+        case .transcriptRequestOpen(let requestId, let payload):
+            applyTranscriptRequestOpen(requestId: requestId, payload: payload)
+        case .transcriptRequestClosed(let requestId):
+            applyTranscriptRequestClosed(requestId: requestId)
+        case .transcriptThreadReset:
+            clearTurnState()
+        case .transcriptThreadTruncate(let itemId):
+            if let idx = liveBlocks.firstIndex(where: { $0.id == itemId }) {
+                liveBlocks.removeSubrange(idx...)
+            }
+            transcriptItems.removeValue(forKey: itemId)
+        case .connectionReplaced(let byConnectionId, let instance):
+            adoptReplacedConnection(byConnectionId: byConnectionId, instance: instance)
         case .permissionRequest(let pending):
             pendingPermission = pending
             let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
@@ -1925,14 +3137,24 @@ final class ChatSession: ObservableObject {
                              summaryText: summary, forceRefresh: true)
             }
         case .turnComplete(_, let stopReason):
-            let finalSummary = currentSummaryExcerpt()
+            let hadCompaction = liveBlocks.contains { block in
+                if case .toolCall(let tool) = block.kind {
+                    return ContextCompaction.matches(tool.title)
+                }
+                return false
+            }
+            let rawFinalSummary = ActivityPreview.finalReply(liveBlocks)
+            let finalSummary = (stopReason == "end_turn" && rawFinalSummary.isEmpty && hadCompaction)
+                ? "上下文已压缩" : rawFinalSummary
+            let endingEpoch = turnEpoch
+            let historyBeforeEnd = turns.last
             completedSummary = stopReason == "end_turn" ? finalSummary : nil
             if completedSummary == nil { promptSuggestion = nil }
             clearTurnState()
             let finalSubagentStatus = stopReason == "cancelled" ? "cancelled" : "completed"
             finalizeRunningInlineSubagents(status: finalSubagentStatus)
             if let id = conversationId {
-                onConversationStatusChanged?(id, stopReason == "cancelled" ? "cancelled" : (stopReason == "end_turn" ? "completed" : "error"))
+                onConversationStatusChanged?(id, stopReason == "end_turn" ? "pending_review" : "cancelled")
             }
             let state: String
             let label: String
@@ -1941,7 +3163,7 @@ final class ChatSession: ObservableObject {
                 label = "已停止生成"
             } else if stopReason == "end_turn" {
                 state = CodegActivityState.completed
-                label = "回复已完成"
+                label = (rawFinalSummary.isEmpty && hadCompaction) ? "上下文已压缩" : "回复已完成"
             } else {
                 state = CodegActivityState.failed
                 label = "执行异常结束"
@@ -1955,8 +3177,19 @@ final class ChatSession: ObservableObject {
             )
             turnStartedAtMs = nil
             onTurnStartedChanged?(conversationId, nil)
+            if activityObserver && !finalSummary.isEmpty { return }
             Task { [weak self] in
                 await self?.loadHistory()
+                if let self, !self.stopped, self.turnEpoch == endingEpoch, !self.isPrompting,
+                   self.completedSummary?.isEmpty == true, let persisted = self.turns.last,
+                   persisted.role == "assistant", persisted != historyBeforeEnd {
+                    let reply = ActivityPreview.persistedReply(persisted.blocks)
+                    if !reply.isEmpty {
+                        self.completedSummary = reply
+                        self.emitActivity(state: CodegActivityState.completed, turnId: nil, phaseLabel: "回复已完成",
+                                          summaryText: reply, forceRefresh: true)
+                    }
+                }
                 self?.onConversationChanged?()
                 await self?.flushNextQueuedMessageIfNeeded()
             }
@@ -1977,6 +3210,8 @@ final class ChatSession: ObservableObject {
                 onConversationChanged?()
                 Task { [weak self] in await self?.loadMessageChecks() }
             }
+        case .conversationStatusChanged(let cid, let status):
+            onConversationStatusChanged?(cid, status)
         case .feedbackSubmitted(let item):
             if item.isVisible {
                 var resolved = item
@@ -1999,21 +3234,41 @@ final class ChatSession: ObservableObject {
             showTransientNotice("插话失败：\(message)")
         case .userMessage(let message):
             let text = joinedUserText(message)
-            if message.isInterjection(promptId: promptMessageId, hasLiveOutput: !liveBlocks.isEmpty, isPrompting: isPrompting) {
-                liveBlocks.adoptFeedback(LiveFeedbackBubble(id: message.messageId, text: text ?? "",
-                                                           images: extractedUserImages(message), status: "delivered"))
-                return
+            let imgs = extractedUserImages(message)
+            // Match only ambiguous user_message echoes by payload. Explicit feedback
+            // operations with identical content still own distinct server IDs.
+            if message.messageId != promptMessageId {
+                let existing = liveBlocks.contains { $0.id == "steering-\(message.messageId)" }
+                if !existing, text != nil || !imgs.isEmpty {
+                    let data = imgs.map(\.data)
+                    if promptMessageId != nil, text == pendingUserText,
+                       data == pendingUserImages.map(\.data) { return }
+                    if liveBlocks.contains(where: { block in
+                        guard case .steering(let note) = block.kind else { return false }
+                        return note.text == (text ?? "") && note.images.map(\.data) == data
+                    }) { return }
+                }
+                // Streamed steps alone do not prove that the first prompt has arrived.
+                if existing || (promptMessageId != nil && message.isInterjection(
+                    promptId: promptMessageId, hasLiveOutput: !liveBlocks.isEmpty, isPrompting: isPrompting
+                )) {
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(id: message.messageId, text: text ?? "",
+                                                               images: imgs, status: "delivered"))
+                    return
+                }
+                consumedFeedbackIds.removeAll()
             }
-            consumedFeedbackIds.removeAll()
             promptMessageId = message.messageId
             promptSuggestion = nil
             completedSummary = nil
             if let text, text != optimisticUserText {
                 pendingUserText = text
             }
-            let imgs = extractedUserImages(message)
             if !imgs.isEmpty {
                 pendingUserImages = imgs
+            }
+            if let id = conversationId {
+                onConversationStatusChanged?(id, "in_progress")
             }
         case .error(let message, let code):
             let endedCompaction = isCompacting
@@ -2028,27 +3283,96 @@ final class ChatSession: ObservableObject {
             }
         case .statusChanged(let status):
             let endedCompaction = isCompacting && ["error", "idle", "closed", "ready"].contains(status)
-            if endedCompaction { isPrompting = false }
+            if endedCompaction {
+                if status == "idle" || status == "ready" {
+                    for index in liveBlocks.indices {
+                        if case .toolCall(var tool) = liveBlocks[index].kind,
+                           ContextCompaction.matches(tool.title),
+                           ContextCompaction.active(tool.status) {
+                            tool.status = "completed"
+                            liveBlocks[index].kind = .toolCall(tool)
+                        }
+                    }
+                }
+                isPrompting = false
+            }
             if status == "prompting" {
-                if !isPrompting { promptSuggestion = nil; completedSummary = nil }
-                isPrompting = true
+                if !isPrompting {
+                    promptSuggestion = nil
+                    completedSummary = nil
+                    isPrompting = true
+                }
+                if let id = conversationId {
+                    onConversationStatusChanged?(id, "in_progress")
+                }
                 emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(), summaryText: currentSummaryExcerpt())
             } else if status == "error" {
                 emitActivity(state: CodegActivityState.failed, turnId: nil, phaseLabel: "连接出错", summaryText: errorMessage ?? "连接已中断", forceRefresh: true)
                 if turnStartedAtMs != nil {
                     turnStartedAtMs = nil
                     onTurnStartedChanged?(conversationId, nil)
+                    if let id = conversationId {
+                        onConversationStatusChanged?(id, "cancelled")
+                    }
+                }
+            } else if status == "disconnected" {
+                if isPrompting || turnStartedAtMs != nil {
+                    isPrompting = false
+                    isCancelling = false
+                    cancelGuardTask?.cancel()
+                    cancelGuardTask = nil
+                    turnStartedAtMs = nil
+                    onTurnStartedChanged?(conversationId, nil)
+                    if let id = conversationId {
+                        onConversationStatusChanged?(id, "cancelled")
+                    }
+                    finalizeRunningInlineSubagents(status: "cancelled")
+                    emitActivity(
+                        state: CodegActivityState.cancelled,
+                        turnId: nil,
+                        phaseLabel: "连接已断开",
+                        summaryText: "",
+                        forceRefresh: true
+                    )
                 }
             } else if endedCompaction || status == "closed", turnStartedAtMs != nil {
+                if endedCompaction && (status == "idle" || status == "ready") {
+                    emitActivity(
+                        state: CodegActivityState.completed,
+                        turnId: nil,
+                        phaseLabel: "上下文已压缩",
+                        summaryText: "上下文已压缩",
+                        forceRefresh: true
+                    )
+                }
+                if status == "closed" {
+                    isPrompting = false
+                    isCancelling = false
+                }
                 turnStartedAtMs = nil
                 onTurnStartedChanged?(conversationId, nil)
+                if status == "closed", let id = conversationId {
+                    onConversationStatusChanged?(id, "cancelled")
+                }
+            } else if isCancelling && (status == "idle" || status == "ready") {
+                // 用户已触发停止且服务端回到空闲态时，立即收敛本地状态并刷新历史。
+                let endingEpoch = turnEpoch
+                settleCancelledLocally(endingEpoch: endingEpoch)
+                Task { [weak self] in
+                    await self?.loadHistory()
+                    self?.onConversationChanged?()
+                }
             }
         case .planUpdate(let entries):
             replacePlan(entries)
+            if isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil {
+                emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: "更新计划",
+                             summaryText: currentSummaryExcerpt())
+            }
         case .sessionConfigOptions(let options):
-            configOptions = options
+            if configOptions != options { configOptions = options }
         case .availableCommands(let commands):
-            availableCommands = commands
+            if availableCommands != commands { availableCommands = commands }
         case .interactionResult(let result):
             if result.isInterjection {
                 let turnActive = isPrompting || pendingUserText != nil || !pendingUserImages.isEmpty || !liveBlocks.isEmpty
@@ -2065,23 +3389,25 @@ final class ChatSession: ObservableObject {
                 noteInteractionResult(result)
             }
         case .nativeSideCapability(let available):
-            nativeSideAvailable = available
+            if nativeSideAvailable != available { nativeSideAvailable = available }
         case .modeChanged(let modeId):
-            if let existing = modes {
-                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
-            } else {
-                modes = SessionModeStateInfo(currentModeId: modeId, availableModes: [])
+            if modes?.currentModeId != modeId {
+                if let existing = modes {
+                    modes = SessionModeStateInfo(currentModeId: modeId, availableModes: existing.availableModes)
+                } else {
+                    modes = SessionModeStateInfo(currentModeId: modeId, availableModes: [])
+                }
             }
         case .grokModeChanged(let permissionMode, _):
-            if let existing = modes {
+            if let existing = modes, existing.currentModeId != permissionMode {
                 modes = SessionModeStateInfo(currentModeId: permissionMode, availableModes: existing.availableModes)
             }
         case .configOptionRejected(let optionName, let requested, let actual):
             noticeMessage = "\(optionName) 无法设为 \(requested)，已保持 \(actual)"
         case .forkSupported(let supported):
-            supportsFork = supported
+            if supportsFork != supported { supportsFork = supported }
         case .rewindSupported(let supported):
-            supportsRewind = supported
+            if supportsRewind != supported { supportsRewind = supported }
         case .asyncTask(let delta):
             applyAsyncTaskDelta(delta)
         case .unknown:
@@ -2090,11 +3416,382 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    // MARK: - Scheme A 转写事件处理
+
+    private func applyTranscriptItem(_ item: TranscriptItemPayload) {
+        if item.status == "retracted" {
+            transcriptItems.removeValue(forKey: item.id)
+            liveBlocks.removeAll { $0.id == item.id }
+            return
+        }
+
+        switch item.type {
+        case "reasoning", "assistant_text":
+            let isThinking = item.type == "reasoning"
+            let incoming = item.text ?? ""
+            let previous = transcriptItems[item.id]
+            transcriptItems[item.id] = TranscriptItemMeta(
+                kind: item.type,
+                parentId: item.parentId ?? previous?.parentId,
+                textBytes: incoming.utf8.count,
+                lastText: incoming
+            )
+            let delta: String
+            if let prev = previous {
+                if incoming.hasPrefix(prev.lastText) {
+                    delta = String(incoming.dropFirst(prev.lastText.count))
+                } else if incoming == prev.lastText {
+                    delta = ""
+                } else {
+                    delta = ""
+                }
+            } else {
+                delta = incoming
+            }
+            if !delta.isEmpty {
+                let parent = item.parentId ?? previous?.parentId
+                if let parent, !parent.isEmpty {
+                    appendSubagentText(toolCallId: parent, text: delta, thinking: isThinking)
+                } else {
+                    enqueueText(delta, thinking: isThinking)
+                    if !isPrompting { isPrompting = true }
+                    emitTextActivity(thinking: isThinking)
+                }
+            }
+
+        case "tool_call":
+            guard let info = item.toolCall else { return }
+            if agentType == "codex", info.isStartupReport { return }
+            transcriptItems[item.id] = TranscriptItemMeta(
+                kind: "tool_call",
+                parentId: item.parentId,
+                textBytes: (item.inputStreaming ?? "").utf8.count,
+                lastText: item.inputStreaming ?? ""
+            )
+            let alreadyExists = liveBlocks.contains { block in
+                if case .toolCall(let current) = block.kind { return current.id == info.id }
+                return false
+            }
+            if alreadyExists {
+                enqueueToolUpdate(
+                    id: info.id,
+                    title: info.title.isEmpty ? nil : info.title,
+                    status: info.status.isEmpty ? nil : info.status,
+                    content: info.content,
+                    rawInput: info.rawInput,
+                    rawOutput: info.rawOutput,
+                    childSessionId: info.childSessionId,
+                    append: false
+                )
+            } else {
+                upsertTool(info)
+                if !mergeCodex(info),
+                   info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
+                    upsertInlineSubagent(from: info)
+                }
+                refreshActivityCommand()
+            }
+            if !isPrompting { isPrompting = true }
+
+        case "todo":
+            if !item.todoEntries.isEmpty {
+                replacePlan(item.todoEntries)
+                if isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil {
+                    emitActivity(
+                        state: CodegActivityState.running,
+                        turnId: nil,
+                        phaseLabel: "更新计划",
+                        summaryText: currentSummaryExcerpt()
+                    )
+                }
+            }
+
+        case "plan":
+            let incoming = item.text ?? ""
+            transcriptItems[item.id] = TranscriptItemMeta(
+                kind: "plan",
+                parentId: item.parentId,
+                textBytes: incoming.utf8.count,
+                lastText: incoming
+            )
+
+        case "user_message":
+            let message = PendingUserMessage(messageId: item.opId ?? item.id, blocks: item.userBlocks)
+            let text = joinedUserText(message)
+            let imgs = extractedUserImages(message)
+            if item.userSource == "steer" {
+                let data = imgs.map(\.data)
+                let duplicate = liveBlocks.contains { block in
+                    guard case .steering(let note) = block.kind else { return false }
+                    return note.id == item.id || note.id == (item.opId ?? "")
+                        || (note.text == (text ?? "") && note.images.map(\.data) == data)
+                }
+                if !duplicate {
+                    liveBlocks.adoptFeedback(LiveFeedbackBubble(
+                        id: item.opId ?? item.id,
+                        text: text ?? "",
+                        images: imgs,
+                        status: "delivered"
+                    ))
+                } else {
+                    // 已存在乐观气泡时仅推进其状态为已送达，不重复插入。
+                    for index in liveBlocks.indices {
+                        guard case .steering(var note) = liveBlocks[index].kind else { continue }
+                        if note.id == item.id || note.id == (item.opId ?? "")
+                            || (note.text == (text ?? "") && note.images.map(\.data) == data) {
+                            note.status = LiveFeedbackBubble.mergedStatus(old: note.status, incoming: "delivered")
+                            liveBlocks[index].kind = .steering(note)
+                            break
+                        }
+                    }
+                }
+            } else {
+                promptMessageId = message.messageId
+                promptSuggestion = nil
+                completedSummary = nil
+                if let text, text != optimisticUserText {
+                    pendingUserText = text
+                }
+                if !imgs.isEmpty {
+                    pendingUserImages = imgs
+                }
+                if let id = conversationId {
+                    onConversationStatusChanged?(id, "in_progress")
+                }
+            }
+
+        case "subagent":
+            if let parentId = item.parentId, !parentId.isEmpty {
+                updateInlineSubagent(
+                    toolCallId: parentId,
+                    title: item.subagentTitle,
+                    status: item.status == "in_progress" ? "running" : item.status,
+                    content: nil,
+                    rawInput: nil,
+                    rawOutput: nil,
+                    childSessionId: item.subagentChildSessionId,
+                    append: false
+                )
+            }
+
+        case "background_task":
+            if let delta = item.asyncTask {
+                applyAsyncTaskDelta(delta)
+            }
+
+        case "notice":
+            if let text = item.noticeText, !text.isEmpty {
+                showTransientNotice(text)
+            }
+
+        case "error":
+            if let message = item.errorMessage, !message.isEmpty {
+                errorMessage = message
+            }
+
+        case "unmodelled":
+            if item.unmodelledFrame == "context_compaction" {
+                let status = item.status
+                if !isPrompting && ContextCompaction.active(status) {
+                    isPrompting = true
+                }
+                enqueueToolUpdate(
+                    id: item.id,
+                    title: "context_compaction",
+                    status: status,
+                    content: nil,
+                    rawInput: nil,
+                    rawOutput: nil,
+                    childSessionId: nil,
+                    append: false
+                )
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func applyTranscriptAppendText(itemId: String, channel: String, from: Int?, text: String) {
+        guard !text.isEmpty else { return }
+        if channel == "input" {
+            // 工具参数流式片段归属于工具输入频道，不得渲染到正文气泡。
+            if var meta = transcriptItems[itemId], meta.kind == "tool_call" {
+                let delta = deduplicatedDelta(incoming: text, from: from, existingBytes: meta.textBytes)
+                guard !delta.isEmpty else { return }
+                meta.textBytes += delta.utf8.count
+                meta.lastText += delta
+                transcriptItems[itemId] = meta
+                enqueueToolUpdate(
+                    id: itemId,
+                    title: nil,
+                    status: nil,
+                    content: nil,
+                    rawInput: meta.lastText,
+                    rawOutput: nil,
+                    childSessionId: nil,
+                    append: false
+                )
+            }
+            return
+        }
+
+        var meta = transcriptItems[itemId] ?? TranscriptItemMeta(
+            kind: "assistant_text",
+            parentId: nil,
+            textBytes: 0,
+            lastText: ""
+        )
+        let delta = deduplicatedDelta(incoming: text, from: from, existingBytes: meta.textBytes)
+        guard !delta.isEmpty else { return }
+        meta.textBytes += delta.utf8.count
+        meta.lastText += delta
+        transcriptItems[itemId] = meta
+
+        if meta.kind == "plan" {
+            return
+        }
+        let isThinking = meta.kind == "reasoning"
+        if let parent = meta.parentId, !parent.isEmpty {
+            appendSubagentText(toolCallId: parent, text: delta, thinking: isThinking)
+            return
+        }
+        enqueueText(delta, thinking: isThinking)
+        if !isPrompting { isPrompting = true }
+        emitTextActivity(thinking: isThinking)
+    }
+
+    private func applyTranscriptItemClose(itemId: String, status: String) {
+        if status == "retracted" {
+            transcriptItems.removeValue(forKey: itemId)
+            liveBlocks.removeAll { $0.id == itemId }
+            return
+        }
+        guard let meta = transcriptItems[itemId] else { return }
+        if meta.kind == "tool_call" {
+            enqueueToolUpdate(
+                id: itemId,
+                title: nil,
+                status: status,
+                content: nil,
+                rawInput: nil,
+                rawOutput: nil,
+                childSessionId: nil,
+                append: false
+            )
+        }
+    }
+
+    private func applyTranscriptItemRebind(from: String, to: String) {
+        guard !from.isEmpty, !to.isEmpty, from != to else { return }
+        if let meta = transcriptItems.removeValue(forKey: from) {
+            transcriptItems[to] = meta
+        }
+        for index in liveBlocks.indices {
+            if case .toolCall(var info) = liveBlocks[index].kind, info.id == from {
+                info.id = to
+                liveBlocks[index] = LiveBlock(id: to, kind: .toolCall(info))
+            }
+        }
+    }
+
+    private func applyTranscriptRequestOpen(requestId: String, payload: TranscriptRequestPayload) {
+        switch payload {
+        case .permission(let pending):
+            transcriptRequestKinds[requestId] = "permission"
+            pendingPermission = pending
+            let allowOpt = pending.options.first(where: { !isRejectOption($0.kind) })?.optionId
+            let denyOpt = pending.options.first(where: { isRejectOption($0.kind) })?.optionId
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.requestId,
+                phaseLabel: "等待权限审批",
+                summaryText: pending.toolCallTitle ?? "需要你的确认才能继续",
+                pendingActionTitle: pending.toolCallTitle ?? "需要你的确认才能继续",
+                pendingRequestId: pending.requestId,
+                pendingAllowOptionId: allowOpt,
+                pendingDenyOptionId: denyOpt,
+                forceRefresh: true
+            )
+        case .question(let pending):
+            transcriptRequestKinds[requestId] = "question"
+            pendingQuestion = pending
+            let firstQ = pending.questions.first?.question ?? "智能体提出了一个问题"
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.questionId,
+                phaseLabel: "智能体询问",
+                summaryText: firstQ,
+                pendingActionTitle: firstQ,
+                pendingRequestId: pending.questionId,
+                forceRefresh: true
+            )
+        case .planApproval(let pending):
+            transcriptRequestKinds[requestId] = "plan"
+            pendingPlanApproval = pending
+            let preview = String(pending.planMarkdown.prefix(120))
+            emitActivity(
+                state: CodegActivityState.waiting,
+                turnId: pending.approvalId,
+                phaseLabel: "计划待批准",
+                summaryText: preview,
+                pendingActionTitle: preview.isEmpty ? "请确认执行计划" : preview,
+                pendingRequestId: pending.approvalId,
+                forceRefresh: true
+            )
+        }
+    }
+
+    private func applyTranscriptRequestClosed(requestId: String) {
+        let kind = transcriptRequestKinds.removeValue(forKey: requestId)
+        var cleared = false
+        if pendingPermission?.requestId == requestId {
+            pendingPermission = nil
+            cleared = true
+        }
+        if pendingQuestion?.questionId == requestId {
+            pendingQuestion = nil
+            cleared = true
+        }
+        if pendingPlanApproval?.approvalId == requestId {
+            pendingPlanApproval = nil
+            cleared = true
+        }
+        guard cleared, isPrompting else { return }
+        let label = kind == "plan" ? "正在执行计划" : "已继续执行"
+        emitActivity(
+            state: CodegActivityState.running,
+            turnId: nil,
+            phaseLabel: label,
+            summaryText: currentSummaryExcerpt(),
+            forceRefresh: true
+        )
+    }
+
+    /// 按 `from` UTF-8 字节偏移裁剪重复片段，防止重放或快照补发导致文字重复。
+    private func deduplicatedDelta(incoming: String, from: Int?, existingBytes: Int) -> String {
+        guard let from, from < existingBytes else { return incoming }
+        let overlap = existingBytes - from
+        let utf8 = incoming.utf8
+        guard overlap < utf8.count else { return "" }
+        guard let start = utf8.index(utf8.startIndex, offsetBy: overlap, limitedBy: utf8.endIndex) else {
+            return ""
+        }
+        return String(decoding: utf8[start...], as: UTF8.self)
+    }
+
     // MARK: - Live Activity Excerpt Helpers
 
-    private func refreshActivityCommand() {
+    private func refreshActivityCommand(inputChanged: Bool = false, statusChanged: Bool = false) {
         let next = ActivityPreview.command(in: liveBlocks)
-        guard next != activityCommand else { return }
+        let detail = ActivityPreview.detail(for: liveBlocks)
+        let compactionStatusChanged = statusChanged && liveBlocks.contains { block in
+            if case .toolCall(let tool) = block.kind { return ContextCompaction.matches(tool.title) }
+            return false
+        }
+        guard inputChanged || compactionStatusChanged || next != activityCommand || detail != activityDetail || activityBlockID != liveBlocks.last?.id else { return }
+        activityBlockID = liveBlocks.last?.id
+        activityDetail = detail
         activityCommand = next
         guard isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
         emitActivity(state: CodegActivityState.running, turnId: nil, phaseLabel: currentPhaseLabel(),
@@ -2104,6 +3801,11 @@ final class ChatSession: ObservableObject {
     private func currentPhaseLabel() -> String {
         for block in liveBlocks.reversed() {
             switch block.kind {
+            case .toolCall(let tool):
+                if ContextCompaction.matches(tool.title) {
+                    return ContextCompaction.active(tool.status) ? "正在压缩上下文" : "上下文已压缩"
+                }
+                return "正在执行工具"
             case .text(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 return "正在回复"
             case .thinking(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
@@ -2119,7 +3821,7 @@ final class ChatSession: ObservableObject {
         for block in liveBlocks.reversed() {
             switch block.kind {
             case .text(let text), .thinking(let text):
-                let line = ActivityPreview.latestLine(text, limit: 72)
+                let line = ActivityPreview.latestLine(text, limit: 140)
                 if !line.isEmpty { return line }
             default: continue
             }
@@ -2176,9 +3878,18 @@ final class ChatSession: ObservableObject {
         ))
     }
 
+    private func mergeCodex(_ info: ToolCallInfo) -> Bool {
+        guard agentType == "codex" else { return false }
+        var rows = subagents
+        guard NativeChildEvent.mergeCodex(call: info.id, name: info.title, input: info.rawInput,
+                                          output: info.rawOutput ?? info.content, date: Date(), into: &rows) else { return false }
+        if rows != subagents { subagents = rows }
+        return true
+    }
+
     private func syncLiveSubagentsFromBlocks() {
         for block in liveBlocks {
-            if case .toolCall(let info) = block.kind,
+            if case .toolCall(let info) = block.kind, !mergeCodex(info),
                info.childSessionId != nil || Self.isSubagentTool(name: info.title, kind: info.kind, input: info.rawInput) {
                 upsertInlineSubagent(from: info)
             }
@@ -2194,18 +3905,23 @@ final class ChatSession: ObservableObject {
                 }
             }
         }
+        var updated = subagents
+        var results: [String: (String?, Bool, String?)] = [:]
         for turn in turns {
-            var results: [String: (String?, Bool, String?)] = [:]
             for block in turn.blocks {
                 if case .toolResult(let id, let output, let isError, let childId) = block, let id, !id.isEmpty {
                     results[id] = (output, isError, childId)
                 }
             }
+        }
+        for turn in turns {
             for (index, block) in turn.blocks.enumerated() {
                 guard case .toolUse(let rawId, let name, let input, let status, let nativeId) = block else { continue }
                 let childId = nativeId ?? rawId.flatMap { results[$0]?.2 }
-                guard childId != nil || Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
                 let toolId = rawId ?? "hist-\(turn.id)-\(index)"
+                if agentType == "codex", NativeChildEvent.mergeCodex(call: toolId, name: name, input: input,
+                    output: results[toolId]?.0, date: ChineseTime.parseDate(turn.timestamp), into: &updated, historical: true) { continue }
+                guard childId != nil || Self.isSubagentTool(name: name, kind: nil, input: input) else { continue }
                 let itemId = "tool-\(toolId)"
                 let matched = rawId.flatMap { results[$0] }
                 let parsed = Self.extractSubagentMeta(name: name, input: input)
@@ -2223,17 +3939,18 @@ final class ChatSession: ObservableObject {
                     resolvedStatus = "cancelled"
                 }
                 let output = matched?.0 ?? ""
-                if let idx = subagents.firstIndex(where: { $0.id == itemId }) {
-                    if let childId { subagents[idx].childSessionId = childId }
-                    subagents[idx].title = parsed.title
-                    subagents[idx].agentName = parsed.agentName
-                    if subagents[idx].prompt == nil { subagents[idx].prompt = parsed.prompt }
-                    subagents[idx].status = resolvedStatus
-                    if !output.isEmpty && subagents[idx].outputText.isEmpty {
-                        subagents[idx].outputText = output
+                if let idx = updated.firstIndex(where: { $0.id == itemId }) {
+                    if let childId { updated[idx].childSessionId = childId }
+                    if updated[idx].activityDate == nil { updated[idx].activityDate = ChineseTime.parseDate(turn.timestamp) }
+                    updated[idx].title = parsed.title
+                    updated[idx].agentName = parsed.agentName
+                    if updated[idx].prompt == nil { updated[idx].prompt = parsed.prompt }
+                    updated[idx].status = resolvedStatus
+                    if !output.isEmpty && (updated[idx].outputText.isEmpty || NativeChildEvent.background(output) != nil) {
+                        updated[idx].outputText = output
                     }
                 } else {
-                    subagents.append(SubagentItem(
+                    updated.append(SubagentItem(
                         id: itemId,
                         source: .inlineTool(toolCallId: toolId),
                         title: parsed.title,
@@ -2244,11 +3961,12 @@ final class ChatSession: ObservableObject {
                         outputText: output,
                         toolCalls: [],
                         childConversationId: nil,
-                        childSessionId: childId
+                        childSessionId: childId, activityDate: ChineseTime.parseDate(turn.timestamp)
                     ))
                 }
             }
         }
+        if updated != subagents { subagents = updated }
     }
 
     private func upsertInlineSubagent(from info: ToolCallInfo) {
@@ -2276,7 +3994,7 @@ final class ChatSession: ObservableObject {
             outputText: out,
             toolCalls: [],
             childConversationId: nil,
-            childSessionId: info.childSessionId
+            childSessionId: info.childSessionId, activityDate: Date()
         ))
     }
 
@@ -2351,13 +4069,13 @@ final class ChatSession: ObservableObject {
             thinkingText: thinking ? text : "",
             outputText: thinking ? "" : text,
             toolCalls: [],
-            childConversationId: nil
+            childConversationId: nil, activityDate: Date()
         ))
     }
 
     private func finalizeRunningInlineSubagents(status: String) {
         for idx in subagents.indices {
-            if case .inlineTool = subagents[idx].source, subagents[idx].isRunning {
+            if case .inlineTool = subagents[idx].source, subagents[idx].childSessionId == nil, subagents[idx].isRunning {
                 subagents[idx].status = status
             }
         }
@@ -2402,7 +4120,7 @@ final class ChatSession: ObservableObject {
     private static let strictSubagentTools: Set<String> = [
         "delegate_to_agent",
         "invoke_subagent",
-        "spawn_agent",
+        "spawn_agent", "spawnagent",
         "spawn_subagent",
         "run_subagent",
         "start_subagent",
@@ -2452,6 +4170,7 @@ final class ChatSession: ObservableObject {
         let prompt = (dict["prompt"] as? String)
             ?? (dict["task"] as? String)
             ?? (dict["instructions"] as? String)
+            ?? (dict["message"] as? String)
         let agent = (dict["subagent_type"] as? String)
             ?? (dict["agent_type"] as? String)
             ?? (dict["typeName"] as? String)
@@ -2474,18 +4193,83 @@ final class ChatSession: ObservableObject {
 
     // MARK: - Live blocks
 
-    /// Streamed text is coalesced to ~20fps so per-token deltas do not re-render the
+    /// Streamed text is coalesced to 8–17fps so per-token deltas do not re-render the
     /// transcript (and push a Live Activity update) for every character.
     private func enqueueText(_ text: String, thinking: Bool) {
         guard !text.isEmpty else { return }
-        if let last = pendingTextChunks.last, last.thinking == thinking {
-            pendingTextChunks[pendingTextChunks.count - 1] = (text: last.text + text, thinking: thinking)
+        if pendingTextChunks.last?.thinking == thinking {
+            pendingTextChunks[pendingTextChunks.count - 1].text.append(text)
         } else {
             pendingTextChunks.append((text: text, thinking: thinking))
         }
+        scheduleLiveFlush()
+    }
+
+    private static let terminalToolStatuses: Set<String> = [
+        "completed", "failed", "cancelled", "canceled", "done", "success", "stopped",
+    ]
+
+    private func enqueueToolUpdate(
+        id: String,
+        title: String?,
+        status: String?,
+        content: String?,
+        rawInput: String?,
+        rawOutput: String?,
+        childSessionId: String?,
+        append: Bool
+    ) {
+        var entry = pendingToolUpdates[id] ?? PendingToolUpdate()
+        if pendingToolUpdates[id] == nil {
+            pendingToolOrder.append(id)
+        }
+        if let title { entry.title = title }
+        if let status {
+            entry.status = status
+            entry.statusChanged = true
+        }
+        if let content { entry.content = content }
+        if let rawInput {
+            entry.rawInput = rawInput
+            entry.inputChanged = true
+        }
+        if let rawOutput {
+            if append {
+                if let existing = entry.rawOutput {
+                    entry.rawOutput = existing + rawOutput
+                } else {
+                    entry.rawOutput = rawOutput
+                    entry.appendOutput = true
+                }
+            } else {
+                entry.rawOutput = rawOutput
+                entry.appendOutput = false
+            }
+        }
+        if let childSessionId { entry.childSessionId = childSessionId }
+        pendingToolUpdates[id] = entry
+
+        let isTerminal = status.map { Self.terminalToolStatuses.contains($0.lowercased()) } ?? false
+        if isTerminal || title.map(ContextCompaction.matches) == true {
+            flushPendingText()
+        } else {
+            scheduleLiveFlush()
+        }
+    }
+
+    private func scheduleLiveFlush() {
         guard textFlushTask == nil else { return }
+        let delay: UInt64
+        if liveBlocks.count >= 24 {
+            delay = 120_000_000
+        } else {
+            switch liveBlocks.last?.kind {
+            case .text(let value), .thinking(let value): delay = value.utf8.count > 4096 ? 120_000_000 : 60_000_000
+            default: delay = 60_000_000
+            }
+        }
         textFlushTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled else { return }
             self?.flushPendingText()
         }
@@ -2494,29 +4278,92 @@ final class ChatSession: ObservableObject {
     private func flushPendingText() {
         textFlushTask?.cancel()
         textFlushTask = nil
-        guard !pendingTextChunks.isEmpty else { return }
+        let hasText = !pendingTextChunks.isEmpty
+        let hasTools = !pendingToolOrder.isEmpty
+        guard hasText || hasTools else { return }
         let chunks = pendingTextChunks
+        let toolOrder = pendingToolOrder
+        let toolUpdates = pendingToolUpdates
         pendingTextChunks.removeAll()
+        pendingToolOrder.removeAll()
+        pendingToolUpdates.removeAll()
+
         var blocks = liveBlocks
         for chunk in chunks {
             appendText(chunk.text, thinking: chunk.thinking, to: &blocks)
         }
+        var flushedTools: [(id: String, update: PendingToolUpdate, merged: ToolCallInfo?)] = []
+        var anyInputChanged = false
+        var anyStatusChanged = false
+        for id in toolOrder {
+            guard let update = toolUpdates[id] else { continue }
+            let merged = applyToolUpdate(
+                id: id,
+                title: update.title,
+                status: update.status,
+                content: update.content,
+                rawInput: update.rawInput,
+                rawOutput: update.rawOutput,
+                childSessionId: update.childSessionId,
+                append: update.appendOutput,
+                in: &blocks
+            )
+            flushedTools.append((id: id, update: update, merged: merged))
+            if update.inputChanged { anyInputChanged = true }
+            if update.statusChanged { anyStatusChanged = true }
+        }
         liveBlocks = blocks
+
+        for item in flushedTools {
+            if let merged = item.merged, mergeCodex(merged) {
+                continue
+            }
+            updateInlineSubagent(
+                toolCallId: item.id,
+                title: item.update.title,
+                status: item.update.status,
+                content: item.update.content,
+                rawInput: item.update.rawInput,
+                rawOutput: item.update.rawOutput,
+                childSessionId: item.update.childSessionId,
+                append: item.update.appendOutput
+            )
+        }
+        if !flushedTools.isEmpty {
+            refreshActivityCommand(inputChanged: anyInputChanged, statusChanged: anyStatusChanged)
+        }
     }
 
     private func clearPendingText() {
+        cancelTrailingActivity()
         textFlushTask?.cancel()
         textFlushTask = nil
         pendingTextChunks.removeAll()
+        pendingToolOrder.removeAll()
+        pendingToolUpdates.removeAll()
+    }
+
+    private func cancelTrailingActivity() {
+        trailingActivity?.cancel()
+        trailingActivity = nil
     }
 
     private func emitTextActivity(thinking: Bool) {
-        let now = Date()
-        if lastTextActivityThinking != thinking {
-            lastTextActivityThinking = thinking
-            lastTextActivityAt = .distantPast
+        guard !stopped, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let remaining = 1 - (now - lastTextActivityAt)
+        if lastTextActivityThinking == thinking, remaining > 0 {
+            guard trailingActivity == nil else { return }
+            trailingActivity = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(remaining))
+                guard !Task.isCancelled, let self else { return }
+                self.trailingActivity = nil
+                guard self.isPrompting else { return }
+                self.emitTextActivity(thinking: thinking)
+            }
+            return
         }
-        guard now.timeIntervalSince(lastTextActivityAt) >= 1.0 else { return }
+        lastTextActivityThinking = thinking
         lastTextActivityAt = now
         flushPendingText()
         emitActivity(
@@ -2556,7 +4403,7 @@ final class ChatSession: ObservableObject {
         liveBlocks.append(LiveBlock(id: info.id, kind: .toolCall(info)))
     }
 
-    private func updateTool(
+    private func applyToolUpdate(
         id: String,
         title: String?,
         status: String?,
@@ -2564,13 +4411,21 @@ final class ChatSession: ObservableObject {
         rawInput: String?,
         rawOutput: String?,
         childSessionId: String?,
-        append: Bool
-    ) {
-        guard let index = liveBlocks.firstIndex(where: { block in
+        append: Bool,
+        in blocks: inout [LiveBlock]
+    ) -> ToolCallInfo? {
+        let index: Int
+        if let existing = blocks.firstIndex(where: { block in
             if case .toolCall(let current) = block.kind { return current.id == id }
             return false
-        }) else { return }
-        guard case .toolCall(var info) = liveBlocks[index].kind else { return }
+        }) {
+            index = existing
+        } else {
+            guard !id.isEmpty, let title, ContextCompaction.matches(title) else { return nil }
+            index = blocks.count
+            blocks.append(LiveBlock(id: id, kind: .toolCall(ToolCallInfo(id: id, title: title))))
+        }
+        guard case .toolCall(var info) = blocks[index].kind else { return nil }
         if let title, !ContextCompaction.matches(info.title) { info.title = title }
         if let childSessionId { info.childSessionId = childSessionId }
         if let status { info.status = status }
@@ -2584,7 +4439,8 @@ final class ChatSession: ObservableObject {
             }
         }
         if let status { info.isError = status == "failed" }
-        liveBlocks[index].kind = .toolCall(info)
+        blocks[index].kind = .toolCall(info)
+        return info
     }
 
     private func replacePlan(_ entries: [PlanEntry]) {
@@ -2639,8 +4495,11 @@ final class ChatSession: ObservableObject {
         pendingDenyOptionId: String? = nil,
         forceRefresh: Bool = false
     ) {
+        // A pending excerpt belongs to the previous phase, never to a tool, approval or completion.
+        cancelTrailingActivity()
         let session = conversationId.map(String.init) ?? agentSessionId ?? connectionIdValue ?? "0"
-        let turn = turnId ?? "turn-\(turnEpoch)"
+        // Provider request IDs are opaque. Only the deep-link turn needs URL token syntax.
+        let turn = turnId.flatMap { CodegActivityLink.isSessionToken($0) ? $0 : nil } ?? "turn-\(turnEpoch)"
         guard CodegActivityLink.isSessionToken(session), CodegActivityLink.isSessionToken(turn) else {
             return
         }
@@ -2652,6 +4511,37 @@ final class ChatSession: ObservableObject {
             turnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             onTurnStartedChanged?(conversationId, turnStartedAtMs)
         }
+        var detail: IslandDetail?
+        var allowOnce = pendingAllowOptionId
+        if state == CodegActivityState.running, let last = liveBlocks.last, case .toolCall = last.kind {
+            detail = activityDetail
+        } else if state == CodegActivityState.waiting {
+            if let permission = pendingPermission, permission.requestId == pendingRequestId {
+                let options = permission.options
+                allowOnce = options.first(where: { $0.kind == "allow_once" })?.optionId
+                let always = options.first(where: { $0.kind == "allow_always" })?.optionId
+                detail = IslandDetail(allowAlways: always, openInApp: allowOnce == nil && always == nil)
+            } else if let question = pendingQuestion, question.questionId == pendingRequestId,
+                      question.questions.count == 1, let spec = question.questions.first,
+                      spec.isSecret != true, !spec.multiSelect {
+                // AppIntent resolves the original label by index. Only shorten the button caption.
+                let choices = spec.options.map { option in
+                    let title = option.label.replacingOccurrences(of: #"(?i)\s*[（(](recommended|推荐)[）)]\s*$"#,
+                        with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return title.count > 12 ? String(title.prefix(11)) + "…" : title
+                }
+                let fits = (1...4).contains(choices.count) && Set(choices).count == choices.count &&
+                    choices.allSatisfy { !$0.isEmpty && $0.utf8.count <= 96 }
+                detail = IslandDetail(choices: fits ? choices : nil, openInApp: !fits)
+            } else { detail = IslandDetail(openInApp: true) }
+        }
+        if state == CodegActivityState.running, !newTurn {
+            let steps = ActivityPreview.steps(in: liveBlocks)
+            if !steps.isEmpty {
+                if detail == nil { detail = IslandDetail() }
+                detail?.steps = steps
+            }
+        }
         onActivity?(ActivitySignal(
             sessionId: session,
             turnId: turn,
@@ -2662,7 +4552,8 @@ final class ChatSession: ObservableObject {
             summaryText: summaryText,
             pendingActionTitle: pendingActionTitle,
             pendingRequestId: pendingRequestId,
-            pendingAllowOptionId: pendingAllowOptionId,
+            detail: detail,
+            pendingAllowOptionId: allowOnce,
             pendingDenyOptionId: pendingDenyOptionId,
             connectionId: connectionIdValue,
             startedAtMs: turnStartedAtMs,
@@ -2670,8 +4561,33 @@ final class ChatSession: ObservableObject {
             promptSuggestion: state == CodegActivityState.completed ? promptSuggestion : nil,
             newTurn: newTurn,
             agentType: agentType,
-            commandDescription: state == CodegActivityState.running ? activityCommand : nil
+            commandDescription: state == CodegActivityState.running && phaseLabel != "正在回复" && phaseLabel != "正在思考" ? activityCommand : nil
         ))
+    }
+
+    func previewWorkspace(in model: AppModel) -> String? {
+        let sameServer = serverId == model.activeServerId
+        return FilePreviewWorkspace.root(sessionPath: folderPath, folderID: folderId, lookup: { id in
+            sameServer ? model.folders.first { $0.id == id }?.path : nil
+        }, conversationID: conversationId, draft: sameServer ? model.draftFolder?.path : nil)
+    }
+
+    func recoverPreviewWorkspace() async throws -> String? {
+        guard let id = conversationId, !stopped else { return nil }
+        let fid: Int
+        if let folderId { fid = folderId }
+        else {
+            let detail = try await client.getFolderConversation(conversationId: id, tailTurns: 1)
+            guard detail.summary.id == id, conversationId == id, !stopped, !Task.isCancelled else { return nil }
+            fid = detail.summary.folderId
+        }
+        let folders = try await client.listAllFolderDetails()
+        guard !stopped, !Task.isCancelled, conversationId == id, folderId == nil || folderId == fid,
+              let folder = folders.first(where: { $0.id == fid }),
+              let path = Self.workingDirectory(folder.path) else { return nil }
+        if folderId == nil { folderId = fid }
+        if folderPath == nil { folderPath = path }
+        return folderPath
     }
 
     private static func workingDirectory(_ path: String?) -> String? {
@@ -2717,3 +4633,40 @@ final class ChatSession: ObservableObject {
         return nil
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+extension ChatSession {
+    static func fixture(long: Bool) -> ChatSession {
+        let client = CodegClient(baseURL: "https://example.invalid", token: "")
+        let chat = ChatSession(client: client, serverId: UUID(), agentType: "grok", agentDisplayName: "Grok",
+                               conversation: nil, folder: nil)
+        chat.conversationId = long ? 270 : 110
+        if ProcessInfo.processInfo.arguments.contains("-testSideAnswer") {
+            let body = String(repeating: "- 长文本与 `inline_code` 混排，检查列表换行和完整阅读。\n", count: 18)
+            chat.grokInteractions = [GrokInteractionResult(id: "answer", kind: "btw", status: "completed",
+                text: body + "\nANSWER_END")]
+        }
+        chat.isLoadingHistory = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            var blocks = [[String: String]]()
+            if long {
+                for i in 0..<81 {
+                    blocks.append(["type": "tool_use", "toolName": "Bash", "toolUseId": "t\(i)", "inputPreview": "{}"])
+                    blocks.append(["type": "tool_result", "toolUseId": "t\(i)", "outputPreview": String(repeating: "x", count: 2600)])
+                }
+                blocks.append(["type": "text", "text": String(repeating: "A long paragraph of content.\n\n", count: 46) + "| Test | Status |\n|---|---|\n| layout | ready |\n\nTAILVISIBLE"])
+            } else { blocks.append(["type": "text", "text": "SHORTVISIBLE"]) }
+            let rows: [[String: Any]] = [
+                ["id": "u", "role": "user", "blocks": [["type": "text", "text": "Question"]]],
+                ["id": "a", "role": "assistant", "blocks": blocks]
+            ]
+            chat.historyOffset = long ? 297 : 0
+            let data = try JSONSerialization.data(withJSONObject: rows)
+            chat.turns = try CodegJSON.decode([MessageTurn].self, from: data)
+            chat.isLoadingHistory = false
+        }
+        return chat
+    }
+}
+#endif

@@ -286,33 +286,61 @@ enum ToolDiffParser {
 
 // MARK: - Plan Update Tool Parser (`update_steps`, `TodoWrite`, `update_plan`)
 
-enum ToolPlanParser {
+struct ToolPlanParser {
+    private var order: [String] = []
+    private var byID: [String: PlanEntry] = [:]
+
     static func parseEntries(toolName: String, input: String?) -> [PlanEntry]? {
-        let lower = toolName.lowercased()
-        let isPlanTool = lower.contains("update_steps")
-            || lower.contains("todowrite")
-            || lower.contains("todo_write")
-            || lower.contains("update_plan")
-            || lower.contains("write_todos")
-        guard isPlanTool,
-              let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let data = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+        var parser = Self()
+        return parser.apply(toolName: toolName, input: input)
+    }
+
+    static func summary(_ entries: [PlanEntry]) -> String {
+        let done = entries.filter { $0.status == "completed" || $0.status == "done" }.count
+        let current = entries.first { $0.status == "in_progress" } ?? entries.first { $0.status == "pending" } ?? entries.last
+        return "\(done)/\(entries.count) · " + CodegPlainText.cleanSummary(current?.content ?? "更新计划", maxChars: 84)
+    }
+
+    private static let planToolNames = [
+        "updatesteps", "todowrite", "updateplan", "writetodos", "updatingplan", "更新计划",
+    ]
+
+    static func mayBePlanTool(toolName: String, input: String?) -> Bool {
+        guard let input,
+              input.contains("todos") || input.contains("plan") || input.contains("entries") || input.contains("steps") else {
+            return false
         }
-        let arr = (dict["steps"] as? [[String: Any]])
-            ?? (dict["todos"] as? [[String: Any]])
-            ?? (dict["entries"] as? [[String: Any]])
-            ?? (dict["plan"] as? [[String: Any]])
-        guard let arr, !arr.isEmpty else { return nil }
-        let entries: [PlanEntry] = arr.compactMap { item in
-            let title = (item["title"] as? String)
-                ?? (item["content"] as? String)
-                ?? (item["step"] as? String)
-                ?? (item["text"] as? String)
-                ?? ""
-            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let rawStatus = ((item["status"] as? String) ?? "pending").lowercased()
+        let normalized = toolName.lowercased().filter { $0.isLetter }
+        if planToolNames.contains(where: { normalized.contains($0) }) { return true }
+        return input.contains("\"variant\"")
+    }
+
+    static func projecting(_ blocks: [LiveBlock]) -> [LiveBlock] {
+        var parser = Self()
+        return blocks.map { block in
+            guard case .toolCall(let tool) = block.kind, !tool.isError,
+                  mayBePlanTool(toolName: tool.title, input: tool.rawInput),
+                  let entries = parser.apply(toolName: tool.title, input: tool.rawInput) else { return block }
+            return LiveBlock(id: block.id, kind: .plan(entries))
+        }
+    }
+
+    mutating func apply(toolName: String, input: String?) -> [PlanEntry]? {
+        guard Self.mayBePlanTool(toolName: toolName, input: input),
+              let input,
+              let root = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
+        let dict = (root["arguments"] as? [String: Any]) ?? (root["input"] as? [String: Any]) ?? root
+        let variant = (dict["variant"] as? String) ?? (root["variant"] as? String) ?? ""
+        let name = (toolName + " " + variant).lowercased().filter { $0.isLetter }
+        guard Self.planToolNames.contains(where: { name.contains($0) }),
+              let arr = ["steps", "todos", "entries", "plan"].compactMap({ dict[$0] as? [[String: Any]] }).first else { return nil }
+        if dict["merge"] as? Bool != true { order.removeAll(); byID.removeAll() }
+        for (index,item) in arr.enumerated() {
+            let id = (item["id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue ?? "#\(index)"
+            let prior = byID[id]
+            let title = ["title", "content", "step", "text"].compactMap { item[$0] as? String }.first ?? prior?.content ?? id
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let rawStatus = ((item["status"] as? String) ?? prior?.status ?? "pending").lowercased()
             let normalizedStatus: String
             switch rawStatus {
             case "done", "completed": normalizedStatus = "completed"
@@ -321,13 +349,14 @@ enum ToolPlanParser {
             case "skipped", "cancelled": normalizedStatus = "skipped"
             default: normalizedStatus = "pending"
             }
-            return PlanEntry(
+            if prior == nil { order.append(id) }
+            byID[id] = PlanEntry(
                 content: title,
-                priority: item["priority"] as? String,
+                priority: (item["priority"] as? String) ?? prior?.priority,
                 status: normalizedStatus
             )
         }
-        return entries.isEmpty ? nil : entries
+        return order.compactMap { byID[$0] }
     }
 }
 
@@ -359,6 +388,7 @@ struct InlineDiffCodeView: View {
             }
             .textSelection(.enabled)
             .padding(.vertical, 6)
+            .background(DisableScrollsToTop())
         }
     }
 
@@ -627,11 +657,34 @@ struct ToolStepDescriptor: Equatable {
     let kind: ToolStepKind
     let verb: String
     let target: String
+    let fullDescription: String?
     let lineRangeBadge: String?
     let metricText: String?
     let diff: ToolFileDiff?
     let extraLinesBadge: String?
     let isMonospaceTarget: Bool
+
+    init(
+        kind: ToolStepKind,
+        verb: String,
+        target: String,
+        fullDescription: String? = nil,
+        lineRangeBadge: String?,
+        metricText: String?,
+        diff: ToolFileDiff?,
+        extraLinesBadge: String?,
+        isMonospaceTarget: Bool
+    ) {
+        self.kind = kind
+        self.verb = verb
+        self.target = target
+        self.fullDescription = fullDescription
+        self.lineRangeBadge = lineRangeBadge
+        self.metricText = metricText
+        self.diff = diff
+        self.extraLinesBadge = extraLinesBadge
+        self.isMonospaceTarget = isMonospaceTarget
+    }
 
     var compactSummary: String {
         var parts = [verb]
@@ -699,6 +752,21 @@ enum ToolStepClassifier {
 
         case .command:
             let cmd = extractCommand(from: dict, fallbackTitle: rawName)
+            if let description = extractCommandDescription(from: dict),
+               description != cmd.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let singleLine = normalizedOneLine(description)
+                return ToolStepDescriptor(
+                    kind: .command,
+                    verb: "命令",
+                    target: compactOneLine(singleLine, limit: 68),
+                    fullDescription: singleLine.isEmpty ? nil : singleLine,
+                    lineRangeBadge: nil,
+                    metricText: nil,
+                    diff: nil,
+                    extraLinesBadge: nil,
+                    isMonospaceTarget: false
+                )
+            }
             let lines = cmd.replacingOccurrences(of: "\r\n", with: "\n")
                 .components(separatedBy: "\n")
                 .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -800,10 +868,12 @@ enum ToolStepClassifier {
 
         case .agent:
             let desc = firstString(dict, keys: ["Role", "role", "description", "toolSummary", "agent_type", "subagent_type", "Prompt", "prompt", "task"]) ?? ""
+            let singleLine = normalizedOneLine(desc)
             return ToolStepDescriptor(
                 kind: .agent,
                 verb: "子代理",
-                target: compactOneLine(desc, limit: 60),
+                target: compactOneLine(singleLine, limit: 60),
+                fullDescription: singleLine.isEmpty ? nil : singleLine,
                 lineRangeBadge: nil,
                 metricText: nil,
                 diff: nil,
@@ -817,10 +887,12 @@ enum ToolStepClassifier {
                 "toolSummary", "description", "Prompt", "prompt", "message", "Message",
                 "query", "task", "name", "subject", "title", "Action", "action",
             ]) ?? ""
+            let singleLine = normalizedOneLine(summary)
             return ToolStepDescriptor(
                 kind: kind,
                 verb: cleanName.isEmpty ? "工具" : cleanName,
-                target: compactOneLine(summary, limit: 64),
+                target: compactOneLine(singleLine, limit: 64),
+                fullDescription: singleLine.isEmpty ? nil : singleLine,
                 lineRangeBadge: nil,
                 metricText: nil,
                 diff: nil,
@@ -999,15 +1071,34 @@ enum ToolStepClassifier {
         return t.trimmingCharacters(in: CharacterSet(charactersIn: "'\"`"))
     }
 
-    private static func extractCommand(from dict: [String: Any]?, fallbackTitle: String) -> String {
-        if let cmd = firstString(dict, keys: ["CommandLine", "command_line", "command", "cmd", "script"]) {
-            return cmd
+    private static func extractCommandDescription(from dict: [String: Any]?) -> String? {
+        guard let dict else { return nil }
+        let sources: [[String: Any]?] = [
+            dict,
+            dict["arguments"] as? [String: Any],
+            dict["input"] as? [String: Any],
+        ]
+        for source in sources {
+            if let summary = firstString(source, keys: ["description", "toolSummary"]) {
+                return summary
+            }
         }
-        if let summary = firstString(dict, keys: ["toolSummary", "description"]) {
-            return summary
+        return nil
+    }
+
+    private static func extractCommand(from dict: [String: Any]?, fallbackTitle: String) -> String {
+        let sources: [[String: Any]?] = [
+            dict,
+            dict?["arguments"] as? [String: Any],
+            dict?["input"] as? [String: Any],
+        ]
+        for source in sources {
+            if let cmd = firstString(source, keys: ["CommandLine", "command_line", "command", "cmd", "script"]) {
+                return cmd
+            }
         }
         let lower = fallbackTitle.lowercased()
-        if lower == "run_command" || lower == "bash" || lower == "exec_command" || lower == "shell" {
+        if lower == "run_command" || lower == "run_terminal_command" || lower == "bash" || lower == "exec_command" || lower == "shell" {
             return ""
         }
         return fallbackTitle
@@ -1120,11 +1211,15 @@ enum ToolStepClassifier {
         return text
     }
 
-    private static func compactOneLine(_ raw: String, limit: Int) -> String {
-        let single = raw.replacingOccurrences(of: "\r\n", with: " ")
+    private static func normalizedOneLine(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
+    }
+
+    private static func compactOneLine(_ raw: String, limit: Int) -> String {
+        let single = normalizedOneLine(raw)
         if single.count <= limit { return single }
         return String(single.prefix(max(1, limit - 1))) + "…"
     }
@@ -1171,14 +1266,27 @@ struct ActivityRailBadge: View {
 
 // MARK: - Single Detailed Tool Timeline Row (Edit / Read / Command / Search / Generic)
 
-struct ActivityToolRow: View {
+struct ActivityToolRow: View, Equatable {
     @Environment(\.codegPalette) private var palette
     let tool: ToolPieceData
     var compactNested: Bool = false
-    @State private var expanded = false
+    var precomputedDescriptor: ToolStepDescriptor? = nil
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains("tool-\(tool.id)") ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set("tool-\(tool.id)", expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tool == rhs.tool && lhs.compactNested == rhs.compactNested
+    }
 
     private var descriptor: ToolStepDescriptor {
-        ToolStepClassifier.describe(tool)
+        precomputedDescriptor ?? ToolStepClassifier.describe(tool)
     }
 
     private var hasExpandableBody: Bool {
@@ -1188,86 +1296,103 @@ struct ActivityToolRow: View {
         return false
     }
 
+    private func toggleExpanded() {
+        guard hasExpandableBody else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            expanded.toggle()
+        }
+    }
+
     var body: some View {
         let desc = descriptor
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard hasExpandableBody else { return }
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    expanded.toggle()
-                }
-            } label: {
+            if let scrollableDesc = desc.fullDescription, !scrollableDesc.isEmpty {
+                // Keep the horizontal ScrollView outside a Button so sideways dragging pans the full description smoothly.
                 HStack(spacing: 8) {
-                    ActivityRailBadge(
-                        iconName: desc.kind.iconName,
-                        isRunning: !tool.isFinished,
-                        isError: tool.isError || tool.status == "failed",
-                        isCancelled: tool.isCancelled
-                    )
+                    HStack(spacing: 8) {
+                        ActivityRailBadge(
+                            iconName: desc.kind.iconName,
+                            isRunning: !tool.isFinished,
+                            isError: tool.isError || tool.status == "failed",
+                            isCancelled: tool.isCancelled
+                        )
+                        Text(desc.verb)
+                            .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
+                            .foregroundStyle(palette.text)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleExpanded() }
 
-                    Text(desc.verb)
-                        .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
-                        .foregroundStyle(palette.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(2)
-                        .layoutPriority(1)
-
-                    if !desc.target.isEmpty {
-                        Text(desc.target)
-                            .font(.system(size: compactNested ? 12 : 12.5, design: desc.isMonospaceTarget ? .monospaced : .default))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(scrollableDesc)
+                            .font(.system(size: compactNested ? 12 : 12.5))
                             .foregroundStyle(palette.textSecondary)
                             .lineLimit(1)
-                            .truncationMode(desc.isMonospaceTarget ? .middle : .tail)
-                    }
-
-                    if let range = desc.lineRangeBadge {
-                        Text(range)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
                             .fixedSize(horizontal: true, vertical: false)
+                            .background(DisableScrollsToTop())
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleExpanded() }
 
-                    if let extra = desc.extraLinesBadge {
-                        Text(extra)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    // Right-aligned figure: error / cancelled / diff (+N -M) / metric (61 行)
-                    if tool.isError || tool.status == "failed" {
-                        Text("失败")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(palette.destructive)
-                    } else if tool.isCancelled {
-                        Text("已中断")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.textTertiary)
-                    } else if let diff = desc.diff, (diff.additions > 0 || diff.deletions > 0) {
-                        HStack(spacing: 4) {
-                            if diff.additions > 0 {
-                                Text("+\(diff.additions)")
-                                    .foregroundStyle(palette.success)
-                            }
-                            if diff.deletions > 0 {
-                                Text("-\(diff.deletions)")
-                                    .foregroundStyle(palette.destructive)
-                            }
-                        }
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    } else if let metric = desc.metricText {
-                        Text(metric)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.textTertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                    trailingBadgesAndStatus(desc: desc)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleExpanded() }
                 }
                 .padding(.vertical, compactNested ? 4 : 5)
-                .contentShape(Rectangle())
+            } else {
+                Button {
+                    toggleExpanded()
+                } label: {
+                    HStack(spacing: 8) {
+                        ActivityRailBadge(
+                            iconName: desc.kind.iconName,
+                            isRunning: !tool.isFinished,
+                            isError: tool.isError || tool.status == "failed",
+                            isCancelled: tool.isCancelled
+                        )
+
+                        Text(desc.verb)
+                            .font(.system(size: compactNested ? 12.5 : 13, weight: .medium))
+                            .foregroundStyle(palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(2)
+                            .layoutPriority(1)
+
+                        if !desc.target.isEmpty {
+                            Text(desc.target)
+                                .font(.system(size: compactNested ? 12 : 12.5, design: desc.isMonospaceTarget ? .monospaced : .default))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(desc.isMonospaceTarget ? .middle : .tail)
+                        }
+
+                        if let range = desc.lineRangeBadge {
+                            Text(range)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if let extra = desc.extraLinesBadge {
+                            Text(extra)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        trailingBadgesAndStatus(desc: desc)
+                    }
+                    .padding(.vertical, compactNested ? 4 : 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             GrokChildToolLink(tool: tool)
 
@@ -1277,6 +1402,39 @@ struct ActivityToolRow: View {
                     .padding(.top, 4)
                     .padding(.bottom, 6)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func trailingBadgesAndStatus(desc: ToolStepDescriptor) -> some View {
+        if tool.isError || tool.status == "failed" {
+            Text("失败")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.destructive)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if tool.isCancelled {
+            Text("已中断")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if let diff = desc.diff, (diff.additions > 0 || diff.deletions > 0) {
+            HStack(spacing: 4) {
+                if diff.additions > 0 {
+                    Text("+\(diff.additions)")
+                        .foregroundStyle(palette.success)
+                }
+                if diff.deletions > 0 {
+                    Text("-\(diff.deletions)")
+                        .foregroundStyle(palette.destructive)
+                }
+            }
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .fixedSize(horizontal: true, vertical: false)
+        } else if let metric = desc.metricText {
+            Text(metric)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -1294,7 +1452,7 @@ struct ActivityToolRow: View {
                         Text(desc.kind == .command ? "命令" : "输入")
                             .font(CodegTheme.micro.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
-                        Text(input)
+                        BoundedToolText(source: input)
                             .font(CodegTheme.code)
                             .foregroundStyle(palette.textSecondary)
                             .textSelection(.enabled)
@@ -1304,7 +1462,7 @@ struct ActivityToolRow: View {
                         Text("输出")
                             .font(CodegTheme.micro.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
-                        Text(output)
+                        BoundedToolText(source: output)
                             .font(CodegTheme.code)
                             .foregroundStyle(tool.isError ? palette.destructive : palette.text)
                             .textSelection(.enabled)
@@ -1312,6 +1470,7 @@ struct ActivityToolRow: View {
                     }
                 }
                 .padding(10)
+                .background(DisableScrollsToTop())
             }
             .frame(maxHeight: 240)
             .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1322,15 +1481,27 @@ struct ActivityToolRow: View {
 
 // MARK: - Grouped Explore / Command Timeline Row ("查看 2 个文件" / "运行了 2 条命令")
 
-struct ActivityToolGroupRow: View {
+struct ActivityToolGroupRow: View, Equatable {
     @Environment(\.codegPalette) private var palette
-    enum GroupKind {
+    enum GroupKind: Equatable {
         case explore
         case command
     }
     let groupKind: GroupKind
     let tools: [ToolPieceData]
-    @State private var expanded = false
+    @Environment(\.liveDisclosures) private var disclosures
+    @State private var localExpanded = false
+    private var expanded: Bool {
+        get { disclosures?.open.contains("group-\(tools.first?.id ?? "")") ?? localExpanded }
+        nonmutating set {
+            if let disclosures { disclosures.set("group-\(tools.first?.id ?? "")", expanded: newValue) }
+            else { localExpanded = newValue }
+        }
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.groupKind == rhs.groupKind && lhs.tools == rhs.tools
+    }
 
     private var hasRunning: Bool { tools.contains { !$0.isFinished } }
     private var hasError: Bool { tools.contains { $0.isError || $0.status == "failed" } }

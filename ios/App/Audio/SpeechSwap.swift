@@ -13,3 +13,13 @@ struct SpeechSwap {
         replacement = prefix + (restore ? original : polished)
     }
 }
+
+/// One immutable pair per card. A manual edit invalidates both alternatives.
+struct SpeechVersions: Equatable {
+    let original: String
+    let polished: String
+
+    func swap(for draft: String) -> SpeechSwap? {
+        SpeechSwap(text: draft, prefix: "", original: original, polished: polished)
+    }
+}

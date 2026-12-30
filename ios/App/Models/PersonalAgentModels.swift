@@ -264,6 +264,22 @@ struct PABotLive: Decodable, Equatable {
     let lastLine: PABotLastLine?
     let lastActivityAt: String?
     let activity: PABotActivity?
+    struct Flash: Decodable, Equatable { let face: String; let until: String }
+    struct Needs: Decodable, Equatable { let since: String }
+    var face = "idle"
+    var attention = "none"
+    var flash: Flash?
+    var needs: Needs?
+    var workOnHand: [PADispatchInfo] = []
+
+    func look(at now: Date) -> String {
+        if let flash, let until = ChineseTime.parseDate(flash.until), until > now { return flash.face }
+        if let expiresAt, let expiry = ChineseTime.parseDate(expiresAt), expiry <= now,
+           ["working", "thinking"].contains(face) { return "idle" }
+        if face == "waiting", let needs, let since = ChineseTime.parseDate(needs.since),
+           now.timeIntervalSince(since) >= 120 { return "stuck" }
+        return face
+    }
 
     /// Mirrors Web `roster-order.ts`: only `"busy"` (and not past `expires_at`) is actively working.
     var isBusy: Bool {
@@ -276,7 +292,8 @@ struct PABotLive: Decodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case botId = "bot_id"
-        case work, unread, connected
+        case work, unread, connected, face, flash, needs, attention
+        case workOnHand = "work_on_hand"
         case expiresAt = "expires_at"
         case lastLine = "last_line"
         case lastActivityAt = "last_activity_at"
@@ -313,6 +330,11 @@ struct PABotLive: Decodable, Equatable {
         lastLine = try? c.decode(PABotLastLine.self, forKey: .lastLine)
         lastActivityAt = try? c.decode(String.self, forKey: .lastActivityAt)
         activity = try? c.decode(PABotActivity.self, forKey: .activity)
+        face = (try? c.decode(String.self, forKey: .face)) ?? (work == "busy" ? "working" : "idle")
+        attention = (try? c.decode(String.self, forKey: .attention)) ?? "none"
+        needs = try? c.decode(Needs.self, forKey: .needs)
+        flash = try? c.decode(Flash.self, forKey: .flash)
+        workOnHand = (try? c.decode([PADispatchInfo].self, forKey: .workOnHand)) ?? []
     }
 }
 
@@ -1065,6 +1087,7 @@ struct PADispatchInfo: Decodable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, mode, state
+        case dispatchId = "dispatch_id"
         case conversationId = "conversation_id"
         case agentType = "agent_type"
         case createdAt = "created_at"
@@ -1073,7 +1096,7 @@ struct PADispatchInfo: Decodable, Identifiable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(Int.self, forKey: .id)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? c.decode(Int.self, forKey: .dispatchId)
         title = (try? c.decode(String.self, forKey: .title)) ?? "任务 #\(id)"
         mode = (try? c.decode(String.self, forKey: .mode)) ?? "task"
         state = (try? c.decode(String.self, forKey: .state)) ?? "running"

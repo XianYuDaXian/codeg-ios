@@ -25,6 +25,7 @@ struct SidebarDrawerView: View {
     var onCreatePersonalBot: () -> Void
     var onClose: () -> Void
     var onOpenServers: () -> Void
+    var onOpenLiveOverview: () -> Void
     var onOpenSettings: () -> Void
 
     @State private var query = ""
@@ -41,7 +42,6 @@ struct SidebarDrawerView: View {
     @State private var renamingConversation: DbConversationSummary?
     @State private var renameDraft = ""
     @State private var detailAssistant: AssistantInfo?
-    @State private var showServerMenu = false
     @State private var remoteSearchResults: [DbConversationSummary]? = nil
     @State private var isSearchingContent = false
     @State private var contentSearchTask: Task<Void, Never>?
@@ -54,38 +54,15 @@ struct SidebarDrawerView: View {
     @State private var cachedByFolder: [Int: [DbConversationSummary]] = [:]
     @State private var cachedPinned: [DbConversationSummary] = []
     @State private var cachedChats: [DbConversationSummary] = []
-    @State private var cachedRecentGroups: [RecentGroup] = []
-    @State private var cachedRecentTotal = 0
+    @State private var cachedRecentLayout = SidebarRecentLayout.empty
 
     private let recentInitialLimit = 10
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                header
-                conversationList
-                footer
-            }
-
-            if showServerMenu {
-                Color.black.opacity(0.32)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.88)) {
-                            showServerMenu = false
-                        }
-                    }
-                    .transition(.opacity)
-
-                inlineServerMenu
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 74)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.interactiveSpring(response: 0.26, dampingFraction: 0.86), value: showServerMenu)
-        .onChange(of: showServerMenu) { _, shown in
-            if shown { model.refreshServerStatuses(force: true) }
+        SidebarMenuHost(onOpenServers: onOpenServers, onOpenLiveOverview: onOpenLiveOverview,
+                        onOpenSettings: onOpenSettings, onNewChat: onNewChat) {
+            header
+            conversationList
         }
         .background(palette.drawerBackground.ignoresSafeArea())
         .overlay(alignment: .trailing) {
@@ -100,11 +77,12 @@ struct SidebarDrawerView: View {
             rebuildCache()
             scheduleContentSearch(next)
         }
-        .onChange(of: remoteSearchResults) { _, _ in rebuildCache() }
+        .onChange(of: remoteSearchResults) { _, hits in if hits != nil { rebuildCache() } }
         .onChange(of: recentFilter) { _, _ in rebuildCache() }
         .onChange(of: showAllRecent) { _, _ in rebuildCache() }
-        .onChange(of: model.conversationSummaries) { _, _ in rebuildCache() }
-        .onChange(of: model.folders) { _, _ in rebuildCache() }
+        .onChange(of: expandedConversations) { _, _ in rebuildCache() }
+        .onChange(of: model.conversationSummaries) { _, _ in queueRebuild() }
+        .onChange(of: model.folders) { _, _ in queueRebuild() }
         .alert("删除会话？", isPresented: Binding(
             get: { deleteTarget != nil },
             set: { if !$0 { deleteTarget = nil } }
@@ -452,21 +430,29 @@ struct SidebarDrawerView: View {
                     // 3. 最近 (Recent)
                     Section {
                         if recentExpanded {
-                            if cachedRecentGroups.isEmpty {
+                            if cachedRecentLayout.rows.isEmpty {
                                 Text(query.isEmpty ? "还没有最近会话" : "没有匹配的会话")
                                     .font(CodegTheme.caption)
                                     .foregroundStyle(palette.textTertiary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 12)
                             } else {
-                                ForEach(cachedRecentGroups, id: \.id) { group in
-                                    recentSubheader(group)
-                                    ForEach(group.items) { conv in
-                                        conversationBranch(conv)
+                                ForEach(cachedRecentLayout.rows) { entry in
+                                    switch entry {
+                                    case .header(_, let title, let icon):
+                                        recentSubheader(title: title, icon: icon)
+                                    case .conversation(_, let treeRow):
+                                        ConversationTreeRowView(
+                                            row: treeRow,
+                                            expanded: $expandedConversations,
+                                            metrics: .sidebar
+                                        ) { item in
+                                            conversationRow(item, showFolderHint: false, byCreation: false)
+                                        }
                                     }
                                 }
-                                if !showAllRecent && query.isEmpty && cachedRecentTotal > recentInitialLimit {
-                                    let hiddenCount = cachedRecentTotal - recentInitialLimit
+                                if !showAllRecent && query.isEmpty && cachedRecentLayout.hiddenCount > 0 {
+                                    let hiddenCount = cachedRecentLayout.hiddenCount
                                     Button {
                                         showAllRecent = true
                                     } label: {
@@ -614,12 +600,12 @@ struct SidebarDrawerView: View {
         .background(palette.drawerBackground)
     }
 
-    private func recentSubheader(_ group: RecentGroup) -> some View {
+    private func recentSubheader(title: String, icon: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: group.icon)
+            Image(systemName: icon)
                 .font(.system(size: 11.5))
                 .foregroundStyle(palette.textTertiary)
-            Text(group.title)
+            Text(title)
                 .font(CodegTheme.caption)
                 .foregroundStyle(palette.textTertiary)
             Spacer()
@@ -680,13 +666,8 @@ struct SidebarDrawerView: View {
             onSelectPersonalBot(bot)
         } label: {
             HStack(spacing: 10) {
-                PersonalAgentAvatarView(
-                    avatar: bot.avatar,
-                    name: bot.displayName,
-                    isPrimary: bot.isPrimary,
-                    size: 36,
-                    isWorking: isWorking
-                )
+                AssistantFace(avatar: bot.avatar, name: bot.displayName, star: bot.isPrimary,
+                              size: 36, live: bot.live, working: isWorking)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
@@ -800,6 +781,22 @@ struct SidebarDrawerView: View {
     }
 
     private func conversationRow(
+        _ conversation: DbConversationSummary, showFolderHint: Bool, byCreation: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            parentRow(conversation, showFolderHint: showFolderHint, byCreation: byCreation)
+            if let server = model.activeServerId, ["grok", "codex"].contains(conversation.agentType) {
+                if let chat = model.sidebarSession(conversation.id) {
+                    LiveSidebarChildren(session: chat)
+                } else {
+                    SidebarChildren(children: model.cachedNativeChildren(conversation.id),
+                                    server: server, provider: conversation.agentType)
+                }
+            }
+        }
+    }
+
+    private func parentRow(
         _ conversation: DbConversationSummary,
         showFolderHint: Bool,
         byCreation: Bool
@@ -859,6 +856,7 @@ struct SidebarDrawerView: View {
                             .controlSize(.mini)
                             .tint(palette.warning)
                             .scaleEffect(0.85)
+                            .id("running-\(conversation.id)")
                     } else if isError {
                         Image(systemName: "xmark.circle")
                             .font(.system(size: 13))
@@ -969,6 +967,186 @@ struct SidebarDrawerView: View {
         }
     }
 
+    // MARK: - Cache & Grouping
+
+    @State private var rebuildQueued = false
+    private func queueRebuild() {
+        guard !rebuildQueued else { return }
+        rebuildQueued = true
+        DispatchQueue.main.async {
+            rebuildQueued = false
+            rebuildCache()
+        }
+    }
+
+    private func rebuildCache() {
+        var folderMap: [Int: String] = [:]
+        var chatIds: Set<Int> = []
+        var projFolders: [FolderDetail] = []
+        folderMap.reserveCapacity(model.folders.count)
+
+        for f in model.folders {
+            let label = (f.alias?.isEmpty == false ? f.alias! : f.name)
+            folderMap[f.id] = label
+            if f.kind == "chat" || f.name.lowercased() == "chat" {
+                chatIds.insert(f.id)
+            } else {
+                projFolders.append(f)
+            }
+        }
+        cachedFolderNames = folderMap
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let listing = model.listing(query: needle, folders: folderMap, hits: remoteSearchResults ?? [])
+        cachedListing = listing
+        cachedPinned = listing.pinned
+        func isChat(_ item: DbConversationSummary) -> Bool {
+            item.kind == "chat" || (item.kind == nil && chatIds.contains(item.folderId))
+        }
+        cachedChats = listing.recent.filter(isChat)
+        let byFolder = Dictionary(grouping: listing.projects.filter { !isChat($0) }, by: \.folderId)
+        cachedByFolder = byFolder
+
+        // Filter project folders when searching (keep folders whose name matches OR that have matching conversations)
+        if needle.isEmpty {
+            cachedProjectFolders = projFolders
+        } else {
+            cachedProjectFolders = projFolders.filter { f in
+                let label = (folderMap[f.id] ?? "").lowercased()
+                return label.contains(needle) || !(byFolder[f.id]?.isEmpty ?? true)
+            }
+        }
+
+        // Build Recent section (respecting recentFilter) as a flat list for LazyVStack
+        let recentPool = listing.recent.filter { conv in
+            guard isChat(conv) || folderMap[conv.folderId] != nil else { return false }
+            switch recentFilter {
+            case .all: return true
+            case .chats: return isChat(conv)
+            case .folders: return !isChat(conv)
+            }
+        }
+        cachedRecentLayout = SidebarRecentLayout.build(
+            pool: recentPool,
+            listing: listing,
+            expanded: expandedConversations,
+            initialLimit: recentInitialLimit,
+            showAll: showAllRecent,
+            isSearching: !needle.isEmpty,
+            metrics: .sidebar
+        )
+    }
+
+    private func scheduleContentSearch(_ rawQuery: String) {
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            isSearchingContent = false
+            remoteSearchResults = nil
+            return
+        }
+        guard let client = model.apiClient else {
+            isSearchingContent = false
+            return
+        }
+        isSearchingContent = true
+        contentSearchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            do {
+                let hits = try await client.listAllConversations(search: trimmed, searchMessages: true)
+                guard !Task.isCancelled else { return }
+                if query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                    remoteSearchResults = hits
+                    isSearchingContent = false
+                }
+            } catch {
+                if !Task.isCancelled {
+                    isSearchingContent = false
+                }
+            }
+        }
+    }
+
+    private func displayTitle(_ conversation: DbConversationSummary) -> String {
+        let raw = conversation.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "未命名会话" : raw
+    }
+
+    private func statusDotColor(_ status: String?) -> Color {
+        switch status {
+        case "in_progress": return palette.warning
+        case "cancelled", "failed", "error": return palette.destructive
+        default: return Color(red: 0.25, green: 0.56, blue: 0.98)
+        }
+    }
+
+    private func compactRelativeTime(_ raw: String?) -> String {
+        guard let date = ChineseTime.parseDate(raw) else { return "" }
+        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        if secs < 60 { return "刚刚" }
+        let mins = secs / 60
+        if mins < 60 { return "\(mins)m" }
+        let hours = mins / 60
+        if hours < 24 { return "\(hours)h" }
+        let days = hours / 24
+        return "\(days)d"
+    }
+}
+
+// Keep the expensive list outside the menu's animation and latency updates.
+private struct SidebarMenuHost<Content: View>: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.codegPalette) private var palette
+    var onOpenServers: () -> Void
+    var onOpenLiveOverview: () -> Void
+    var onOpenSettings: () -> Void
+    var onNewChat: () -> Void
+    let content: Content
+    @State private var showServerMenu = false
+
+    init(onOpenServers: @escaping () -> Void, onOpenLiveOverview: @escaping () -> Void,
+         onOpenSettings: @escaping () -> Void, onNewChat: @escaping () -> Void,
+         @ViewBuilder content: () -> Content) {
+        self.onOpenServers = onOpenServers
+        self.onOpenLiveOverview = onOpenLiveOverview
+        self.onOpenSettings = onOpenSettings
+        self.onNewChat = onNewChat
+        self.content = content()
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                content
+                footer
+            }
+
+            if showServerMenu {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.88)) {
+                            showServerMenu = false
+                        }
+                    }
+                    .transition(.opacity)
+
+                inlineServerMenu
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 74)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.interactiveSpring(response: 0.26, dampingFraction: 0.86), value: showServerMenu)
+        .task(id: showServerMenu) {
+            guard showServerMenu else { return }
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            model.refreshServerStatuses()
+        }
+    }
+
     // MARK: - Inline Server Switcher Popover & Footer
 
     private var inlineServerMenu: some View {
@@ -1006,10 +1184,9 @@ struct SidebarDrawerView: View {
                     VStack(spacing: 4) {
                         ForEach(model.displayServers) { server in
                             let isActive = server.id == model.activeServerId
-                            let probe = model.serverProbeStates[server.id]
+                            let probe = model.probes.results[server.id]
                             let statusColor: Color = {
                                 if isActive { return CodegTheme.phaseColor(model.phase) }
-                                if probe?.isChecking == true { return palette.textTertiary.opacity(0.45) }
                                 if probe?.ok == true { return palette.success }
                                 if probe?.ok == false { return palette.destructive }
                                 return palette.textTertiary.opacity(0.4)
@@ -1046,7 +1223,7 @@ struct SidebarDrawerView: View {
 
                                     Spacer(minLength: 4)
 
-                                    if let ms = (isActive ? (model.serverLatencyMs ?? server.latencyMs) : (probe?.latencyMs ?? server.latencyMs)) {
+                                    if probe?.ok != false, let ms = probe?.latencyMs ?? server.latencyMs {
                                         Text("\(ms) ms")
                                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(ms < 150 ? palette.success : (ms < 400 ? palette.warning : palette.destructive))
@@ -1160,11 +1337,44 @@ struct SidebarDrawerView: View {
             }
             .buttonStyle(CodegButtonStyle())
 
+            Button {
+                showServerMenu = false
+                onOpenLiveOverview()
+            } label: {
+                let liveCount = model.overviewBadge.count
+                let hasWaiting = model.overviewBadge.waiting
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: liveCount > 0 ? "rectangle.stack.fill" : "rectangle.stack")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(hasWaiting ? palette.warning : (liveCount > 0 ? palette.accent : palette.text))
+                        .frame(width: 40, height: 44)
+                        .background(
+                            hasWaiting ? palette.warning.opacity(0.14) : (liveCount > 0 ? palette.accentSoft : palette.surface),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(hasWaiting ? palette.warning.opacity(0.45) : (liveCount > 0 ? palette.accent.opacity(0.35) : palette.border), lineWidth: 0.55)
+                        )
+                    if liveCount > 0 {
+                        Text(liveCount > 9 ? "9+" : "\(liveCount)")
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(hasWaiting ? palette.warning : palette.accent, in: Capsule())
+                            .offset(x: 3, y: -3)
+                    }
+                }
+            }
+            .buttonStyle(CodegButtonStyle())
+            .accessibilityLabel("会话全览")
+
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(palette.text)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 44)
                     .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1176,9 +1386,9 @@ struct SidebarDrawerView: View {
 
             Button(action: onNewChat) {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(palette.accentForeground)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 44)
                     .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(CodegButtonStyle())
@@ -1205,182 +1415,5 @@ struct SidebarDrawerView: View {
         if let ms = model.serverLatencyMs { parts.append("\(ms) ms") }
         if let ver = model.serverVersion, !ver.isEmpty { parts.append("v\(ver)") }
         return parts.joined(separator: " · ")
-    }
-
-    // MARK: - Cache & Grouping
-
-    private struct RecentGroup {
-        let id: String
-        let title: String
-        let icon: String
-        let items: [DbConversationSummary]
-    }
-
-    private func rebuildCache() {
-        var folderMap: [Int: String] = [:]
-        var chatIds: Set<Int> = []
-        var projFolders: [FolderDetail] = []
-        folderMap.reserveCapacity(model.folders.count)
-
-        for f in model.folders {
-            let label = (f.alias?.isEmpty == false ? f.alias! : f.name)
-            folderMap[f.id] = label
-            if f.kind == "chat" || f.name.lowercased() == "chat" {
-                chatIds.insert(f.id)
-            } else {
-                projFolders.append(f)
-            }
-        }
-        cachedFolderNames = folderMap
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let listing = model.listing(query: needle, folders: folderMap, hits: remoteSearchResults ?? [])
-        cachedListing = listing
-        cachedPinned = listing.pinned
-        func isChat(_ item: DbConversationSummary) -> Bool {
-            item.kind == "chat" || (item.kind == nil && chatIds.contains(item.folderId))
-        }
-        cachedChats = listing.recent.filter(isChat)
-        let byFolder = Dictionary(grouping: listing.projects.filter { !isChat($0) }, by: \.folderId)
-        cachedByFolder = byFolder
-
-        // Filter project folders when searching (keep folders whose name matches OR that have matching conversations)
-        if needle.isEmpty {
-            cachedProjectFolders = projFolders
-        } else {
-            cachedProjectFolders = projFolders.filter { f in
-                let label = (folderMap[f.id] ?? "").lowercased()
-                return label.contains(needle) || !(byFolder[f.id]?.isEmpty ?? true)
-            }
-        }
-
-        // Build Recent section (respecting recentFilter)
-        let recentPool = listing.recent.filter { conv in
-            guard isChat(conv) || folderMap[conv.folderId] != nil else { return false }
-            switch recentFilter {
-            case .all: return true
-            case .chats: return isChat(conv)
-            case .folders: return !isChat(conv)
-            }
-        }
-        cachedRecentTotal = recentPool.count
-
-        let limitedRecent: [DbConversationSummary]
-        if showAllRecent || !needle.isEmpty || recentPool.count <= recentInitialLimit {
-            limitedRecent = recentPool
-        } else {
-            limitedRecent = Array(recentPool.prefix(recentInitialLimit))
-        }
-
-        var running: [DbConversationSummary] = []
-        var today: [DbConversationSummary] = []
-        var yesterday: [DbConversationSummary] = []
-        var week: [DbConversationSummary] = []
-        var month: [DbConversationSummary] = []
-        var earlier: [DbConversationSummary] = []
-
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
-        let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
-        let weekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? yesterdayStart
-        let monthStart = cal.date(byAdding: .day, value: -29, to: todayStart) ?? weekStart
-        for conv in limitedRecent {
-            if conv.status == "in_progress" {
-                running.append(conv)
-                continue
-            }
-            if let date = ChineseTime.parseDate(conv.updatedAt ?? conv.createdAt) {
-                if date >= todayStart {
-                    today.append(conv)
-                } else if date >= yesterdayStart {
-                    yesterday.append(conv)
-                } else if date >= weekStart {
-                    week.append(conv)
-                } else if date >= monthStart {
-                    month.append(conv)
-                } else {
-                    earlier.append(conv)
-                }
-            } else {
-                earlier.append(conv)
-            }
-        }
-
-        var groups: [RecentGroup] = []
-        if !running.isEmpty {
-            groups.append(RecentGroup(id: "running", title: "进行中", icon: "waveform.path.ecg", items: running))
-        }
-        if !today.isEmpty {
-            groups.append(RecentGroup(id: "today", title: "今天", icon: "calendar", items: today))
-        }
-        if !yesterday.isEmpty {
-            groups.append(RecentGroup(id: "yesterday", title: "昨天", icon: "calendar", items: yesterday))
-        }
-        if !week.isEmpty {
-            groups.append(RecentGroup(id: "week", title: "近 7 天", icon: "clock", items: week))
-        }
-        if !month.isEmpty {
-            groups.append(RecentGroup(id: "month", title: "近 30 天", icon: "calendar", items: month))
-        }
-        if !earlier.isEmpty {
-            groups.append(RecentGroup(id: "earlier", title: "更早", icon: "archivebox", items: earlier))
-        }
-        cachedRecentGroups = groups
-    }
-
-    private func scheduleContentSearch(_ rawQuery: String) {
-        contentSearchTask?.cancel()
-        contentSearchTask = nil
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            isSearchingContent = false
-            remoteSearchResults = nil
-            return
-        }
-        guard let client = model.apiClient else {
-            isSearchingContent = false
-            return
-        }
-        isSearchingContent = true
-        contentSearchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 260_000_000)
-            guard !Task.isCancelled else { return }
-            do {
-                let hits = try await client.listAllConversations(search: trimmed, searchMessages: true)
-                guard !Task.isCancelled else { return }
-                if query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                    remoteSearchResults = hits
-                    isSearchingContent = false
-                }
-            } catch {
-                if !Task.isCancelled {
-                    isSearchingContent = false
-                }
-            }
-        }
-    }
-
-    private func displayTitle(_ conversation: DbConversationSummary) -> String {
-        let raw = conversation.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? "未命名会话" : raw
-    }
-
-    private func statusDotColor(_ status: String?) -> Color {
-        switch status {
-        case "in_progress": return palette.warning
-        case "cancelled", "failed", "error": return palette.destructive
-        default: return Color(red: 0.25, green: 0.56, blue: 0.98)
-        }
-    }
-
-    private func compactRelativeTime(_ raw: String?) -> String {
-        guard let date = ChineseTime.parseDate(raw) else { return "" }
-        let secs = max(0, Int(Date().timeIntervalSince(date)))
-        if secs < 60 { return "刚刚" }
-        let mins = secs / 60
-        if mins < 60 { return "\(mins)m" }
-        let hours = mins / 60
-        if hours < 24 { return "\(hours)h" }
-        let days = hours / 24
-        return "\(days)d"
     }
 }

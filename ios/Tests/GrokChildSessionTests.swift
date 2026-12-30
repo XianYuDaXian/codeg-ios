@@ -2,6 +2,39 @@ import XCTest
 @testable import Codeg
 
 final class GrokChildSessionTests: XCTestCase {
+    func testGrokAcknowledgementAndHistoryMarker() throws {
+        let launch = "Subagent started in background.\nsubagent_id: 01a2-7890 description: task"
+        XCTAssertEqual(NativeChildEvent.launchID(launch), "01a2-7890")
+        XCTAssertNil(NativeChildEvent.launchID("text containing subagent_id: child"))
+        let marker = #"[[codeg-background-task]]{"task_id":"native","status":"completed","result":"done"}"#
+        let child = SubagentItem(id: "tool-a", source: .inlineTool(toolCallId: "a"), title: "Translate",
+                                  agentName: "Grok", status: "completed", thinkingText: "", outputText: marker,
+                                  toolCalls: [], childConversationId: nil)
+        let index = GrokChildIndex(agents: [child], tasks: [])
+        XCTAssertEqual(index.byTool["a"], "native")
+        XCTAssertEqual(index.items.first?.outputText, "done")
+        XCTAssertEqual(index.items.first?.status, "completed")
+    }
+
+    func testCodexLaunchAndHistory() throws {
+        var rows: [SubagentItem] = []
+        let launch = #"{"message":"Translate","agent_id":"thread-1","__codegCodexSubagentLaunch":true}"#
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "a", name: "spawn_agent", input: launch, output: nil, date: nil, into: &rows))
+        XCTAssertEqual(rows.first?.status, "launched")
+        let wait = #"{"senderThreadId":"p","receiverThreadIds":["thread-1","t2"],"agentsStates":{"thread-1":{"status":"completed","message":"Done"},"t2":{"status":"pendingInit"}}}"#
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "b", name: "wait", input: wait, output: nil, date: nil, into: &rows))
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "a", name: "spawn_agent", input: launch, output: nil, date: nil, into: &rows, historical: true))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.first?.status, "completed")
+        XCTAssertEqual(rows.first?.outputText, "Done")
+        XCTAssertEqual(rows.last?.status, "queued")
+        XCTAssertEqual(GrokChildIndex(agents: rows, tasks: [], grok: false).byTool["a"], "thread-1")
+        XCTAssertTrue(NativeChildEvent.mergeCodex(call: "c", name: "spawn_agent", input: nil,
+            output: #"{"agent_id":"third"}"#, date: nil, into: &rows, historical: true))
+        XCTAssertEqual(rows.last?.childSessionId, "third")
+        XCTAssertFalse(NativeChildEvent.mergeCodex(call: "d", name: "bash", input: launch.replacingOccurrences(of: "__codegCodexSubagentLaunch", with: "other"), output: nil, date: nil, into: &rows))
+    }
+
     func testLiveLaunchProgressAndSnapshotShareMetadata() throws {
         let meta = ["grokSubagentSession": ["childSessionId": " child "]]
         var raw: [String: Any] = ["type": "tool_call", "tool_call_id": "call", "meta": meta]
@@ -77,5 +110,53 @@ final class GrokChildSessionTests: XCTestCase {
         XCTAssertNil(settled.items.first?.stopTaskId)
         XCTAssertTrue(settled.background.isEmpty)
         XCTAssertEqual(settled.items.first?.status, "stopped")
+    }
+
+    func testStepDescriptionKeepsScrollableTextSeparateFromCompactSummary() throws {
+        let prefix = String(repeating: "检查命令输出和状态，", count: 12)
+        for key in ["description", "toolSummary"] {
+            let payload = ["arguments": ["command": "git status", key: prefix + "\n 查看最后一项"]]
+            let input = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            let tool = ToolPieceData(id: "long", name: "run_terminal_command", kind: "execute",
+                                     status: "running", input: input, output: nil, isError: false)
+            let step = ToolStepClassifier.describe(tool)
+            XCTAssertEqual(step.fullDescription, prefix + " 查看最后一项")
+            XCTAssertLessThanOrEqual(step.target.count, 68)
+            XCTAssertFalse(step.compactSummary.contains("最后一项"))
+        }
+    }
+
+    func testCommandStepPrefersDescriptionOverRawCommand() {
+        let described = ToolPieceData(
+            id: "cmd-1",
+            name: "run_terminal_command",
+            kind: "execute",
+            status: "completed",
+            input: #"{"command":"Get-Process codeg-server\nWrite-Host done","description":"升级本机前记录服务进程和语音接口状态。"}"#,
+            output: nil,
+            isError: false
+        )
+        let describedDesc = ToolStepClassifier.describe(described)
+        XCTAssertEqual(describedDesc.kind, .command)
+        XCTAssertEqual(describedDesc.target, "升级本机前记录服务进程和语音接口状态。")
+        XCTAssertEqual(describedDesc.fullDescription, "升级本机前记录服务进程和语音接口状态。")
+        XCTAssertFalse(describedDesc.isMonospaceTarget)
+        XCTAssertNil(describedDesc.extraLinesBadge)
+
+        let rawOnly = ToolPieceData(
+            id: "cmd-2",
+            name: "run_terminal_command",
+            kind: "execute",
+            status: "completed",
+            input: #"{"command":"git status\ngit diff"}"#,
+            output: nil,
+            isError: false
+        )
+        let rawDesc = ToolStepClassifier.describe(rawOnly)
+        XCTAssertEqual(rawDesc.kind, .command)
+        XCTAssertEqual(rawDesc.target, "git status")
+        XCTAssertNil(rawDesc.fullDescription)
+        XCTAssertTrue(rawDesc.isMonospaceTarget)
+        XCTAssertEqual(rawDesc.extraLinesBadge, "+1 行")
     }
 }

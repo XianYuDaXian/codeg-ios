@@ -74,7 +74,7 @@ enum InboxStore {
     }
 
     @discardableResult
-    static func commit(_ staged: StagedPayload, serverId: String?, sessionId: String?) throws -> InboxItem {
+    static func commit(_ staged: StagedPayload, serverId: String?, sessionId: String?, keepStaged: Bool = false) throws -> InboxItem {
         if list().count >= CodegShared.maxInboxItems {
             throw FileFlowError(message: "收件箱已满，请先处理已保存的文件")
         }
@@ -136,7 +136,7 @@ enum InboxStore {
             try? remove(id)
             throw FileFlowError(message: "保存后校验失败")
         }
-        if let source = staged.fileURL {
+        if !keepStaged, let source = staged.fileURL {
             try? FileManager.default.removeItem(at: source)
         }
         return item

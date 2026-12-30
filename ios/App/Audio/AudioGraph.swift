@@ -15,7 +15,8 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
     private let engine = AVAudioEngine()
     private var ttsPlayer: AVAudioPlayer?
     private let pump = PCMPump()
-    private let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+    static let recordingOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+    private let options = AudioGraph.recordingOptions
     private let hardwareQueue = CodegAudioHardwareQueue.shared
 
     private var activated = false
@@ -73,7 +74,8 @@ final class AudioGraph: NSObject, AVAudioPlayerDelegate {
                 try session.setActive(true)
             }
         } catch {
-            // CoreAudio error 561145187 (`!rec`) / category conflict recovery:
+            // A system refusal to start recording cannot be fixed by deactivating the session.
+            if (error as NSError).code == 561145187 { throw error }
             // cleanly deactivate any stale session (e.g. BackgroundKeepAlive or prior playback) and retry once.
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             try session.setCategory(category, mode: mode, options: options)

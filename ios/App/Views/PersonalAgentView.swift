@@ -254,17 +254,17 @@ final class PersonalAgentSession: ObservableObject {
     /// Instant send — ALWAYS allowed even while the assistant is replying!
     /// No interjection vs send mode: personal agent queues and processes every message naturally.
     func send(text: String, attachments: [PromptAttachment], replyTo: Int?) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blocks = PromptBlocks.blocks(text: trimmed, attachments: attachments)
-        guard !trimmed.isEmpty || !blocks.isEmpty else { return }
+        let body = PromptBlocks.message(text: text.trimmingCharacters(in: .whitespacesAndNewlines), attachments: attachments)
+        let blocks = PromptBlocks.images(attachments)
+        guard !body.isEmpty || !blocks.isEmpty else { return }
         isSending = true
         errorMessage = nil
         defer { isSending = false }
         do {
             let row = try await client.sendPersonalAgentMessage(
                 botId: botId,
-                text: trimmed,
-                blocks: attachments.isEmpty ? nil : blocks,
+                text: body,
+                blocks: blocks.isEmpty ? nil : blocks,
                 replyTo: replyTo
             )
             guard !stopped else { return }
@@ -450,11 +450,14 @@ final class PersonalAgentSession: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.stopped else { return }
-                let intervalNs: UInt64 = self.isTurnActive ? 1_800_000_000 : 8_000_000_000
+                let intervalNs: UInt64 = self.isTurnActive || (self.snapshot?.status.dispatchRunning ?? 0) > 0 ? 1_800_000_000 : 8_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled, !self.stopped else { return }
                 await self.refreshSnapshotOnly()
                 await self.syncTimelineChanges()
+                if self.dispatchesById.values.contains(where: \.activeWork) {
+                    await self.refreshDispatchesForRows()
+                }
                 if self.isTurnActive {
                     await self.refreshTurnSteps()
                 }
@@ -572,6 +575,7 @@ final class PersonalAgentSession: ObservableObject {
     }
 
     private func emitRunningActivity(force: Bool = false) {
+        guard !wasWaitingPermission, !wasWaitingQuestion else { return }
         let excerpt: String = {
             let trimmed = liveReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -580,10 +584,36 @@ final class PersonalAgentSession: ObservableObject {
                     .map { CodegPlainText.cleanSummary($0, maxChars: 120) }
                     .filter { !$0.isEmpty }
                 let latest = lines.last ?? trimmed
-                return latest.count <= 48 ? latest : String(latest.prefix(48))
+                return String(latest.suffix(96))
             }
             return liveActivityText.isEmpty ? "正在处理你的消息…" : liveActivityText
         }()
+        let steps = turnSteps.suffix(IslandStep.limit).map { line in
+            let kind = line.kind.lowercased()
+            let label: String
+            switch kind {
+            case "think": label = "思考"
+            case "reply": label = "回复"
+            case "read": label = "读取"
+            case "write", "edit": label = "编辑"
+            case "search", "glob": label = "搜索"
+            default: label = "工具"
+            }
+            let isEdit = kind == "write" || kind == "edit"
+            let added = isEdit ? line.added : nil
+            let removed = isEdit ? line.removed : nil
+            let hasDiff = (added ?? 0) > 0 || (removed ?? 0) > 0
+            let text: String
+            if kind == "reply", !liveReplyText.isEmpty {
+                text = excerpt
+            } else if isEdit, let target = line.target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                text = target
+            } else {
+                text = PAStepFormatter.formatStepLine(line)
+            }
+            return IslandStep(id: line.n, label: label, text: text,
+                              additions: hasDiff ? added : nil, deletions: hasDiff ? removed : nil)
+        }
         onActivity?(ActivitySignal(
             sessionId: activitySessionId,
             turnId: "pa-turn-\(activeTurnStartedAtMs ?? 0)",
@@ -594,6 +624,7 @@ final class PersonalAgentSession: ObservableObject {
             summaryText: excerpt,
             pendingActionTitle: nil,
             pendingRequestId: nil,
+            detail: steps.isEmpty ? nil : IslandDetail(steps: steps),
             pendingAllowOptionId: nil,
             pendingDenyOptionId: nil,
             connectionId: activitySessionId,
@@ -604,7 +635,9 @@ final class PersonalAgentSession: ObservableObject {
 
     func refreshTurnSteps() async {
         guard !stopped else { return }
-        if let list = try? await client.getPersonalAgentTurnSteps(botId: botId), !stopped {
+        let turn = activeTurnStartedAtMs
+        if let list = try? await client.getPersonalAgentTurnSteps(botId: botId), !stopped, activeTurnStartedAtMs == turn {
+            let changed = turnSteps != list
             turnSteps = list
             if let active = list.last(where: { $0.status != "completed" && $0.status != "failed" }) ?? list.last,
                isTurnActive {
@@ -613,6 +646,7 @@ final class PersonalAgentSession: ObservableObject {
                     liveActivityText = formatted
                     liveActivityKind = active.kind
                 }
+                if changed { emitRunningActivity() }
             }
         }
     }
@@ -695,6 +729,8 @@ struct PersonalAgentView: View {
     @State private var session: PersonalAgentSession?
     @State private var auxController = PAAuxController()
     @State private var showSearch = false
+    @State private var showRoster = false
+    @State private var workspace: AssistantPage?
     @State private var scrollTargetRowId: Int?
     @State private var replyToRow: PATimelineRow?
     @State private var selectingTextItem: ShareTextItem?
@@ -752,6 +788,16 @@ struct PersonalAgentView: View {
         .onDisappear {
             auxController.close()
             session?.stop()
+        }
+        .sheet(item: $workspace, onDismiss: {
+            Task {
+                await model.refreshPersonalBots()
+                if let botId, !model.personalBots.contains(where: { $0.id == botId }) { onSwitchBot(nil); return }
+                await session?.refreshSnapshotOnly()
+                await session?.syncTimelineChanges()
+            }
+        }) { page in
+            AssistantWorkspace(page: page, bot: botId).presentationDetents([.large])
         }
         .sheet(isPresented: $showSearch) {
             if let session {
@@ -823,34 +869,11 @@ struct PersonalAgentView: View {
             .buttonStyle(CodegButtonStyle())
             .accessibilityLabel("打开侧栏")
 
-            Menu {
-                ForEach(model.personalBots.filter { !$0.hidden || $0.apiBotId == botId }) { bot in
-                    Button {
-                        onSwitchBot(bot.apiBotId)
-                    } label: {
-                        HStack {
-                            Text(bot.isPrimary ? "\(bot.displayName) ★" : bot.displayName)
-                            if bot.apiBotId == botId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button {
-                    onCreateBot()
-                } label: {
-                    Label("新建个人助手", systemImage: "plus")
-                }
-            } label: {
+            Button { showRoster = true } label: {
                 HStack(spacing: 7) {
-                    PersonalAgentAvatarView(
-                        avatar: session?.snapshot?.agent?.avatar ?? currentBotEntry?.avatar ?? PABotAvatar(),
-                        name: session?.displayName ?? currentBotEntry?.displayName ?? "个人助手",
-                        isPrimary: session?.isPrimary ?? (botId == nil),
-                        size: 24,
-                        isWorking: session?.isTurnActive == true
-                    )
+                    AssistantFace(avatar: currentBotEntry?.avatar ?? session?.snapshot?.agent?.avatar ?? PABotAvatar(),
+                                  name: currentBotEntry?.displayName ?? "个人助手", star: botId == nil,
+                                  size: 24, live: currentBotEntry?.live, working: session?.isTurnActive == true)
                     Text(session?.displayName ?? currentBotEntry?.displayName ?? "个人助手")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(palette.text)
@@ -865,8 +888,37 @@ struct PersonalAgentView: View {
                 .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
             }
 
+            .buttonStyle(.plain)
+            .popover(isPresented: $showRoster) {
+                VStack(spacing: 10) {
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 12) {
+                            ForEach(model.personalBots.filter { !$0.hidden && !$0.roster.hidden || $0.apiBotId == botId }) { bot in
+                                Button {
+                                    showRoster = false
+                                    onSwitchBot(bot.apiBotId)
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        AssistantFace(avatar: bot.avatar, name: bot.displayName, star: bot.isPrimary,
+                                                      size: 54, live: bot.live)
+                                        Text(bot.displayName).font(CodegTheme.caption).lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                    .background(bot.apiBotId == botId ? palette.surface : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 14))
+                                }.buttonStyle(CodegButtonStyle())
+                            }
+                        }.padding(.top, 12)
+                    }.frame(height: CGFloat(min(3, max(1, (model.personalBots.count + 2) / 3))) * 115)
+                    Divider()
+                    Button("新建助手", systemImage: "plus") { showRoster = false; onCreateBot() }
+                    Button("管理所有助手", systemImage: "person.2") { showRoster = false; workspace = .roster }
+                }.padding(14).frame(width: 304).foregroundStyle(palette.text)
+                .presentationCompactAdaptation(.popover)
+            }
+
             if let session {
-                PATopStatusLabel(session: session)
+                PATopStatusLabel(session: session).lineLimit(1).layoutPriority(-1)
             }
 
             Spacer(minLength: 4)
@@ -883,6 +935,8 @@ struct PersonalAgentView: View {
                 }
                 .buttonStyle(CodegButtonStyle())
                 .accessibilityLabel("搜索助手记录")
+
+                AssistantMenu(page: $workspace).foregroundStyle(palette.text)
 
                 Button {
                     auxController.open(tab: .activity)
@@ -970,6 +1024,8 @@ private struct PersonalAgentContent: View {
     var onShareText: (String) -> Void
     var onOpenConversation: (_ conversationId: Int, _ title: String?, _ agentType: String?) -> Void
 
+    @StateObject private var review = DictationReview()
+    @StateObject private var noLiveWork = LiveBlocksStore()
     @State private var isNearBottom = true
     @State private var didInitialScroll = false
 
@@ -1307,10 +1363,10 @@ private struct PersonalAgentContent: View {
                                         }
                                     )
                                     .id(groupRows.first?.id ?? 0)
-                                case .replySegment(_, let replyRow, let segText, let isConclusion, let isStreaming):
+                                case .replySegment(let key, let replyRow, let segText, let isConclusion, let isStreaming):
                                     PATimelineRowView(
                                         row: replyRow,
-                                        quotedRow: nil,
+                                        quotedRow: key.hasSuffix("-0") ? replyRow.replyTo.flatMap { rowsById[$0] } : nil,
                                         liveOverrideText: segText,
                                         forceOverrideBody: true,
                                         showReplyActions: isConclusion,
@@ -1471,9 +1527,11 @@ private struct PersonalAgentContent: View {
                     )
                 }
 
+                activeWorkLine
                 PersonalAgentComposerBar(
                     session: session,
                     voiceUI: voiceUI,
+                    review: review,
                     replyToRow: $replyToRow
                 )
             }
@@ -1481,6 +1539,19 @@ private struct PersonalAgentContent: View {
             .padding(.top, 6)
             .padding(.bottom, 8)
             .background(palette.background.ignoresSafeArea(edges: .bottom))
+        }
+        .overlay { DictationOverlay(review: review, voice: voiceUI) }
+    }
+
+    @ViewBuilder private var activeWorkLine: some View {
+        let roster = model.personalBots.first { $0.apiBotId == session.botId }
+        let jobs = session.dispatchesById.values.filter { $0.activeWork && completedDispatchStates[$0.id] == nil }
+        let current = roster?.currentWork.first(where: { completedDispatchStates[$0.id] == nil }) ?? jobs.max(by: { $0.id < $1.id })
+        if let job = current, let id = job.conversationId ?? dispatchConversationIds[job.id] {
+            AssistantWorkLine(job: job, fallback: roster?.latestAction ?? "运行中",
+                              live: model.sidebarSession(id)?.liveStore ?? noLiveWork) {
+                onOpenConversation(id, job.title, job.agentType)
+            }
         }
     }
 
@@ -1504,12 +1575,8 @@ private struct PersonalAgentContent: View {
 
     private var emptyPersonalAgentState: some View {
         VStack(spacing: 14) {
-            PersonalAgentAvatarView(
-                avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(),
-                name: session.displayName,
-                isPrimary: session.isPrimary,
-                size: 62
-            )
+            AssistantFace(avatar: session.snapshot?.agent?.avatar ?? PABotAvatar(), name: session.displayName,
+                          star: session.isPrimary, size: 62, live: model.personalBots.first { $0.apiBotId == session.botId }?.live)
             Text(session.displayName)
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(palette.text)
@@ -1606,13 +1673,7 @@ private struct PAStatusLineBar: View {
                     }
                 } label: {
                     HStack(spacing: 7) {
-                        PersonalAgentAvatarView(
-                            avatar: avatar,
-                            name: name,
-                            isPrimary: false,
-                            size: 18,
-                            isWorking: isTurnActive
-                        )
+                        AssistantFace(avatar: avatar, name: name, star: false, size: 18, live: nil, working: isTurnActive)
 
                         Image(systemName: PAStepFormatter.iconName(for: isTurnActive ? activityKind : steps.last?.kind))
                             .font(.system(size: 11.5, weight: .medium))
@@ -1941,6 +2002,7 @@ private struct PATimelineRowView: View {
     @State private var copied = false
     @State private var noticeExpanded = false
     @State private var handoffExpanded = false
+    @State private var showQuote = false
 
     /// Port of Web `turn-texts.ts`: combines ALL intermediate `data.texts` runs in order with the final `row.body`
     /// so every progress update the assistant spoke during the turn stays visible (not just the final paragraph).
@@ -2454,18 +2516,32 @@ private struct PATimelineRowView: View {
     }
 
     private func quoteHeaderPreview(_ target: PATimelineRow) -> some View {
-        HStack(spacing: 6) {
-            Capsule()
-                .fill(palette.accent)
-                .frame(width: 2.5, height: 14)
-            Text(CodegPlainText.cleanSummary(target.body, maxChars: 60))
-                .font(CodegTheme.micro)
-                .foregroundStyle(palette.textTertiary)
-                .lineLimit(1)
+        let dispatch = target.dispatchId ?? target.data?["dispatch_id"]?.intValue
+        let work = dispatch.flatMap { dispatchesById[$0] }
+        let title = target.kind == "owner" ? "我" : (target.kind == "result" ? "工作汇报" : "引用消息")
+        let excerpt = work?.title ?? target.data?["title"]?.stringValue ?? target.body
+        return Button { showQuote = true } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "quote.opening").foregroundStyle(palette.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(CodegTheme.micro.weight(.semibold)).foregroundStyle(palette.accent)
+                    Text(verbatim: CodegPlainText.cleanSummary(excerpt, maxChars: 180))
+                        .font(CodegTheme.caption).foregroundStyle(palette.textSecondary).lineLimit(3)
+                }
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(palette.textTertiary)
+            }.padding(10).background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain)
+        .sheet(isPresented: $showQuote) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let work { Text(work.title).font(.headline) }
+                        MarkdownText(target.body).textSelection(.enabled)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { showQuote = false } }
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(palette.surface, in: Capsule())
     }
 
     private func shortTime(_ iso: String) -> String? {
@@ -2481,6 +2557,7 @@ private struct PATimelineRowView: View {
 private struct PersonalAgentComposerBar: View {
     @ObservedObject var session: PersonalAgentSession
     @ObservedObject var voiceUI: VoiceUIState
+    @ObservedObject var review: DictationReview
     @EnvironmentObject private var model: AppModel
     @Environment(\.codegPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2497,7 +2574,7 @@ private struct PersonalAgentComposerBar: View {
     @State private var showFileImporter = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var uploadCount = 0
-    @State private var previewAttachment: PromptAttachment?
+    @State private var previewAttachment: DraftPhotoSelection?
     @State private var speechBase = ""
     @State private var speechRevision: UUID?
     @State private var applySpeech = false
@@ -2516,9 +2593,41 @@ private struct PersonalAgentComposerBar: View {
         uploadCount == 0 && (!trimmed.isEmpty || !attachments.isEmpty)
     }
 
+    private var canSendDictation: Bool { trimmed.isEmpty && uploadCount == 0 && loadedDraftKey == paDraftKey }
+
+    private func handleDictationPress(_ press: DictationPress) {
+        review.handle(press, model: model, destination: paDraftKey, sessionId: nil, server: model.activeServerId) {
+            guard trimmed.isEmpty, loadedDraftKey == paDraftKey else { return false }
+            isFocused = false
+            morphTask?.cancel()
+            morphHighlightIndex = nil
+            morphDimmedSuffixCount = 0
+            applySpeech = false
+            speechRevision = nil
+            return true
+        }
+    }
+
+    private func commitDictation() {
+        guard let result = review.takeResult(voiceUI, destination: paDraftKey, canSend: canSendDictation) else { return }
+        speechBase = trimmed.isEmpty ? "" : text + " "
+        speechRevision = voiceUI.speechFinalRevisionToken
+        text = speechBase + result.text
+        if result.action == .send { sendNow() }
+        else { isFocused = true }
+    }
+
     var body: some View {
+        composer
+            .onChange(of: canSendDictation, initial: true) { _, allowed in review.canSend = allowed }
+            .onChange(of: review.action) { _, action in
+                if action != nil { commitDictation() }
+            }
+    }
+
+    private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if voiceUI.isRecording {
+            if voiceUI.isRecording && review.recording == nil {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(palette.destructive)
@@ -2594,13 +2703,7 @@ private struct PersonalAgentComposerBar: View {
                 }
 
                 if !attachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attachments) { item in
-                                attachmentChip(item)
-                            }
-                        }
-                    }
+                    DraftAttachmentStrip(items: $attachments) { item in attachmentChip(item) }
                 }
 
                 PasteableTextView(
@@ -2622,6 +2725,7 @@ private struct PersonalAgentComposerBar: View {
                     isDark: palette.appearance != .paper,
                     dimmedSuffixCount: activeDimmedSuffixCount,
                     highlightCharIndex: morphHighlightIndex,
+                    onDictationPress: model.isSpeechInputAvailable ? handleDictationPress : nil,
                     onPastePayloads: { payloads in
                         uploadPasted(payloads)
                     }
@@ -2726,14 +2830,19 @@ private struct PersonalAgentComposerBar: View {
         }
         .onAppear {
             syncDraftForCurrentKey()
+            absorbShares()
             handlePendingPAAction()
         }
         .onDisappear {
+            review.dismiss(model)
             persistCurrentDraft()
         }
         .onChange(of: paDraftKey) { _, _ in
+            review.dismiss(model)
             syncDraftForCurrentKey()
+            absorbShares()
         }
+        .onChange(of: model.pendingShares.count) { _, _ in absorbShares() }
         .onChange(of: text) { _, _ in
             if trimmedSpeechText.isEmpty {
                 speechRevision = nil
@@ -2764,7 +2873,7 @@ private struct PersonalAgentComposerBar: View {
                     Task {
                         uploadCount += 1
                         defer { uploadCount -= 1 }
-                        if let att = await model.importInboxItem(item) {
+                        if let att = await model.importInboxItem(item, serverID: model.activeServerId) {
                             attachments.append(att)
                         }
                     }
@@ -2780,33 +2889,9 @@ private struct PersonalAgentComposerBar: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             importFiles(result)
         }
-        .fullScreenCover(item: $previewAttachment) { item in
-            let imageItems: [(attachment: PromptAttachment, image: UIImage)] = attachments.compactMap { att in
-                guard att.isImage, let data = att.previewData, let img = UIImage(data: data) else { return nil }
-                return (att, img)
-            }
-            if !imageItems.isEmpty {
-                let startIdx = imageItems.firstIndex(where: { $0.attachment.id == item.id }) ?? 0
-                ImageGalleryLightbox(
-                    images: imageItems.map(\.image),
-                    titles: imageItems.map(\.attachment.name),
-                    initialIndex: startIdx,
-                    onEditImageAt: { idx, edited in
-                        guard imageItems.indices.contains(idx) else { return }
-                        replaceEdited(imageItems[idx].attachment, with: edited)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            } else if let data = item.previewData, let img = UIImage(data: data) {
-                ImageAttachmentLightbox(
-                    image: img,
-                    title: item.name,
-                    onEditImage: { edited in
-                        replaceEdited(item, with: edited)
-                    },
-                    onClose: { previewAttachment = nil }
-                )
-            }
+        .photoOverlay(item: $previewAttachment) { selected in
+            DraftPhotoPreview(items: $attachments, selection: $previewAttachment, edit: replaceEdited)
+                .environment(\.photoOrigin, selected.origin)
         }
     }
 
@@ -2908,6 +2993,14 @@ private struct PersonalAgentComposerBar: View {
         )
     }
 
+    private func absorbShares() {
+        guard let server = model.activeServerId, loadedDraftKey == paDraftKey else { return }
+        for share in model.consumeShares(server: server, session: session.activitySessionId) {
+            attachments.append(contentsOf: share.files)
+            if !share.text.isEmpty { text = text.isEmpty ? share.text : text + "\n" + share.text }
+        }
+    }
+
     private func handlePendingPAAction() {
         guard let action = model.consumePendingComposerAction() else { return }
         if action == "compose" {
@@ -2939,7 +3032,7 @@ private struct PersonalAgentComposerBar: View {
             speechBase = text.isEmpty ? "" : (text.hasSuffix(" ") || text.hasSuffix("\n") ? text : text + " ")
             speechLiveDraftTail = ""
             applySpeech = true
-            model.startSpeech(sessionId: nil)
+            model.startSpeech(sessionId: nil, before: speechBase)
         }
     }
 
@@ -2947,14 +3040,16 @@ private struct PersonalAgentComposerBar: View {
     private func attachmentChip(_ item: PromptAttachment) -> some View {
         if item.isImage, let data = item.previewData, let thumb = UIImage(data: data) {
             ZStack(alignment: .topTrailing) {
-                Button { previewAttachment = item } label: {
+                DraftPhotoButton(id: item.id, radius: 11) { origin in
+                    previewAttachment = DraftPhotoSelection(id: item.id, origin: origin)
+                } label: {
                     Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()
                         .frame(width: 56, height: 56)
                         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
-                .buttonStyle(CodegButtonStyle())
+                .accessibilityLabel("预览或编辑图片 \(item.name)")
 
                 Button { attachments.removeAll { $0.id == item.id } } label: {
                     Image(systemName: "xmark")
@@ -3027,17 +3122,15 @@ private struct PersonalAgentComposerBar: View {
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result else { return }
+        guard case .success(let urls) = result, let server = model.activeServerId else { return }
+        let key = paDraftKey
+        uploadCount += 1
         Task {
+            defer { uploadCount -= 1 }
             for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                uploadCount += 1
-                defer { uploadCount -= 1 }
-                if let att = await model.uploadAttachment(data: data, fileName: url.lastPathComponent, mimeType: mime) {
-                    attachments.append(att)
+                guard !Task.isCancelled, key == paDraftKey else { return }
+                if let file = await model.uploadPickedFile(url, server: server), key == paDraftKey {
+                    attachments.append(file)
                 }
             }
         }
@@ -3050,7 +3143,8 @@ private struct PersonalAgentComposerBar: View {
             defer { uploadCount -= 1 }
             if let uploaded = await model.uploadAttachment(data: data, fileName: "edited-\(original.name).jpg", mimeType: "image/jpeg") {
                 if let idx = attachments.firstIndex(where: { $0.id == original.id }) {
-                    attachments[idx] = uploaded
+                    attachments[idx] = PromptAttachment(id: original.id, name: uploaded.name,
+                        mimeType: uploaded.mimeType, path: uploaded.path, isImage: uploaded.isImage, previewData: uploaded.previewData)
                 }
             }
         }
@@ -3188,6 +3282,8 @@ struct PersonalAgentSessionPreviewSheet: View {
     let initialAgentType: String?
     var onEnterConversation: (Int) -> Void
 
+    @State private var observed: ChatSession?
+    @StateObject private var emptyLive = LiveBlocksStore()
     @State private var detail: DbConversationDetail?
     @State private var loading = true
     @State private var error: String?
@@ -3235,71 +3331,11 @@ struct PersonalAgentSessionPreviewSheet: View {
                     .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    let turns = detail?.turns ?? []
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 16) {
-                                // Session summary strip
-                                HStack(spacing: 8) {
-                                    if let agentLabel {
-                                        Text(agentLabel)
-                                            .font(CodegTheme.micro.weight(.semibold))
-                                            .foregroundStyle(palette.accent)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(palette.accentSoft, in: Capsule())
-                                    }
-                                    if let modelName = detail?.summary.model, !modelName.isEmpty {
-                                        Text(modelName)
-                                            .font(CodegTheme.micro)
-                                            .foregroundStyle(palette.textSecondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if detail?.summary.status == "in_progress" {
-                                        HStack(spacing: 5) {
-                                            ProgressView().controlSize(.mini).tint(palette.accent)
-                                            Text("运行中")
-                                                .font(CodegTheme.micro.weight(.semibold))
-                                                .foregroundStyle(palette.accent)
-                                        }
-                                    } else {
-                                        Text("#\(conversationId)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(palette.textTertiary)
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.5))
-
-                                if turns.isEmpty {
-                                    Text("该会话暂无消息记录")
-                                        .font(CodegTheme.secondary)
-                                        .foregroundStyle(palette.textTertiary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 40)
-                                } else {
-                                    ForEach(turns) { turn in
-                                        TurnView(turn: turn)
-                                            .id(turn.id)
-                                    }
-                                }
-
-                                Color.clear.frame(height: 1).id("preview-bottom")
-                            }
-                            .padding(14)
-                        }
-                        .refreshable {
-                            await loadDetail()
-                        }
-                        .onChange(of: turns.count) { oldCount, newCount in
-                            if oldCount == 0 && newCount > 0 {
-                                proxy.scrollTo("preview-bottom", anchor: .bottom)
-                            }
-                        }
-                    }
+                    let start = observed?.turnStartedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                    ExecutionTimeline(turns: detail?.turns ?? [],
+                                      running: detail?.summary.status == "in_progress" || observed?.isPrompting == true,
+                                      started: start ?? detail?.turns.last(where: { $0.role == "user" }).flatMap { ChineseTime.parseDate($0.timestamp) },
+                                      live: observed?.liveStore ?? emptyLive)
                     .environment(\.messageActions, MessageInteractionActions(
                         onQuote: nil,
                         onAsk: nil,
@@ -3310,7 +3346,7 @@ struct PersonalAgentSessionPreviewSheet: View {
                 }
             }
             .background(palette.background.ignoresSafeArea())
-            .navigationTitle(displayTitle)
+            .navigationTitle(agentLabel ?? displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -3322,7 +3358,7 @@ struct PersonalAgentSessionPreviewSheet: View {
                         onEnterConversation(conversationId)
                     } label: {
                         HStack(spacing: 4) {
-                            Text("进入子会话")
+                            Text("打开会话")
                                 .font(.system(size: 14, weight: .semibold))
                             Image(systemName: "arrow.up.right.square")
                                 .font(.system(size: 13, weight: .semibold))
@@ -3337,7 +3373,7 @@ struct PersonalAgentSessionPreviewSheet: View {
         .task {
             await loadDetail()
             while !Task.isCancelled {
-                guard detail?.summary.status == "in_progress" else { break }
+                guard detail?.summary.status == "in_progress" || observed?.isPrompting == true else { break }
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 if Task.isCancelled { break }
                 await loadDetail()
@@ -3346,23 +3382,7 @@ struct PersonalAgentSessionPreviewSheet: View {
         .sheet(item: $selectingTextItem) { item in
             TextSelectionToolSheet(rawText: item.text, onQuote: { _ in }, onAskSubmit: { _, _ in })
         }
-        .fullScreenCover(item: $galleryPayload) { payload in
-            if payload.images.count == 1, let only = payload.images.first {
-                ImageAttachmentLightbox(
-                    image: only,
-                    title: payload.titles.first ?? "图片",
-                    onEditImage: nil,
-                    onClose: { galleryPayload = nil }
-                )
-            } else {
-                ImageGalleryLightbox(
-                    images: payload.images,
-                    titles: payload.titles,
-                    initialIndex: payload.initialIndex,
-                    onClose: { galleryPayload = nil }
-                )
-            }
-        }
+        .chatPhotoCover($galleryPayload)
     }
 
     private func loadDetail() async {
@@ -3376,6 +3396,8 @@ struct PersonalAgentSessionPreviewSheet: View {
         defer { loading = false }
         do {
             let loaded = try await client.getFolderConversation(conversationId: conversationId, tailTurns: 60)
+            guard !Task.isCancelled, model.apiClient === client else { return }
+            observed = model.sidebarSession(conversationId)
             detail = loaded
         } catch let api as CodegAPIError {
             error = api.message

@@ -102,7 +102,7 @@ struct SettingsView: View {
                             Text("灵动岛 / 实时活动")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("关闭后结束正在显示的实时活动。回合结束或需要你回应时，前台显示应用内提醒，后台发送系统通知。")
+                            Text("开启后，后台进度和提醒只显示在灵动岛与锁屏实时活动中。关闭后改用系统通知。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }
@@ -113,12 +113,24 @@ struct SettingsView: View {
                             Text("任务期后台按需保活")
                                 .font(.system(size: 15))
                                 .foregroundStyle(palette.text)
-                            Text("回合进行时申请后台执行时间，结束后自动释放。后台提醒受系统限制。")
+                            Text("回合进行时申请系统后台执行时间（约 30 秒），不占用音频焦点，结束后自动释放。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.textSecondary)
                         }
                     }
                     .tint(palette.accent)
+                    Toggle(isOn: $model.bgAudioKeepAliveEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("后台静音音频延长保活")
+                                .font(.system(size: 15))
+                                .foregroundStyle(palette.text)
+                            Text("仅在切到后台且任务进行中时启用混音保活，以持续更新灵动岛；回到前台或任务结束后立即释放音频会话。")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
+                    .tint(palette.accent)
+                    .disabled(!model.bgKeepAliveEnabled)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("外观主题")

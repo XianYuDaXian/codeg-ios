@@ -37,7 +37,7 @@ final class AudioCoordinator {
         case Bridge.speechStart: startSpeech(id: id, payload: payload)
         case Bridge.speechStop: stopSpeech(id: id)
         case Bridge.speechCancel: cancelSpeech(id: id)
-        case Bridge.speechDelta, Bridge.speechFinal: break
+        case Bridge.speechDelta, Bridge.speechPreview, Bridge.speechFinal: break
         case Bridge.ttsPlay: playTTS(id: id, payload: payload)
         case Bridge.ttsPause: setTTS("paused", requestId: tts?.id ?? id, forward: (type, id, payload))
         case Bridge.ttsResume: setTTS("playing", requestId: tts?.id ?? id, forward: (type, id, payload))
@@ -62,13 +62,27 @@ final class AudioCoordinator {
         emit(Bridge.speechDelta, requestId, ["delta": text, "sessionId": speech.sessionId as Any])
     }
 
-    func noteSpeechFinal(_ text: String, requestId: String) {
+    func noteSpeechMode(_ live: Bool, requestId: String) {
+        guard let speech, speech.id == requestId, speech.generation == generation,
+              speech.serverId == context.serverId, !isRetired else { return }
+        emit(Bridge.speechMode, requestId, ["live": live])
+    }
+
+    func noteSpeechPreview(_ text: String, requestId: String) {
+        guard let speech, speech.id == requestId, speech.generation == generation,
+              speech.serverId == context.serverId, !isRetired else { return }
+        emit(Bridge.speechPreview, requestId, ["text": text, "sessionId": speech.sessionId as Any])
+    }
+
+    func noteSpeechFinal(_ text: String, language: String? = nil, requestId: String) {
         guard var speech, speech.id == requestId, speech.generation == generation,
               speech.serverId == context.serverId, !isRetired, !speech.closed else { return }
         speech.closed = true
         self.speech = nil
         isCapturing = false
-        emit(Bridge.speechFinal, requestId, ["text": text, "sessionId": speech.sessionId as Any])
+        var payload: [String: Any] = ["text": text, "sessionId": speech.sessionId as Any]
+        if let language { payload["language"] = language }
+        emit(Bridge.speechFinal, requestId, payload)
     }
 
     func failSpeech(requestId: String, code: String, message: String) {

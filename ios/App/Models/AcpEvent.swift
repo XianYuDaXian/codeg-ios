@@ -1,5 +1,36 @@
 import Foundation
 
+/// Scheme A 转写项（`item.upsert`）的结构化负载。
+struct TranscriptItemPayload: Equatable {
+    let id: String
+    let turnId: String?
+    let parentId: String?
+    let status: String
+    let type: String
+    let text: String?
+    let userSource: String?
+    let userBlocks: [PendingUserBlock]
+    let opId: String?
+    let toolCall: ToolCallInfo?
+    let inputStreaming: String?
+    let todoEntries: [PlanEntry]
+    let subagentChildSessionId: String?
+    let subagentTitle: String?
+    let subagentAgent: String?
+    let asyncTask: AsyncTaskDeltaPayload?
+    let noticeText: String?
+    let errorMessage: String?
+    let errorCode: String?
+    let unmodelledFrame: String?
+}
+
+/// Scheme A 交互请求（`request.open`）的结构化负载。
+enum TranscriptRequestPayload: Equatable {
+    case permission(PendingPermission)
+    case question(PendingQuestion)
+    case planApproval(PendingPlanApproval)
+}
+
 enum AcpEvent: Equatable {
     case contentDelta(text: String, parentToolUseId: String?)
     case thinking(text: String, parentToolUseId: String?)
@@ -14,6 +45,17 @@ enum AcpEvent: Equatable {
         append: Bool,
         childSessionId: String? = nil
     )
+    case transcriptItemUpsert(TranscriptItemPayload)
+    case transcriptItemAppendText(itemId: String, channel: String, from: Int?, text: String)
+    case transcriptItemAppendOutput(itemId: String, text: String, replace: Bool)
+    case transcriptItemClose(itemId: String, status: String)
+    case transcriptItemRebind(from: String, to: String)
+    case transcriptTurnStarted(turnId: String?, attempt: Int, origin: String)
+    case transcriptRequestOpen(requestId: String, payload: TranscriptRequestPayload)
+    case transcriptRequestClosed(requestId: String)
+    case transcriptThreadReset
+    case transcriptThreadTruncate(itemId: String)
+    case connectionReplaced(byConnectionId: String, instance: String)
     case asyncTask(AsyncTaskDeltaPayload)
     case permissionRequest(PendingPermission)
     case permissionResolved(requestId: String)
@@ -24,6 +66,7 @@ enum AcpEvent: Equatable {
     case turnComplete(sessionId: String?, stopReason: String?)
     case sessionStarted(sessionId: String)
     case conversationLinked(conversationId: Int, folderId: Int?)
+    case conversationStatusChanged(conversationId: Int, status: String)
     case userMessage(PendingUserMessage)
     case feedbackSubmitted(LiveFeedbackBubble)
     case feedbackConsumed([String])
@@ -46,6 +89,63 @@ enum AcpEvent: Equatable {
     static func parse(_ raw: [String: Any]) -> AcpEvent {
         let type = CodegJSONRead.string(raw["type"]) ?? ""
         switch type {
+        case "item.upsert":
+            guard let item = CodegJSONRead.transcriptItem(raw["item"]) else {
+                return .unknown(type)
+            }
+            return .transcriptItemUpsert(item)
+        case "item.append_text":
+            return .transcriptItemAppendText(
+                itemId: CodegJSONRead.string(raw["item_id"]) ?? "",
+                channel: CodegJSONRead.string(raw["channel"]) ?? "text",
+                from: CodegJSONRead.int(raw["from"]),
+                text: CodegJSONRead.string(raw["text"]) ?? ""
+            )
+        case "item.append_output":
+            return .transcriptItemAppendOutput(
+                itemId: CodegJSONRead.string(raw["item_id"]) ?? "",
+                text: CodegJSONRead.string(raw["text"]) ?? "",
+                replace: CodegJSONRead.bool(raw["replace"]) ?? false
+            )
+        case "item.close":
+            return .transcriptItemClose(
+                itemId: CodegJSONRead.string(raw["item_id"]) ?? "",
+                status: CodegJSONRead.string(raw["status"]) ?? "completed"
+            )
+        case "item.rebind":
+            return .transcriptItemRebind(
+                from: CodegJSONRead.string(raw["from"]) ?? "",
+                to: CodegJSONRead.string(raw["to"]) ?? ""
+            )
+        case "turn.started":
+            return .transcriptTurnStarted(
+                turnId: CodegJSONRead.string(raw["turn_id"]),
+                attempt: CodegJSONRead.int(raw["attempt"]) ?? 1,
+                origin: CodegJSONRead.string(raw["origin"]) ?? "prompt"
+            )
+        case "turn.completed":
+            return .turnComplete(
+                sessionId: nil,
+                stopReason: CodegJSONRead.string(raw["stop_reason"])
+            )
+        case "request.open":
+            guard let parsed = CodegJSONRead.transcriptRequest(raw["request"]) else {
+                return .unknown(type)
+            }
+            return .transcriptRequestOpen(requestId: parsed.requestId, payload: parsed.payload)
+        case "request.resolved", "request.withdrawn":
+            let requestId = CodegJSONRead.string(raw["request_id"]) ?? ""
+            return requestId.isEmpty ? .unknown(type) : .transcriptRequestClosed(requestId: requestId)
+        case "thread.reset":
+            return .transcriptThreadReset
+        case "thread.truncate":
+            return .transcriptThreadTruncate(itemId: CodegJSONRead.string(raw["item_id"]) ?? "")
+        case "session.patch":
+            return .unknown(type)
+        case "connection_replaced":
+            let target = CodegJSONRead.string(raw["by_connection_id"]) ?? ""
+            let instance = CodegJSONRead.string(raw["instance"]) ?? ""
+            return target.isEmpty ? .unknown(type) : .connectionReplaced(byConnectionId: target, instance: instance)
         case "prompt_suggestion":
             let text = (raw["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return .promptSuggestion(text?.isEmpty == false ? text : nil)
@@ -111,6 +211,12 @@ enum AcpEvent: Equatable {
                 conversationId: CodegJSONRead.int(raw["conversation_id"]) ?? 0,
                 folderId: CodegJSONRead.int(raw["folder_id"])
             )
+        case "conversation_status_changed":
+            guard let cid = CodegJSONRead.int(raw["conversation_id"]),
+                  let status = CodegJSONRead.string(raw["status"]), !status.isEmpty else {
+                return .unknown(type)
+            }
+            return .conversationStatusChanged(conversationId: cid, status: status)
         case "feedback_submitted":
             guard let item = LiveFeedbackBubble(raw: CodegJSONRead.object(raw["item"])) else { return .unknown(type) }
             return .feedbackSubmitted(item)
@@ -341,17 +447,18 @@ enum CodegJSONRead {
         let raw = object(value)
         guard !raw.isEmpty else { return nil }
         let options = array(raw["options"]).compactMap { item -> QuestionOption? in
+            if let label = item as? String, !label.isEmpty { return QuestionOption(label: label) }
             let option = object(item)
-            guard !option.isEmpty else { return nil }
-            return QuestionOption(label: string(option["label"]) ?? "", description: string(option["description"]))
+            guard let label = string(option["label"]), !label.isEmpty else { return nil }
+            return QuestionOption(label: label, description: string(option["description"]))
         }
         return QuestionSpec(
             id: string(raw["id"]) ?? "",
             question: string(raw["question"]) ?? "",
             header: string(raw["header"]),
-            multiSelect: bool(raw["multi_select"]) ?? false,
+            multiSelect: ["multi_select", "multiSelect", "is_multi_select", "isMultiSelect"].contains { bool(raw[$0]) == true },
             options: options,
-            isSecret: bool(raw["is_secret"])
+            isSecret: bool(raw["is_secret"]) == true || bool(raw["isSecret"]) == true
         )
     }
 
@@ -572,6 +679,202 @@ enum CodegJSONRead {
             outputTail: string(raw["output_tail"]),
             childSessionId: GrokChildReference.task(raw)
         )
+    }
+
+    /// 解析 Scheme A `item.upsert` 或快照中的单个转写项。
+    static func transcriptItem(_ value: Any?) -> TranscriptItemPayload? {
+        let raw = object(value)
+        guard let id = string(raw["id"]), !id.isEmpty,
+              let type = string(raw["type"]), !type.isEmpty else {
+            return nil
+        }
+        let turnId = string(raw["turn_id"])
+        let parentId = string(raw["parent_id"])
+        let status = string(raw["status"]) ?? "in_progress"
+
+        var text: String?
+        var userSource: String?
+        var userBlocks: [PendingUserBlock] = []
+        var opId: String?
+        var toolCall: ToolCallInfo?
+        var inputStreaming: String?
+        var todoEntries: [PlanEntry] = []
+        var subagentChildSessionId: String?
+        var subagentTitle: String?
+        var subagentAgent: String?
+        var asyncTask: AsyncTaskDeltaPayload?
+        var noticeText: String?
+        var errorMessage: String?
+        var errorCode: String?
+        var unmodelledFrame: String?
+
+        switch type {
+        case "assistant_text", "reasoning", "plan":
+            text = string(raw["text"])
+        case "user_message":
+            userSource = string(raw["source"])
+            userBlocks = array(raw["content"]).compactMap(userBlock)
+            opId = string(raw["op_id"])
+        case "tool_call":
+            let name = string(raw["name"]) ?? ""
+            let canonical = string(raw["canonical"]) ?? ""
+            let rawTitle = string(raw["title"])
+            let isCompaction = ContextCompaction.marked(raw)
+                || canonical == "compaction"
+                || ContextCompaction.matches(rawTitle ?? name)
+            let resolvedTitle: String
+            if isCompaction {
+                resolvedTitle = "context_compaction"
+            } else if let rawTitle, !rawTitle.isEmpty {
+                resolvedTitle = rawTitle
+            } else {
+                resolvedTitle = name
+            }
+            let inputStr = stringify(raw["input"])
+            inputStreaming = string(raw["input_streaming"])
+            let resolvedInput = (inputStr?.isEmpty == false) ? inputStr : inputStreaming
+            let outputStr = string(raw["output"])
+            toolCall = ToolCallInfo(
+                id: id,
+                title: resolvedTitle,
+                kind: string(raw["kind"]) ?? canonical,
+                status: status,
+                content: nil,
+                rawInput: resolvedInput,
+                rawOutput: outputStr,
+                isError: status == "failed",
+                childSessionId: GrokChildReference.live(raw)
+            )
+        case "todo":
+            todoEntries = array(raw["entries"]).compactMap { entry -> PlanEntry? in
+                let dict = object(entry)
+                guard !dict.isEmpty else { return nil }
+                let content = string(dict["content"]) ?? string(dict["text"]) ?? string(dict["title"]) ?? ""
+                return PlanEntry(
+                    content: content,
+                    priority: string(dict["priority"]),
+                    status: string(dict["status"])
+                )
+            }
+        case "subagent":
+            subagentChildSessionId = string(raw["child_session_id"])
+            subagentTitle = string(raw["title"])
+            subagentAgent = string(raw["agent"])
+        case "background_task":
+            if let taskId = string(raw["task_id"]), !taskId.isEmpty {
+                let normalizedState: String
+                switch status {
+                case "in_progress", "pending": normalizedState = "running"
+                default: normalizedState = status
+                }
+                asyncTask = AsyncTaskDeltaPayload(
+                    revision: nil,
+                    taskId: taskId,
+                    spawned: status == "in_progress" || status == "pending",
+                    name: string(raw["name"]),
+                    taskType: string(raw["kind"]),
+                    description: string(raw["description"]),
+                    canStop: bool(raw["can_stop"]),
+                    state: normalizedState,
+                    summary: string(raw["summary"]),
+                    lastToolName: string(raw["last_tool"]),
+                    outputFilePath: string(raw["output_path"]),
+                    toolCallId: string(raw["tool_call"]),
+                    phase: string(raw["phase"]),
+                    currentAgent: string(raw["current_agent"]),
+                    exitCode: nil,
+                    outputTail: nil,
+                    childSessionId: nil
+                )
+            }
+        case "notice":
+            noticeText = string(raw["text"])
+        case "error":
+            let failure = object(raw["failure"])
+            errorMessage = string(failure["message"]) ?? string(raw["message"])
+            errorCode = string(failure["code"]) ?? string(failure["class"])
+        case "unmodelled":
+            unmodelledFrame = string(raw["frame"])
+        default:
+            break
+        }
+
+        return TranscriptItemPayload(
+            id: id,
+            turnId: turnId,
+            parentId: parentId,
+            status: status,
+            type: type,
+            text: text,
+            userSource: userSource,
+            userBlocks: userBlocks,
+            opId: opId,
+            toolCall: toolCall,
+            inputStreaming: inputStreaming,
+            todoEntries: todoEntries,
+            subagentChildSessionId: subagentChildSessionId,
+            subagentTitle: subagentTitle,
+            subagentAgent: subagentAgent,
+            asyncTask: asyncTask,
+            noticeText: noticeText,
+            errorMessage: errorMessage,
+            errorCode: errorCode,
+            unmodelledFrame: unmodelledFrame
+        )
+    }
+
+    /// 解析 Scheme A `request.open` 或快照中的开放请求。
+    static func transcriptRequest(_ value: Any?) -> (requestId: String, payload: TranscriptRequestPayload)? {
+        let raw = object(value)
+        guard let requestId = string(raw["request_id"]), !requestId.isEmpty,
+              let type = string(raw["type"]) else {
+            return nil
+        }
+        let itemId = string(raw["item_id"])
+        switch type {
+        case "approval":
+            let subject = string(raw["subject"]) ?? "tool"
+            let title = string(raw["title"])
+            let detail = string(raw["detail"])
+            if subject == "plan" {
+                return (requestId, .planApproval(PendingPlanApproval(
+                    approvalId: requestId,
+                    toolCallId: itemId,
+                    planMarkdown: (detail?.isEmpty == false ? detail! : (title ?? ""))
+                )))
+            }
+            let options = array(raw["options"]).compactMap { entry -> PromptPermissionOption? in
+                let opt = object(entry)
+                guard let optionId = string(opt["option_id"]), !optionId.isEmpty else { return nil }
+                let label = string(opt["label"]) ?? string(opt["name"]) ?? optionId
+                let intent = object(opt["intent"])
+                let action = string(intent["action"])
+                let scope = string(intent["scope"])
+                let kind: String
+                if action == "reject" {
+                    kind = (scope == "always" || scope == "session") ? "reject_always" : "reject_once"
+                } else if action == "allow" {
+                    kind = (scope == "always" || scope == "session") ? "allow_always" : "allow_once"
+                } else {
+                    kind = string(opt["kind"]) ?? ""
+                }
+                return PromptPermissionOption(optionId: optionId, name: label, kind: kind)
+            }
+            return (requestId, .permission(PendingPermission(
+                requestId: requestId,
+                toolCallTitle: title ?? detail,
+                options: options,
+                queued: nil
+            )))
+        case "question":
+            let questions = array(raw["questions"]).compactMap(question)
+            return (requestId, .question(PendingQuestion(
+                questionId: requestId,
+                questions: questions
+            )))
+        default:
+            return nil
+        }
     }
 
     private static func isBool(_ number: NSNumber) -> Bool {

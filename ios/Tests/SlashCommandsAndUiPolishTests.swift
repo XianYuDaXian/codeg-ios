@@ -364,22 +364,29 @@ final class SlashCommandsAndUiPolishTests: XCTestCase {
         XCTAssertEqual(tallBubble.visibleContentHeight(expanded: true), 310)
     }
 
-    // MARK: - Auxiliary Panel Subagent Pane Layout
-
-    func testSubagentPaneLayoutCapsListAndReservesFooterAndPreview() {
-        // 7+ subagents producing a 490pt raw list inside a 640pt panel with pinned footer button
-        let layout = SubagentPaneLayout.compute(
-            panelHeight: 640,
-            listContentHeight: 490,
-            hasFooterAction: true
-        )
-        XCTAssertLessThanOrEqual(layout.listMaxHeight, SubagentPaneLayout.maxListCap)
-        XCTAssertGreaterThanOrEqual(layout.listMaxHeight, SubagentPaneLayout.minListHeight)
-        XCTAssertGreaterThanOrEqual(layout.previewMinHeight, SubagentPaneLayout.minPreviewHeight)
-        XCTAssertLessThanOrEqual(
-            layout.listMaxHeight + layout.previewMinHeight + SubagentPaneLayout.footerBarHeight,
-            640 + 1
-        )
+    func testSubagentCardsGroupReceiptAndSortByActivity() throws {
+        let old = SubagentItem(id: "conv-292", source: .childConversation(conversationId: 292),
+            title: "Old", agentName: "Antigravity", prompt: nil, status: "completed", thinkingText: "",
+            outputText: "", toolCalls: [], childConversationId: 292, activityDate: Date(timeIntervalSince1970: 10))
+        let child = SubagentItem(id: "conv-333", source: .childConversation(conversationId: 333),
+            title: "ETA", agentName: "Antigravity", prompt: nil, status: "in_progress", thinkingText: "",
+            outputText: "", toolCalls: [], childConversationId: 333, parentToolUseId: "call-1", activityDate: Date(timeIntervalSince1970: 20))
+        let content = #"Delegation successful."# + "\n" + #"{"child_conversation_id":333,"status":"running"}"#
+        let raw = String(decoding: try JSONSerialization.data(withJSONObject: ["content": content, "kind": "text"]), as: UTF8.self)
+        var launch = SubagentItem(id: "tool-call-1", source: .inlineTool(toolCallId: "call-1"),
+            title: "Delegate", agentName: "Antigravity", prompt: "task", status: "completed", thinkingText: "",
+            outputText: raw, toolCalls: [], childConversationId: nil)
+        let pending = try XCTUnwrap(SubagentItem.resolved([launch]).first)
+        XCTAssertEqual(pending.childConversationId, 333)
+        XCTAssertTrue(pending.isRunning)
+        XCTAssertTrue(pending.outputText.isEmpty)
+        let cards = SubagentItem.newestFirst(SubagentItem.resolved([child, launch, old]))
+        XCTAssertEqual(cards.map(\.id), ["conv-333", "conv-292"])
+        XCTAssertEqual(cards.map(\.statusLabel), ["正在进行", "已完成"])
+        XCTAssertEqual(cards.first?.prompt, "task")
+        launch.outputText = ""
+        XCTAssertEqual(SubagentItem.resolved([launch, child]), [cards[0]])
+        XCTAssertEqual(SubagentItem.normalizedStatus("pending_review"), "pending_review")
     }
 
     // MARK: - Unidirectional Right-Peeking Photo Stack Geometry

@@ -115,6 +115,10 @@ final class CodegProtocolTests: XCTestCase {
             .turnComplete(sessionId: "s1", stopReason: "end_turn")
         )
         XCTAssertEqual(
+            AcpEvent.parse(object(#"{"type":"conversation_status_changed","conversation_id":42,"status":"in_progress"}"#)),
+            .conversationStatusChanged(conversationId: 42, status: "in_progress")
+        )
+        XCTAssertEqual(
             AcpEvent.parse(object(#"{"type":"error","message":"nope","agent_type":"grok","code":null}"#)),
             .error(message: "nope", code: nil)
         )
@@ -185,16 +189,50 @@ final class CodegProtocolTests: XCTestCase {
         let image = PromptAttachment(id: UUID(), name: "a b.png", mimeType: "image/png", path: "/Users/me/a b.png", isImage: true)
         let file = PromptAttachment(id: UUID(), name: "report.pdf", mimeType: "application/pdf", path: "/tmp/report.pdf", isImage: false)
         let blocks = PromptBlocks.blocks(text: "look", attachments: [image, file])
-        XCTAssertEqual(blocks.count, 3)
+        XCTAssertEqual(blocks.count, 2)
         XCTAssertEqual(blocks[0]["type"] as? String, "text")
-        XCTAssertEqual(blocks[0]["text"] as? String, "look")
+        XCTAssertEqual(blocks[0]["text"] as? String, "[report.pdf](file:///tmp/report.pdf) look")
         XCTAssertEqual(blocks[1]["type"] as? String, "image")
         XCTAssertEqual(blocks[1]["data"] as? String, "")
         XCTAssertEqual(blocks[1]["mime_type"] as? String, "image/png")
         XCTAssertEqual(blocks[1]["uri"] as? String, "file:///Users/me/a%20b.png")
-        XCTAssertEqual(blocks[2]["type"] as? String, "resource_link")
-        XCTAssertEqual(blocks[2]["name"] as? String, "report.pdf")
-        XCTAssertEqual(blocks[2]["uri"] as? String, "file:///tmp/report.pdf")
+    }
+
+    func testShareOnlyReachesItsSelectedServerAndComposer() {
+        let server = UUID()
+        let share = ComposerShare(server: server, session: "42", files: [], text: "hello")
+        XCTAssertTrue(share.matches(server: server, session: "42"))
+        XCTAssertFalse(share.matches(server: UUID(), session: "42"))
+        XCTAssertFalse(share.matches(server: server, session: "43"))
+        XCTAssertFalse(share.matches(server: server, session: "pa:42"))
+        XCTAssertFalse(share.matches(server: server, session: nil))
+    }
+
+    func testFileOnlyPromptUsesUploadedPathAndEscapesLabel() {
+        let file = PromptAttachment(name: "凭证 (1).pdf", mimeType: "application/pdf",
+                                    path: #"\\?\C:\uploads\凭证 (1).pdf"#, isImage: false)
+        let link = #"[凭证 \(1\).pdf](file:///C%3A/uploads/%E5%87%AD%E8%AF%81%20%281%29.pdf)"#
+        let only = PromptBlocks.blocks(text: "", attachments: [file])
+        XCTAssertEqual(only.count, 1)
+        XCTAssertEqual(only.first?["type"] as? String, "text")
+        XCTAssertEqual(only.first?["text"] as? String, link)
+        XCTAssertEqual(PromptBlocks.blocks(text: "收到文件吗", attachments: [file]).first?["text"] as? String, link + " 收到文件吗")
+        XCTAssertEqual(PromptBlocks.fileURI(#"\\?\UNC\srv\share\a #b.txt"#), "file://srv/share/a%20%23b.txt")
+        XCTAssertTrue(PromptBlocks.blocks(text: "", attachments: []).isEmpty)
+    }
+
+    @MainActor
+    func testLargeSnapshotLimitAppliesToInitialConnectionAndReconnect() throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(CodegEventSocket.eventsURL(baseURL: "https://example.invalid"))
+        for _ in 0..<2 {
+            let task = CodegEventSocket.eventTask(session: session, request: URLRequest(url: url))
+            XCTAssertEqual(task.state, .suspended)
+            XCTAssertGreaterThanOrEqual(task.maximumMessageSize, 8_836_283)
+            XCTAssertEqual(task.maximumMessageSize, 64 * 1024 * 1024)
+            task.cancel()
+        }
     }
 
     func testEventSocketProtocols() {
@@ -240,6 +278,170 @@ final class CodegProtocolTests: XCTestCase {
         XCTAssertEqual(result.folder.defaultAgentType, "grok")
         XCTAssertEqual(result.folder.kind, "chat")
         XCTAssertNil(result.folder.gitBranch)
+    }
+
+    func testSchemeATranscriptEventsParse() {
+        if case .transcriptItemUpsert(let item) = AcpEvent.parse(object(#"{"type":"item.upsert","item":{"id":"r1","turn_id":"t1","status":"in_progress","type":"reasoning","text":"step 1"}}"#)) {
+            XCTAssertEqual(item.id, "r1")
+            XCTAssertEqual(item.type, "reasoning")
+            XCTAssertEqual(item.text, "step 1")
+        } else {
+            XCTFail("item.upsert reasoning")
+        }
+
+        XCTAssertEqual(
+            AcpEvent.parse(object(#"{"type":"item.append_text","item_id":"r1","channel":"text","from":6,"text":" more"}"#)),
+            .transcriptItemAppendText(itemId: "r1", channel: "text", from: 6, text: " more")
+        )
+
+        XCTAssertEqual(
+            AcpEvent.parse(object(#"{"type":"item.append_text","item_id":"tc1","channel":"input","from":0,"text":"{\"cmd\":\"ls\"}"}"#)),
+            .transcriptItemAppendText(itemId: "tc1", channel: "input", from: 0, text: #"{"cmd":"ls"}"#)
+        )
+
+        if case .transcriptItemUpsert(let item) = AcpEvent.parse(object(#"{"type":"item.upsert","item":{"id":"tc1","status":"in_progress","type":"tool_call","name":"Bash","canonical":"command","title":"Run ls","input":{"command":"ls"}}}"#)) {
+            XCTAssertEqual(item.toolCall?.id, "tc1")
+            XCTAssertEqual(item.toolCall?.title, "Run ls")
+            XCTAssertEqual(item.toolCall?.kind, "command")
+        } else {
+            XCTFail("item.upsert tool_call")
+        }
+
+        if case .transcriptRequestOpen(let reqId, .permission(let perm)) = AcpEvent.parse(object(#"{"type":"request.open","request":{"request_id":"req-1","type":"approval","subject":"tool","title":"Approve Bash","options":[{"option_id":"allow","label":"允许","intent":{"action":"allow","scope":"once"}},{"option_id":"deny","label":"拒绝","intent":{"action":"reject","scope":"once"}}]}}"#)) {
+            XCTAssertEqual(reqId, "req-1")
+            XCTAssertEqual(perm.toolCallTitle, "Approve Bash")
+            XCTAssertEqual(perm.options.map(\.kind), ["allow_once", "reject_once"])
+        } else {
+            XCTFail("request.open approval")
+        }
+
+        XCTAssertEqual(
+            AcpEvent.parse(object(#"{"type":"connection_replaced","by_connection_id":"conn-2","instance":"codex@work"}"#)),
+            .connectionReplaced(byConnectionId: "conn-2", instance: "codex@work")
+        )
+    }
+
+    @MainActor
+    func testChatSessionSeparatesReasoningToolAndAssistantTextFromTranscript() {
+        let client = CodegClient(baseURL: "http://127.0.0.1:3080", token: "tok")
+        let session = ChatSession(
+            client: client,
+            serverId: UUID(),
+            agentType: "grok",
+            agentDisplayName: "Grok",
+            conversation: nil,
+            folder: nil
+        )
+
+        session.apply(object(#"{"type":"item.upsert","item":{"id":"r1","status":"in_progress","type":"reasoning","text":""}}"#))
+        session.apply(object(#"{"type":"item.append_text","item_id":"r1","channel":"text","from":0,"text":"先分析问题"}"#))
+        session.apply(object(#"{"type":"item.append_text","item_id":"r1","channel":"text","from":0,"text":"先分析问题再执行"}"#))
+        session.apply(object(#"{"type":"item.upsert","item":{"id":"tc1","status":"in_progress","type":"tool_call","name":"Bash","canonical":"command","title":"检查状态"}}"#))
+        session.apply(object(#"{"type":"item.append_text","item_id":"tc1","channel":"input","from":0,"text":"{\"cmd\":\"pwd\"}"}"#))
+        session.apply(object(#"{"type":"item.append_output","item_id":"tc1","text":"ok","replace":false}"#))
+        session.apply(object(#"{"type":"item.close","item_id":"tc1","status":"completed"}"#))
+        session.apply(object(#"{"type":"item.upsert","item":{"id":"a1","status":"in_progress","type":"assistant_text","text":""}}"#))
+        session.apply(object(#"{"type":"item.append_text","item_id":"a1","channel":"text","from":0,"text":"这是最终回复"}"#))
+        session.apply(object(#"{"type":"item.close","item_id":"a1","status":"completed"}"#))
+
+        XCTAssertEqual(session.liveBlocks.count, 3)
+        if case .thinking(let thought) = session.liveBlocks[0].kind {
+            XCTAssertEqual(thought, "先分析问题再执行")
+        } else {
+            XCTFail("expected first block to be thinking, got \(session.liveBlocks[0].kind)")
+        }
+        if case .toolCall(let tool) = session.liveBlocks[1].kind {
+            XCTAssertEqual(tool.id, "tc1")
+            XCTAssertEqual(tool.title, "检查状态")
+            XCTAssertEqual(tool.status, "completed")
+            XCTAssertEqual(tool.rawOutput, "ok")
+        } else {
+            XCTFail("expected second block to be toolCall")
+        }
+        if case .text(let reply) = session.liveBlocks[2].kind {
+            XCTAssertEqual(reply, "这是最终回复")
+        } else {
+            XCTFail("expected third block to be assistant text")
+        }
+    }
+
+    func testConversationSourceAndSwitchOptionsPreserveDynamicOptionKeys() throws {
+        let sourceJSON = """
+        {
+          "conversation_id": 7,
+          "instance": "grok@lan37",
+          "next": {
+            "instance": "codex@work",
+            "model": "gpt-6.3-astra",
+            "start": {
+              "mode": "full_access",
+              "unlisted_ok": true,
+              "options": {
+                "reasoning_effort": "high"
+              }
+            }
+          },
+          "stays": false,
+          "unsettled": null
+        }
+        """.data(using: .utf8)!
+        let source = try CodegJSON.plainDecoder.decode(ConversationSource.self, from: sourceJSON)
+        XCTAssertEqual(source.conversationId, 7)
+        XCTAssertEqual(source.agentType, "grok")
+        XCTAssertEqual(source.next?.agentType, "codex")
+        XCTAssertEqual(source.next?.model, "gpt-6.3-astra")
+        XCTAssertEqual(source.next?.start.mode, "full_access")
+        XCTAssertEqual(source.next?.start.unlistedOk, true)
+        XCTAssertEqual(source.next?.start.options["reasoning_effort"], "high")
+
+        let optionsJSON = """
+        {
+          "agents": [
+            {
+              "agent": "codex",
+              "instance": "codex@work",
+              "carried": "recent",
+              "asks_mode": true,
+              "model": "gpt-6.3-astra",
+              "start": {
+                "options": { "reasoning_effort": "medium" }
+              }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let options = try CodegJSON.plainDecoder.decode(AgentSwitchOptions.self, from: optionsJSON)
+        XCTAssertNil(options.refused)
+        XCTAssertEqual(options.agents.count, 1)
+        XCTAssertEqual(options.agents[0].carried, .recent)
+        XCTAssertTrue(options.agents[0].asksMode)
+        XCTAssertEqual(options.agents[0].start.options["reasoning_effort"], "medium")
+    }
+
+    func testSourceErrorAndWorkspaceChangeParsing() {
+        let busyError = CodegAPIError(
+            code: "source_busy",
+            message: "background tasks running",
+            status: 409,
+            paramsJSON: #"{"tasks":["shell-1","monitor-2"]}"#
+        )
+        XCTAssertEqual(busyError.sourceError, .sourceBusy(tasks: ["shell-1", "monitor-2"]))
+
+        let replacedError = CodegAPIError(
+            code: "invalid_input",
+            message: "the conversation goes on at another connection (conversation 7)",
+            status: 400
+        )
+        XCTAssertTrue(replacedError.isConnectionReplaced)
+
+        let frame = object(#"{"channel":"conversation-source-changed","payload":{"conversation_id":7,"instance":"codex@work","stays":false}}"#)
+        if case .sourceChanged(let source) = ConversationChange(frame: frame) {
+            XCTAssertEqual(source.conversationId, 7)
+            XCTAssertEqual(source.agentType, "codex")
+        } else {
+            XCTFail("expected sourceChanged")
+        }
+        XCTAssertEqual(ConversationChange(frame: ["channel": "sources-changed"]), .sourcesChanged)
     }
 
     private func object(_ json: String) -> [String: Any] {

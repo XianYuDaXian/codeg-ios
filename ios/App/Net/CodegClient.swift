@@ -1,18 +1,144 @@
 import Foundation
+import WebKit
 
 struct CodegAPIError: Error, LocalizedError, Equatable {
     let code: String?
     let message: String
     let status: Int?
+    let i18nKey: String?
+    let paramsJSON: String?
+
+    init(
+        code: String?,
+        message: String,
+        status: Int?,
+        i18nKey: String? = nil,
+        paramsJSON: String? = nil
+    ) {
+        self.code = code
+        self.message = message
+        self.status = status
+        self.i18nKey = i18nKey
+        self.paramsJSON = paramsJSON
+    }
 
     var errorDescription: String? { message }
+
+    /// 后端错误附带的结构化参数字典。
+    var params: [String: Any] {
+        guard let paramsJSON,
+              let data = paramsJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    /// 将 `source_*` 系列错误解析为强类型结构。
+    var sourceError: SourceErrorInfo? {
+        SourceErrorInfo.parse(code: code, message: message, params: params)
+    }
+
+    /// 判定是否为服务端连接已切换拒绝（与 Web 端 `connection-replaced.ts` 保持一致）。
+    var isConnectionReplaced: Bool {
+        message.localizedCaseInsensitiveContains("the conversation goes on at another connection")
+    }
+
+    /// 判定是否为目标连接已不存在或已关闭。
+    var isConnectionNotFound: Bool {
+        if code == "not_found" || status == 404 {
+            return message.localizedCaseInsensitiveContains("connection")
+        }
+        let lower = message.lowercased()
+        return lower.contains("connection not found") || lower.contains("connection_not_found")
+    }
 }
 
 @MainActor
 final class CodegClient {
+    lazy var assistantWebStore = WKWebsiteDataStore.nonPersistent()
     let baseURL: String
     let token: String
     private let session: URLSession
+    let recentNativeChildren: NSCache<NSString, NativeChildSnapshot> = {
+        let cache = NSCache<NSString, NativeChildSnapshot>()
+        cache.countLimit = 24
+        return cache
+    }()
+    let historyCache: NSCache<NSString, HistoryWindow> = {
+        let cache = NSCache<NSString, HistoryWindow>()
+        cache.countLimit = 6
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    // Scope previews to the authenticated client, just like transcript history.
+    private var overviewFolders: (date: Date, rows: [FolderDetail])?
+    private var overviewRows: [Int: (date: Date, row: DbConversationSummary)] = [:]
+
+    func overviewSummary(_ id: Int) -> DbConversationSummary? {
+        guard let entry = overviewRows[id], Date().timeIntervalSince(entry.date) < 60 else { return nil }
+        return entry.row
+    }
+
+    private struct OverviewEnvelope: Decodable { let summary: DbConversationSummary }
+
+    func fetchOverviewSummary(_ id: Int) async throws -> DbConversationSummary? {
+        if let cached = overviewSummary(id) { return cached }
+        let response: OverviewEnvelope = try await call("get_folder_conversation", args: ["conversationId": id, "tailTurns": 1])
+        guard response.summary.id == id else { return nil }
+        rememberOverviewSummary(response.summary)
+        return response.summary
+    }
+
+    private func rememberOverviewSummary(_ row: DbConversationSummary) {
+        if overviewRows.count >= 128, overviewRows[row.id] == nil,
+           let oldest = overviewRows.min(by: { $0.value.date < $1.value.date })?.key { overviewRows[oldest] = nil }
+        overviewRows[row.id] = (Date(), row)
+    }
+
+    func overviewFolder(_ id: Int) async throws -> FolderDetail? {
+        if let cached = overviewFolders, Date().timeIntervalSince(cached.date) < 60 {
+            return cached.rows.first { $0.id == id }
+        }
+        let rows = try await listAllFolderDetails()
+        try Task.checkCancellation()
+        overviewFolders = (Date(), rows)
+        return rows.first { $0.id == id }
+    }
+
+    func prefetchOverviewTail(server: UUID, id: Int, known: DbConversationSummary?) async throws -> DbConversationSummary? {
+        let key = HistoryWindow.key(server: server, conversation: id)
+        let prior = historyCache.object(forKey: key)
+        if let prior, let row = known ?? overviewSummary(id), row.externalId == prior.externalId,
+           Date().timeIntervalSince(prior.validatedAt) < 60 { return row }
+        let (response, bytes) = try await history(["conversationId": id, "tailTurns": HistoryWindow.coldStart])
+        try Task.checkCancellation()
+        let detail = response.detail
+        guard detail.summary.id == id else { return nil }
+        // A foreground request may have filled the cache while the preview was in flight.
+        if bytes <= 2 * 1024 * 1024, detail.turns.count <= HistoryWindow.coldStart,
+           historyCache.object(forKey: key) === prior,
+           prior == nil || prior?.externalId != detail.summary.externalId || (prior?.turns.count ?? 0) <= detail.turns.count {
+            historyCache.setObject(HistoryWindow(detail: detail, bytes: bytes), forKey: key, cost: bytes)
+        }
+        return detail.summary
+    }
+
+    func history(_ args: [String: Int]) async throws -> (ChatHistoryWithUsage, Int) {
+        let data = try await perform("get_folder_conversation", args: args)
+        let response = try await Self.decodeBody(ChatHistoryWithUsage.self, data)
+        if response.detail.summary.id == args["conversationId"] { rememberOverviewSummary(response.detail.summary) }
+        return (response, data.count)
+    }
+
+    private nonisolated static func decodeBody<T: Decodable>(_ type: T.Type, _ data: Data) async throws -> T {
+        try Task.checkCancellation()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(type, from: data) }
+        catch { throw CodegAPIError(code: "decode", message: "响应无法解析", status: nil) }
+    }
 
     init(baseURL: String, token: String, configuration: URLSessionConfiguration = .ephemeral) {
         self.baseURL = baseURL
@@ -64,6 +190,7 @@ final class CodegClient {
             throw CodegAPIError(code: "empty", message: "响应为空", status: nil)
         }
         do {
+            if data.count > 32768 { return try await Self.decodeBody(type, data) }
             return try CodegJSON.decoder.decode(type, from: data)
         } catch let error as CodegAPIError {
             throw error
@@ -94,6 +221,28 @@ final class CodegClient {
         _ = try await perform(command, args: args)
     }
 
+    /// Scheme A transcript snapshot. The WebSocket supplies live `agent://event`
+    /// envelopes; this endpoint is the recovery path after a lag or reconnect.
+    func conversationTranscriptSnapshot(connectionId: String, sinceSeq: Int? = nil) async throws -> [String: Any] {
+        var args: [String: Any] = ["connectionId": connectionId]
+        if let sinceSeq { args["since"] = ["seq": sinceSeq] }
+        let data = try await perform("conversation_transcript_snapshot", args: args)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CodegAPIError(code: "decode", message: "转写快照无法解析", status: nil)
+        }
+        return object
+    }
+
+    /// Scheme A request response path. New request ids are generation-qualified
+    /// by the server and are accepted without translating them on the client.
+    func respondTranscriptRequest(connectionId: String, requestId: String, answer: [String: Any]) async throws {
+        try await callVoid("conversation_request_respond", args: [
+            "connectionId": connectionId,
+            "requestId": requestId,
+            "answer": answer,
+        ])
+    }
+
     func uploadAttachment(
         data: Data,
         fileName: String,
@@ -102,6 +251,9 @@ final class CodegClient {
     ) async throws -> CodegAttachmentResult {
         guard let url = Self.endpoint(baseURL: baseURL, command: "upload_attachment") else {
             throw CodegAPIError(code: "bad_url", message: "服务器地址无效", status: nil)
+        }
+        guard !data.isEmpty, Int64(data.count) <= CodegShared.maxAttachmentBytes else {
+            throw CodegAPIError(code: "size", message: data.isEmpty ? "文件为空" : "文件超过 20 MB 上限", status: nil)
         }
         let boundary = "CodegBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         var request = URLRequest(url: url)
@@ -117,8 +269,12 @@ final class CodegClient {
         )
         let (body, _) = try await send(request)
         do {
-            return try CodegJSON.plainDecoder.decode(CodegAttachmentResult.self, from: body)
-        } catch {
+            let result = try CodegJSON.plainDecoder.decode(CodegAttachmentResult.self, from: body)
+            guard result.size == data.count, !result.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CodegAPIError(code: "upload", message: "服务器返回的文件不完整，请重新上传", status: nil)
+            }
+            return result
+        } catch let error as CodegAPIError { throw error } catch {
             throw CodegAPIError(code: "decode", message: "响应无法解析", status: nil)
         }
     }
@@ -163,6 +319,28 @@ final class CodegClient {
         preferredConfigValues: [String: String]? = nil,
         conversationId: Int? = nil
     ) async throws -> String {
+        let info = try await connectFollowing(
+            agentType: agentType,
+            workingDir: workingDir,
+            sessionId: sessionId,
+            preferredModeId: preferredModeId,
+            preferredConfigValues: preferredConfigValues,
+            conversationId: conversationId,
+            follow: false
+        )
+        return info.connectionId
+    }
+
+    /// 建立连接并跟随会话当前实际运行的智能体（兼容旧版纯字符串返回）。
+    func connectFollowing(
+        agentType: String,
+        workingDir: String?,
+        sessionId: String?,
+        preferredModeId: String? = nil,
+        preferredConfigValues: [String: String]? = nil,
+        conversationId: Int? = nil,
+        follow: Bool = true
+    ) async throws -> ConnectedInfo {
         var args: [String: Any] = [
             "agentType": agentType,
             "workingDir": NSNull(),
@@ -178,18 +356,72 @@ final class CodegClient {
             args["preferredConfigValues"] = preferredConfigValues
         }
         if let conversationId, conversationId > 0 { args["conversationId"] = conversationId }
-        return try await call("acp_connect", args: args)
+        if follow { args["follow"] = true }
+        let data = try await perform("acp_connect", args: args)
+        if let plainId = try? JSONDecoder().decode(String.self, from: data), !plainId.isEmpty {
+            return ConnectedInfo(
+                connectionId: plainId,
+                started: true,
+                agentType: agentType,
+                agentInstance: agentType
+            )
+        }
+        if let decoded = try? CodegJSON.plainDecoder.decode(ConnectedInfo.self, from: data) {
+            return decoded
+        }
+        if let decoded = try? CodegJSON.decoder.decode(ConnectedInfo.self, from: data) {
+            return decoded
+        }
+        throw CodegAPIError(code: "decode", message: "连接响应无法解析", status: nil)
     }
 
     func describeAgentOptions(
         agentType: String,
         workingDir: String? = nil,
-        configValues: [String: String]? = nil
+        configValues: [String: String]? = nil,
+        agentInstance: String? = nil
     ) async throws -> AgentOptionsSnapshot {
         var args: [String: Any] = ["agentType": agentType]
         if let workingDir, !workingDir.isEmpty { args["workingDir"] = workingDir }
         if let configValues, !configValues.isEmpty { args["configValues"] = configValues }
+        if let agentInstance, !agentInstance.isEmpty { args["agentInstance"] = agentInstance }
         return try await call("acp_describe_agent_options", args: args)
+    }
+
+    // MARK: - 跨智能体切换端点
+
+    func conversationSourceGet(conversationId: Int) async throws -> ConversationSource {
+        try await callPlain("conversation_source_get", args: ["conversationId": conversationId])
+    }
+
+    func agentSwitchOptions(conversationId: Int) async throws -> AgentSwitchOptions {
+        try await callPlain("agent_switch_options", args: ["conversationId": conversationId])
+    }
+
+    func sourceSwitch(
+        conversationId: Int,
+        to: String,
+        model: String? = nil,
+        when: String = "next_message",
+        stopBackgroundWork: Bool? = nil,
+        start: SwitchStart? = nil
+    ) async throws -> ConversationSource {
+        var args: [String: Any] = [
+            "conversationId": conversationId,
+            "to": to,
+            "when": when,
+        ]
+        if let model, !model.isEmpty { args["model"] = model }
+        if let stopBackgroundWork { args["stopBackgroundWork"] = stopBackgroundWork }
+        if let start, !start.isEmpty { args["start"] = start.toJSONDictionary() }
+        return try await callPlain("source_switch", args: args)
+    }
+
+    func agentSwitchSettle(conversationId: Int, goesOn: Bool) async throws -> AgentSwitchSettled {
+        try await callPlain("agent_switch_settle", args: [
+            "conversationId": conversationId,
+            "goesOn": goesOn,
+        ])
     }
 
     func setMode(connectionId: String, modeId: String) async throws {
@@ -699,16 +931,20 @@ final class CodegClient {
     }
 
     func prompt(
-        connectionId: String,
+        connectionId: String?,
         blocks: [[String: Any]],
         folderId: Int?,
         conversationId: Int?,
         clientMessageId: String?
     ) async throws {
         var args: [String: Any] = [
-            "connectionId": connectionId,
             "blocks": blocks,
         ]
+        if let connectionId, !connectionId.isEmpty {
+            args["connectionId"] = connectionId
+        } else {
+            args["connectionId"] = NSNull()
+        }
         if let folderId { args["folderId"] = folderId }
         if let conversationId { args["conversationId"] = conversationId }
         if let clientMessageId { args["clientMessageId"] = clientMessageId }
@@ -720,15 +956,47 @@ final class CodegClient {
     }
 
     func findConnectionForConversation(conversationId: Int, agentType: String, sessionId: String?) async throws -> String? {
+        let info = try await findConversationConnection(
+            conversationId: conversationId,
+            agentType: agentType,
+            sessionId: sessionId,
+            follow: false
+        )
+        return info?.connectionId
+    }
+
+    /// 查找会话当前绑定的连接，并在 `follow: true` 时返回真实活跃智能体与实例。
+    func findConversationConnection(
+        conversationId: Int,
+        agentType: String,
+        sessionId: String?,
+        follow: Bool = true
+    ) async throws -> ConversationConnectionInfo? {
         var args: [String: Any] = ["conversationId": conversationId, "agentType": agentType]
         if let sessionId, !sessionId.isEmpty { args["sessionId"] = sessionId }
+        if follow { args["follow"] = true }
         let data = try await perform("acp_find_connection_for_conversation", args: args)
         if isJSONNull(data) { return nil }
+        if let decoded = try? CodegJSON.plainDecoder.decode(ConversationConnectionInfo.self, from: data) {
+            if !follow, (decoded.connectionId?.isEmpty ?? true) {
+                return nil
+            }
+            return decoded
+        }
         let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard let id = (response?["connection_id"] ?? response?["connectionId"]) as? String, !id.isEmpty else {
+        let id = (response?["connection_id"] ?? response?["connectionId"]) as? String
+        if !follow, (id?.isEmpty ?? true) {
             throw CodegAPIError(code: "invalid_connection", message: "无法识别当前会话连接", status: nil)
         }
-        return id
+        let resolvedAgent = (response?["agent_type"] ?? response?["agentType"]) as? String ?? agentType
+        let resolvedInstance = (response?["agent_instance"] ?? response?["agentInstance"]) as? String ?? resolvedAgent
+        let seq = (response?["event_seq"] ?? response?["eventSeq"]) as? Int ?? 0
+        return ConversationConnectionInfo(
+            connectionId: (id?.isEmpty == false) ? id : nil,
+            eventSeq: seq,
+            agentType: resolvedAgent,
+            agentInstance: resolvedInstance
+        )
     }
 
     /// Message-navigator outline of the history above the loaded window.
@@ -823,11 +1091,18 @@ final class CodegClient {
     }
 
     func respondPermission(connectionId: String, requestId: String, optionId: String) async throws {
-        try await callVoid("acp_respond_permission", args: [
-            "connectionId": connectionId,
-            "requestId": requestId,
-            "optionId": optionId,
-        ])
+        do {
+            try await respondTranscriptRequest(connectionId: connectionId, requestId: requestId, answer: [
+                "type": "option",
+                "option_id": optionId,
+            ])
+        } catch {
+            try await callVoid("acp_respond_permission", args: [
+                "connectionId": connectionId,
+                "requestId": requestId,
+                "optionId": optionId,
+            ])
+        }
     }
 
     func answerQuestion(
@@ -839,14 +1114,21 @@ final class CodegClient {
         let items: [[String: Any]] = answers.map { item in
             ["questionId": item.questionId, "labels": item.labels]
         }
-        try await callVoid("acp_answer_question", args: [
-            "connectionId": connectionId,
-            "questionId": questionId,
-            "answer": [
-                "answers": items,
-                "declined": declined,
-            ],
-        ])
+        do {
+            let transcriptAnswer: [String: Any] = declined
+                ? ["type": "decline"]
+                : ["type": "answers", "answers": items]
+            try await respondTranscriptRequest(connectionId: connectionId, requestId: questionId, answer: transcriptAnswer)
+        } catch {
+            try await callVoid("acp_answer_question", args: [
+                "connectionId": connectionId,
+                "questionId": questionId,
+                "answer": [
+                    "answers": items,
+                    "declined": declined,
+                ],
+            ])
+        }
     }
 
     func answerPlanApproval(
@@ -855,21 +1137,39 @@ final class CodegClient {
         decision: String,
         feedback: String?
     ) async throws {
-        var answer: [String: Any] = ["decision": decision]
-        if let feedback { answer["feedback"] = feedback }
-        try await callVoid("acp_answer_plan_approval", args: [
-            "connectionId": connectionId,
-            "approvalId": approvalId,
-            "answer": answer,
-        ])
+        do {
+            var transcriptAnswer: [String: Any]
+            if decision == "approve" {
+                transcriptAnswer = ["type": "option", "option_id": "approve"]
+            } else {
+                transcriptAnswer = ["type": "decline"]
+                if let feedback, !feedback.isEmpty {
+                    transcriptAnswer["message"] = feedback
+                }
+            }
+            try await respondTranscriptRequest(
+                connectionId: connectionId,
+                requestId: approvalId,
+                answer: transcriptAnswer
+            )
+        } catch {
+            var answer: [String: Any] = ["decision": decision]
+            if let feedback { answer["feedback"] = feedback }
+            try await callVoid("acp_answer_plan_approval", args: [
+                "connectionId": connectionId,
+                "approvalId": approvalId,
+                "answer": answer,
+            ])
+        }
     }
 
-    /// Mid-turn interjection ("插话"). Returns "submitted" or "rerouted".
+    /// 统一中途插话接口（支持所有智能体含 Grok），返回 submitted / rerouted / denied。
     func submitSessionFeedback(
         connectionId: String,
         text: String,
-        blocks: [[String: Any]]? = nil
-    ) async throws -> (kind: String, item: LiveFeedbackBubble?) {
+        blocks: [[String: Any]]? = nil,
+        requestId: String? = nil
+    ) async throws -> (kind: String, item: LiveFeedbackBubble?, reason: String?) {
         var args: [String: Any] = [
             "connectionId": connectionId,
             "text": text,
@@ -877,16 +1177,52 @@ final class CodegClient {
         if let blocks, !blocks.isEmpty {
             args["blocks"] = blocks
         }
+        if let requestId, !requestId.isEmpty {
+            args["requestId"] = requestId
+        }
         let data = try await perform("submit_session_feedback", args: args)
         guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CodegAPIError(code: nil, message: "无法确认插话结果", status: nil)
         }
         let kind = dict["kind"] as? String ?? "submitted"
-        return (kind, LiveFeedbackBubble(raw: dict["item"] as? [String: Any] ?? dict))
+        let reason = dict["reason"] as? String
+        let item = kind == "submitted" ? LiveFeedbackBubble(raw: dict["item"] as? [String: Any] ?? dict) : nil
+        return (kind, item, reason)
     }
 
-    func polishSpeech(text: String) async throws -> SpeechPolishResponse {
-        try await call("ios/speech_polish", args: ["text": text])
+    func getVoiceStatus() async throws -> VoiceServerStatus {
+        try await call("voice_get_status", args: [:])
+    }
+
+    func getVoiceSettings() async throws -> VoiceServerSettings {
+        try await call("voice_get_settings", args: [:])
+    }
+
+    func prepareVoicePolish() async throws -> VoicePolishPrepareResponse {
+        try await call("voice_polish_prepare", args: [:])
+    }
+
+    func polishVoice(
+        polishId: String,
+        text: String,
+        before: String,
+        after: String = ""
+    ) async throws -> VoicePolishResponse {
+        let trimmedBefore = String(before.suffix(500))
+        let trimmedAfter = String(after.prefix(500))
+        return try await call("voice_polish", args: [
+            "request": [
+                "polishId": polishId,
+                "text": text,
+                "before": trimmedBefore,
+                "after": trimmedAfter,
+            ]
+        ])
+    }
+
+    func cancelVoice(id: String) async {
+        guard !id.isEmpty else { return }
+        try? await callVoid("voice_cancel", args: ["id": id])
     }
 
     // MARK: - Auxiliary Panel Git Endpoints
@@ -978,16 +1314,33 @@ final class CodegClient {
         }
         var message = "请求失败 (\(status))"
         var code: String?
+        var i18nKey: String?
+        var paramsJSON: String?
         if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
             if let text = object["message"] as? String, !text.isEmpty {
                 message = text
             }
             code = object["code"] as? String
+            i18nKey = (object["i18n_key"] ?? object["i18nKey"]) as? String
+            if let params = object["params"],
+               !(params is NSNull),
+               JSONSerialization.isValidJSONObject(params),
+               let encoded = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]),
+               let text = String(data: encoded, encoding: .utf8) {
+                paramsJSON = text
+            }
         }
-        throw CodegAPIError(code: code, message: message, status: status)
+        throw CodegAPIError(
+            code: code,
+            message: message,
+            status: status,
+            i18nKey: i18nKey,
+            paramsJSON: paramsJSON
+        )
     }
 
     private func isJSONNull(_ data: Data) -> Bool {
+        guard data.count < 64 else { return false }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return text == "null"
     }
@@ -1007,7 +1360,7 @@ final class CodegClient {
             body.append(Data(sessionId.utf8))
             body.append(Data(line.utf8))
         }
-        let safeName = fileName.replacingOccurrences(of: "\"", with: "")
+        let safeName = CodegNames.fileName(fileName).replacingOccurrences(of: "\"", with: "")
         body.append(Data("--\(boundary)\(line)".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\(line)".utf8))
         body.append(Data("Content-Type: \(mimeType)\(line)\(line)".utf8))

@@ -46,8 +46,10 @@ struct RootView: View {
     @State private var isViewingPersonalAgent = false
     @State private var activePersonalBotId: Int? = nil
     @State private var sheet: RootSheet?
+    @State private var showLiveOverview = false
     @State private var configureAfterFolder = false
     @State private var didLoad = false
+    @State private var skippedRestore = false
     @State private var leftBackground = false
 
     // Slide-over interactive drawer state (drag offset lives inside InteractiveDrawerHost for locked 120fps)
@@ -149,6 +151,11 @@ struct RootView: View {
                         setDrawer(false)
                         sheet = .switcher
                     },
+                    onOpenLiveOverview: {
+                        model.overviewBoard.visible = true
+                        model.overviewBoard.sync(model.liveSessions, model: model)
+                        showLiveOverview = true
+                    },
                     onOpenSettings: {
                         setDrawer(false)
                         sheet = .settings
@@ -157,13 +164,33 @@ struct RootView: View {
             }
         )
         .background(palette.background.ignoresSafeArea())
+        .fullScreenCover(isPresented: $showLiveOverview, onDismiss: {
+            model.overviewBoard.visible = false
+        }) {
+            LiveOverviewView(
+                voiceUI: model.voiceUI,
+                board: model.overviewBoard,
+                onClose: { showLiveOverview = false },
+                onNewChat: {
+                    showLiveOverview = false
+                    setDrawer(false)
+                    startNewDraftChat()
+                },
+                onOpenPersonalAgent: { bot in
+                    showLiveOverview = false
+                    setDrawer(false)
+                    activePersonalBotId = bot
+                    isViewingPersonalAgent = true
+                }
+            )
+        }
         .overlay(alignment: .bottom) {
             if let toast = model.foregroundToast {
                 ForegroundToastBannerView(
                     toast: toast,
                     onTap: {
                         model.dismissForegroundToast()
-                        openSessionFromToast(toast.sessionId)
+                        model.queueOpen(sessionId: toast.sessionId, serverId: toast.serverId)
                     },
                     onDismiss: {
                         model.dismissForegroundToast()
@@ -188,6 +215,7 @@ struct RootView: View {
                         activePersonalBotId = botId
                         isViewingPersonalAgent = true
                     case .chat(let cid):
+                        guard allowRestore(cid) else { break }
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: cid,
@@ -203,6 +231,7 @@ struct RootView: View {
                     )
                 }
             }
+            let skippedAtLaunch = skippedRestore
             await model.refresh()
             model.setNotificationRoutingReady(true)
             if !openPending() {
@@ -218,7 +247,7 @@ struct RootView: View {
                     }
                 } else if model.pendingOpenConversationId == nil,
                           model.pendingOpenExternalSessionId == nil,
-                          let recent = model.conversations.first {
+                          let recent = model.conversations.first, allowRestore(recent.id) {
                     // Saved conversation no longer exists on server -> fall back to latest
                     activeRoute = ChatRoute(
                         conversationId: recent.id,
@@ -232,13 +261,19 @@ struct RootView: View {
                activeRoute.conversationId == nil,
                !isViewingPersonalAgent,
                model.pendingOpenExternalSessionId == nil,
-               let recent = model.conversations.first {
+               !skippedAtLaunch, !skippedRestore, let recent = model.conversations.first, allowRestore(recent.id) {
                 activeRoute = ChatRoute(
                     conversationId: recent.id,
                     agentType: recent.agentType,
                     folderId: recent.folderId
                 )
             }
+        }
+        .alert("上次会话打开时中断", isPresented: $skippedRestore) {
+            Button("选择会话") { setDrawer(true) }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text("已跳过自动恢复。你可以从侧栏重新打开这条会话。")
         }
         .onOpenURL { model.handleOpenURL($0) }
         .onChange(of: model.pendingOpenConversationId) { _, id in
@@ -254,8 +289,8 @@ struct RootView: View {
             Task { @MainActor in _ = openPendingPersonalAgent() }
         }
         .onChange(of: model.activeServerId) { previous, next in
-            guard previous != next else { return }
-            if model.pendingOpenConversationId != nil {
+            guard previous != next, previous != nil else { return }
+            if model.pendingOpenPersonalBotId != nil || model.pendingOpenConversationId != nil {
                 _ = openPending()
             } else if model.pendingOpenExternalSessionId == nil {
                 if let saved = model.loadLastViewedDestination() {
@@ -264,6 +299,7 @@ struct RootView: View {
                         activePersonalBotId = botId
                         isViewingPersonalAgent = true
                     case .chat(let cid):
+                        guard allowRestore(cid) else { break }
                         isViewingPersonalAgent = false
                         activeRoute = ChatRoute(
                             conversationId: cid,
@@ -322,7 +358,7 @@ struct RootView: View {
             if phase == .background {
                 leftBackground = true
                 model.setWorkspaceSyncEnabled(false)
-                model.setVisibleConversationId(nil)
+                model.clearActivityVisibility()
                 model.cancelSpeech()
             } else if phase == .active {
                 if isViewingPersonalAgent {
@@ -335,8 +371,13 @@ struct RootView: View {
                     model.setWorkspaceSyncEnabled(true)
                     model.refreshInbox()
                     Task { await model.refresh() }
+                } else {
+                    model.ensureWorkspaceSyncAlive()
                 }
             }
+        }
+        .onChange(of: drawerOpen) { _, open in
+            if open { model.handleDrawerOpened() }
         }
         .sheet(item: $sheet, onDismiss: {
             if configureAfterFolder {
@@ -462,6 +503,15 @@ struct RootView: View {
         }
     }
 
+    private func allowRestore(_ id: Int) -> Bool {
+        guard let server = model.activeServerId, ChatOpenMarker(server: server).interrupted(id) else { return true }
+        isViewingPersonalAgent = false
+        activeRoute = ChatRoute(conversationId: nil, agentType: model.draftAgentType, folderId: model.draftFolderId)
+        skippedRestore = true
+        ClientLog.shared.record("chat", "skip interrupted restore id=\(id)")
+        return false
+    }
+
     private func startNewDraftChat() {
         sheet = .newChatConfig
     }
@@ -472,26 +522,33 @@ struct RootView: View {
         let targetId: Int? = botNum > 0 ? botNum : nil
         activePersonalBotId = targetId
         isViewingPersonalAgent = true
+        if showLiveOverview {
+            withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
+                showLiveOverview = false
+            }
+        }
         setDrawer(false)
         model.clearPendingOpen()
         return true
     }
 
-    private func openSessionFromToast(_ sessionId: String) {
-        model.queueOpen(sessionId: sessionId, serverId: model.activeServerId?.uuidString)
-    }
 
     @discardableResult
     private func openPending() -> Bool {
         if openPendingPersonalAgent() { return true }
         guard let id = model.pendingOpenConversationId else { return false }
         isViewingPersonalAgent = false
+        if showLiveOverview {
+            withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
+                showLiveOverview = false
+            }
+        }
         if activeRoute.conversationId == id {
             setDrawer(false)
             model.clearPendingOpen()
             return true
         }
-        let conv = model.conversations.first { $0.id == id }
+        let conv = model.warmConversationSummary(id: id)
         activeRoute = ChatRoute(
             conversationId: id,
             agentType: conv?.agentType ?? model.draftAgentType,
@@ -842,6 +899,7 @@ struct BannerBar: View {
 // MARK: - Foreground In-App Bottom Completion Banner (Web/Desktop Toast Parity)
 
 struct ForegroundCompletionToast: Identifiable, Equatable {
+    let serverId: String
     let id = UUID()
     let sessionId: String
     let title: String

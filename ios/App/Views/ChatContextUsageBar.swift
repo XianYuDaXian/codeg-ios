@@ -3,7 +3,9 @@ import SwiftUI
 struct ChatContextUsageBar: View {
     @Environment(\.codegPalette) private var palette
     @State private var showingDetails = false
-    let usage: ChatContextUsage
+    @ObservedObject var store: ChatContextUsageStore
+
+    private var usage: ChatContextUsage { store.value }
 
     var body: some View {
         if usage.percent != nil || usage.total != nil {

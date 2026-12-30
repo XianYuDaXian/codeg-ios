@@ -283,8 +283,10 @@ final class AuxFileBrowserStore: ObservableObject {
         _ target: FileLinkTarget,
         workspaceRoot: String?,
         client: AuxFileBrowserAPI?,
-        preloadTree: Bool = true
+        preloadTree: Bool = true,
+        recoverRoot: (() async throws -> String?)? = nil
     ) async {
+        var workspaceRoot = workspaceRoot
         var target = target
         let rawPath = target.path
         if rawPath == "~" || rawPath.hasPrefix("~/") || rawPath.hasPrefix("~\\") {
@@ -315,6 +317,27 @@ final class AuxFileBrowserStore: ObservableObject {
             }
         }
 
+        if workspaceRoot == nil, target.resolveForServer(workspaceRoot: nil) == nil, let recoverRoot {
+            previewGeneration &+= 1
+            let generation = previewGeneration
+            resetPreviewPayload()
+            previewFilePath = target.fileName
+            previewFullPath = target.path
+            previewRootPath = nil
+            previewInsideWorkspace = false
+            previewLineStart = target.lineStart
+            previewLineEnd = target.lineEnd
+            loadingPreview = true
+            defer { if generation == previewGeneration { loadingPreview = false } }
+            do {
+                workspaceRoot = try await recoverRoot()
+                guard generation == previewGeneration, !Task.isCancelled else { return }
+            } catch {
+                guard generation == previewGeneration, !Task.isCancelled else { return }
+                previewBinaryInfo = "无法获取会话工作目录：\(error.localizedDescription)"
+                return
+            }
+        }
         guard let resolved = target.resolveForServer(workspaceRoot: workspaceRoot) else {
             previewGeneration &+= 1
             resetPreviewPayload()
@@ -334,7 +357,7 @@ final class AuxFileBrowserStore: ObservableObject {
             workspaceRoot: workspaceRoot,
             client: client,
             overrideRoot: resolved.rootPath,
-            fullPath: target.path,
+            fullPath: nil,
             insideWorkspace: resolved.isInsideWorkspace,
             lineStart: target.lineStart,
             lineEnd: target.lineEnd
@@ -514,5 +537,18 @@ final class AuxFileBrowserStore: ObservableObject {
         previewPlayer = nil
         previewError = nil
         previewErrorIsBinaryUnsupported = false
+    }
+}
+
+enum FilePreviewWorkspace {
+    static func root(sessionPath: String?, folderID: Int?, lookup: (Int) -> String?,
+                     conversationID: Int?, draft: String?) -> String? {
+        func clean(_ value: String?) -> String? {
+            guard let path = value?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+            return path
+        }
+        if let path = clean(sessionPath) { return path }
+        if let folderID { return clean(lookup(folderID)) }
+        return conversationID == nil ? clean(draft) : nil
     }
 }

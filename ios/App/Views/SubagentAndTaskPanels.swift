@@ -636,7 +636,7 @@ struct SubagentDrawerPanel: View {
                         )
                     }
 
-                    if let id = item.childSessionId, session.agentType == "grok" {
+                    if let id = item.childSessionId, session.supportsNativeChildren {
                         GrokChildPanelLink(session: session, childId: id)
                     } else if let childId = item.childConversationId {
                         if loadingChildId == childId && (childTurns[childId]?.isEmpty ?? true) {

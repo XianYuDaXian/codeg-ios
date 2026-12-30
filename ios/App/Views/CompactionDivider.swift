@@ -2,12 +2,17 @@ import SwiftUI
 
 enum ContextCompaction {
     static func matches(_ name: String) -> Bool {
-        name.lowercased().replacingOccurrences(of: " ", with: "_") == "context_compaction"
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "context_compaction", "context compaction", "context compacted", "compacting context": return true
+        default: return false
+        }
     }
 
     static func marked(_ raw: [String: Any]) -> Bool {
         for key in ["meta", "_meta"] {
-            guard let marker = (raw[key] as? [String: Any])?["contextCompaction"] else { continue }
+            guard let meta = raw[key] as? [String: Any] else { continue }
+            let air = (meta["jetbrains"] as? [String: Any])?["air"] as? [String: Any]
+            guard let marker = meta["contextCompaction"] ?? air?["contextCompaction"] else { continue }
             if marker as? Bool == true { return true }
             if let version = (marker as? [String: Any])?["version"] as? Int, version >= 1 { return true }
         }
@@ -17,17 +22,22 @@ enum ContextCompaction {
     static func active(_ status: String) -> Bool {
         ["", "in_progress", "pending", "running", "started"].contains(status.lowercased())
     }
+
+    static func statusText(status: String, isError: Bool = false) -> String {
+        if isError { return "上下文压缩失败" }
+        switch status.lowercased() {
+        case "failed", "error": return "上下文压缩失败"
+        case "cancelled", "canceled": return "上下文压缩已停止"
+        default: return active(status) ? "正在压缩上下文…" : "上下文已压缩"
+        }
+    }
 }
 
 struct CompactionDivider: View {
     let status: String
     @Environment(\.codegPalette) private var palette
     private var title: String {
-        switch status {
-        case "failed", "error": return "上下文压缩失败"
-        case "cancelled", "canceled": return "上下文压缩已停止"
-        default: return ContextCompaction.active(status) ? "正在压缩上下文…" : "上下文已压缩"
-        }
+        ContextCompaction.statusText(status: status)
     }
     var body: some View {
         HStack(spacing: 12) {

@@ -30,39 +30,72 @@ struct UIKitBackgroundTaskRuntime: BackgroundTaskRuntime {
 @MainActor
 protocol BackgroundAudioDriver: AnyObject {
     func start(onFailure: @escaping @MainActor () -> Void)
-    func stop()
+    func stop(deactivateSession: Bool)
 }
 
 @MainActor
 final class SilentAVAudioDriver: BackgroundAudioDriver {
-    private var player: AVAudioPlayer?
+    private final class HardwareState {
+        var player: AVAudioPlayer?
+        var sessionActive = false
+    }
+
     private var generation: UInt64 = 0
     private let audioQueue = CodegAudioHardwareQueue.shared
+    private let hardware = HardwareState()
 
     func start(onFailure: @escaping @MainActor () -> Void) {
         generation &+= 1
         let captured = generation
         let wav = Self.silentWavData()
-        audioQueue.async { [weak self] in
+        let hw = hardware
+        let queue = audioQueue
+        queue.async { [weak self] in
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 try session.setActive(true)
+                hw.sessionActive = true
                 let audioPlayer = try AVAudioPlayer(data: wav)
                 audioPlayer.numberOfLoops = -1
                 audioPlayer.volume = 0.0
                 audioPlayer.prepareToPlay()
                 let ok = audioPlayer.play()
-                DispatchQueue.main.async {
-                    guard let self, self.generation == captured, ok else {
-                        audioPlayer.stop()
-                        if let self, self.generation == captured { onFailure() }
+                guard ok else {
+                    audioPlayer.stop()
+                    if hw.sessionActive {
+                        hw.sessionActive = false
+                        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == captured else { return }
+                        onFailure()
+                    }
+                    return
+                }
+                hw.player?.stop()
+                hw.player = audioPlayer
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == captured else {
+                        queue.async {
+                            if hw.player === audioPlayer {
+                                audioPlayer.stop()
+                                hw.player = nil
+                            }
+                            if hw.sessionActive {
+                                hw.sessionActive = false
+                                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                            }
+                        }
                         return
                     }
-                    self.player = audioPlayer
                 }
             } catch {
-                DispatchQueue.main.async {
+                if hw.sessionActive {
+                    hw.sessionActive = false
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+                Task { @MainActor [weak self] in
                     guard let self, self.generation == captured else { return }
                     onFailure()
                 }
@@ -70,13 +103,17 @@ final class SilentAVAudioDriver: BackgroundAudioDriver {
         }
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool) {
         generation &+= 1
-        let existing = player
-        player = nil
-        if let existing {
-            audioQueue.async {
+        let hw = hardware
+        audioQueue.async {
+            if let existing = hw.player {
                 existing.stop()
+                hw.player = nil
+            }
+            if deactivateSession && hw.sessionActive {
+                hw.sessionActive = false
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
     }
@@ -121,12 +158,14 @@ final class SilentAVAudioDriver: BackgroundAudioDriver {
 @MainActor
 final class BackgroundKeepAlive {
     static let storageKey = "codeg.ios.bgKeepAliveEnabled"
+    static let audioStorageKey = "codeg.ios.bgAudioKeepAliveEnabled"
 
     private let defaults: UserDefaults
     private let runtime: any BackgroundTaskRuntime
     private let audio: any BackgroundAudioDriver
     private let log: (String, String) -> Void
     private let terminalGraceNanoseconds: UInt64
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     var isEnabled: Bool {
         didSet {
@@ -136,7 +175,19 @@ final class BackgroundKeepAlive {
         }
     }
 
+    /// Opt-in silent mixed audio keep-alive for extended background updates beyond the ~30s UIKit budget.
+    /// Off by default so Codeg never acquires audio focus for keep-alive; when enabled, it only activates
+    /// after entering background and immediately deactivates the audio session on foreground or idle.
+    var isAudioKeepAliveEnabled: Bool {
+        didSet {
+            defaults.set(isAudioKeepAliveEnabled, forKey: Self.audioStorageKey)
+            guard isAudioKeepAliveEnabled != oldValue else { return }
+            reconcileAudio()
+        }
+    }
+
     private(set) var isRunning = false
+    private(set) var isAppInBackground = false
     private var activeTurnKey: String?
     private var activeActivityCount = 0
     private var isLabActive = false
@@ -161,6 +212,8 @@ final class BackgroundKeepAlive {
         runtime: (any BackgroundTaskRuntime)? = nil,
         audio: (any BackgroundAudioDriver)? = nil,
         terminalGraceNanoseconds: UInt64 = 2_000_000_000,
+        initialInBackground: Bool? = nil,
+        observeAppLifecycle: Bool = true,
         log: ((String, String) -> Void)? = nil
     ) {
         self.defaults = defaults
@@ -172,6 +225,37 @@ final class BackgroundKeepAlive {
             self.isEnabled = true
         } else {
             self.isEnabled = defaults.bool(forKey: Self.storageKey)
+        }
+        self.isAudioKeepAliveEnabled = defaults.bool(forKey: Self.audioStorageKey)
+        self.isAppInBackground = initialInBackground ?? (UIApplication.shared.applicationState == .background)
+        if observeAppLifecycle {
+            let center = NotificationCenter.default
+            lifecycleObservers.append(center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.setAppInBackground(true)
+                }
+            })
+            for name in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
+                lifecycleObservers.append(center.addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.setAppInBackground(false)
+                    }
+                })
+            }
+        }
+    }
+
+    deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -238,12 +322,18 @@ final class BackgroundKeepAlive {
         reconcileAudio()
     }
 
+    func setAppInBackground(_ inBackground: Bool) {
+        guard inBackground != isAppInBackground else { return }
+        isAppInBackground = inBackground
+        reconcileAudio()
+    }
+
     func stop(reason: String = "stop") {
         activeTurnKey = nil
         activeActivityCount = 0
         isLabActive = false
         cancelPendingRelease()
-        stopAudioIfRunning()
+        stopAudioIfRunning(deactivateSession: !suspendedForAudio)
         inActivePeriod = false
         expiredInCurrentPeriod = false
         lastGrantedTurnKey = nil
@@ -253,7 +343,7 @@ final class BackgroundKeepAlive {
     private func reconcile(reason: String) {
         if !isEnabled {
             cancelPendingRelease()
-            stopAudioIfRunning()
+            stopAudioIfRunning(deactivateSession: !suspendedForAudio)
             endBackgroundTaskIfActive(reason: reason)
             if !hasActiveWork {
                 inActivePeriod = false
@@ -398,11 +488,11 @@ final class BackgroundKeepAlive {
     }
 
     private func reconcileAudio() {
-        let shouldRunAudio = isEnabled && hasActiveWork && !suspendedForAudio
+        let shouldRunAudio = isEnabled && isAudioKeepAliveEnabled && isAppInBackground && hasActiveWork && !suspendedForAudio
         if shouldRunAudio {
             startAudioIfNeeded()
         } else {
-            stopAudioIfRunning()
+            stopAudioIfRunning(deactivateSession: !suspendedForAudio)
         }
     }
 
@@ -415,10 +505,10 @@ final class BackgroundKeepAlive {
         }
     }
 
-    private func stopAudioIfRunning() {
+    private func stopAudioIfRunning(deactivateSession: Bool) {
         guard isRunning else { return }
         isRunning = false
-        log("background", "audioKeepAlive=false suspended=\(suspendedForAudio)")
-        audio.stop()
+        log("background", "audioKeepAlive=false suspended=\(suspendedForAudio) deactivate=\(deactivateSession) bg=\(isAppInBackground)")
+        audio.stop(deactivateSession: deactivateSession)
     }
 }
