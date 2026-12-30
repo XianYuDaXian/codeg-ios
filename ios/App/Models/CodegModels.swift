@@ -43,6 +43,23 @@ struct FolderDetail: Decodable, Identifiable, Equatable {
     }
 }
 
+struct ConversationBackgroundWorkItem: Decodable, Equatable {
+    let kind: String?
+    let title: String?
+    let id: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, title, id
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        id = try? c.decodeIfPresent(String.self, forKey: .id)
+    }
+}
+
 struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let id: Int
     let folderId: Int
@@ -61,10 +78,39 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
     let parentId: Int?
     let parentToolUseId: String?
     let searchSnippet: String?
+    /// 最新回合结束时间戳（毫秒），与 `readThroughAt` 共同决定未读状态。
+    var turnEndedAt: Int64?
+    /// 已读水位时间戳（毫秒）。
+    var readThroughAt: Int64?
+    /// 服务异常中断时刻，非空时表示上一轮被中途截断。
+    let cutOffAt: String?
+    /// 标记已取消会话的上一回合因错误失败。
+    let turnFailed: Bool
+    /// 当前仍在后台运行的子代理或工作流记录。
+    let backgroundWork: [ConversationBackgroundWorkItem]
+    /// 当前会话绑定的智能体实例标识。
+    let agentInstance: String?
+    /// 会话关联的标签 ID 列表。
+    let tagIds: [Int]
+    /// 委托子会话对应的个人助手标识。
+    let botUid: String?
+
+    /// 与服务端 `is_unread` 规则一致：存在未读的已完成回合。
+    var isUnread: Bool {
+        guard let ended = turnEndedAt else { return false }
+        guard let read = readThroughAt else { return true }
+        return read < ended
+    }
+
+    /// 标记会话虽结束主回复但仍在等待后台子代理或工作流完成。
+    var waitsForBackgroundWork: Bool {
+        status == "pending_review" && cutOffAt == nil && !backgroundWork.isEmpty
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, folderId, title, agentType, status, kind, model, gitBranch
         case externalId, messageCount, createdAt, updatedAt, pinnedAt, source, parentId, parentToolUseId, searchSnippet
+        case turnEndedAt, readThroughAt, cutOffAt, turnFailed, backgroundWork, agentInstance, tagIds, botUid
     }
 
     init(from decoder: Decoder) throws {
@@ -86,6 +132,14 @@ struct DbConversationSummary: Decodable, Identifiable, Equatable {
         parentId = try container.decodeIfPresent(Int.self, forKey: .parentId)
         parentToolUseId = try container.decodeIfPresent(String.self, forKey: .parentToolUseId)
         searchSnippet = try container.decodeIfPresent(String.self, forKey: .searchSnippet)
+        turnEndedAt = try? container.decodeIfPresent(Int64.self, forKey: .turnEndedAt)
+        readThroughAt = try? container.decodeIfPresent(Int64.self, forKey: .readThroughAt)
+        cutOffAt = try? container.decodeIfPresent(String.self, forKey: .cutOffAt)
+        turnFailed = (try? container.decodeIfPresent(Bool.self, forKey: .turnFailed)) ?? false
+        backgroundWork = (try? container.decodeIfPresent([ConversationBackgroundWorkItem].self, forKey: .backgroundWork)) ?? []
+        agentInstance = try? container.decodeIfPresent(String.self, forKey: .agentInstance)
+        tagIds = (try? container.decodeIfPresent([Int].self, forKey: .tagIds)) ?? []
+        botUid = try? container.decodeIfPresent(String.self, forKey: .botUid)
     }
 }
 
@@ -673,6 +727,153 @@ struct GrokRewindResult: Decodable, Equatable {
         cleanFiles = (try? c.decode([String].self, forKey: .cleanFiles)) ?? []
         conflicts = (try? c.decode([String].self, forKey: .conflicts)) ?? []
         error = try? c.decode(String.self, forKey: .error)
+    }
+}
+
+// MARK: - v0.61 全局全文搜索、停止处理与任务日志追尾模型
+
+/// 全局搜索单条最佳命中摘录，摘录中以 `\u{2}` 与 `\u{3}` 标注高亮片段。
+struct ConversationSearchMatch: Decodable, Equatable {
+    let matchId: Int64
+    let role: String
+    let excerpt: String
+    let at: String?
+}
+
+/// 全局全文搜索的单个会话命中结果。
+struct ConversationSearchHit: Decodable, Identifiable, Equatable {
+    let conversation: DbConversationSummary
+    let titleMatched: Bool
+    let best: ConversationSearchMatch?
+    let matches: Int
+
+    var id: Int { conversation.id }
+}
+
+/// 服务端全文检索索引状态。
+struct ConversationSearchStatus: Decodable, Equatable {
+    let enabled: Bool
+    let building: Bool
+    let done: Int
+    let total: Int
+
+    init(enabled: Bool = true, building: Bool = false, done: Int = 0, total: Int = 0) {
+        self.enabled = enabled
+        self.building = building
+        self.done = done
+        self.total = total
+    }
+}
+
+/// `conversation_search` 接口响应体。
+struct ConversationSearchResults: Decodable, Equatable {
+    let hits: [ConversationSearchHit]
+    let more: Bool
+    let status: ConversationSearchStatus
+}
+
+/// 命中消息在会话记录中的定位坐标。
+struct ConversationPlace: Decodable, Equatable {
+    let turnIndex: Int
+    let itemId: String
+}
+
+/// `conversation_find` 会话内全文查找单条命中。
+struct ConversationFindMatch: Decodable, Identifiable, Equatable {
+    let place: ConversationPlace
+    let role: String
+    let count: Int
+
+    var id: String { "\(place.turnIndex):\(place.itemId)" }
+}
+
+/// 已停止会话可切换的候选智能体源。
+struct ConversationStopOffer: Decodable, Identifiable, Equatable {
+    let instance: String
+    let model: String?
+
+    var id: String { "\(instance):\(model ?? "")" }
+
+    private enum CodingKeys: String, CodingKey {
+        case instance, model
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instance = (try? c.decode(String.self, forKey: .instance)) ?? ""
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+    }
+}
+
+/// 已停止会话的失败摘要信息。
+struct ConversationStopFailure: Decodable, Equatable {
+    let summary: String?
+    let detail: String?
+    let message: String?
+
+    var displayMessage: String? {
+        for candidate in [summary, message, detail] {
+            if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+}
+
+/// v0.61 会话因配额、限流或异常停止时的状态卡片数据。
+struct ConversationStopInfo: Decodable, Equatable {
+    let conversationId: Int
+    let attemptId: String
+    let instance: String
+    let reason: String
+    let until: String?
+    let phase: String
+    let failure: ConversationStopFailure?
+    let error: String?
+    let offers: [ConversationStopOffer]
+    let runningTasks: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId, attemptId, instance, reason, until, phase, failure, error, offers, runningTasks
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = (try? c.decode(Int.self, forKey: .conversationId)) ?? 0
+        attemptId = (try? c.decode(String.self, forKey: .attemptId)) ?? ""
+        instance = (try? c.decode(String.self, forKey: .instance)) ?? ""
+        reason = (try? c.decode(String.self, forKey: .reason)) ?? "other"
+        until = try? c.decodeIfPresent(String.self, forKey: .until)
+        phase = (try? c.decode(String.self, forKey: .phase)) ?? "asking"
+        failure = try? c.decodeIfPresent(ConversationStopFailure.self, forKey: .failure)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        offers = (try? c.decodeIfPresent([ConversationStopOffer].self, forKey: .offers)) ?? []
+        runningTasks = (try? c.decodeIfPresent([String].self, forKey: .runningTasks)) ?? []
+    }
+}
+
+/// `acp_read_task_output` 尾部日志分片响应。
+struct TaskOutputChunk: Decodable, Equatable {
+    let text: String
+    let offset: UInt64
+    let size: UInt64
+    let running: Bool
+    let path: String?
+}
+
+/// v0.61 编辑消息回溯参数，随 `acp_send_prompt` 原子提交。
+struct RewindTargetPayload {
+    let itemId: String
+    let text: String
+    let restoreFiles: Bool
+
+    var jsonObject: [String: Any] {
+        [
+            "itemId": itemId,
+            "text": text,
+            "restoreFiles": restoreFiles,
+        ]
     }
 }
 

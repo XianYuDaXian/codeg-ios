@@ -342,6 +342,8 @@ enum GrokRewindModeOption: String, CaseIterable, Identifiable {
     }
 }
 
+/// v0.61 编辑并从此回溯重发面板：
+/// 上游已移除独立 `acp_rewind`，改为通过 `acp_send_prompt(rewind:)` 在同一原子步骤中截断会话并重发新消息。
 struct GrokRewindSheet: View {
     @Environment(\.codegPalette) private var palette
     @Environment(\.dismiss) private var dismiss
@@ -350,9 +352,10 @@ struct GrokRewindSheet: View {
     let turnId: String
     var onRestorePrompt: (String) -> Void
 
-    @State private var mode: GrokRewindModeOption = .conversationOnly
-    @State private var preview: GrokRewindResult?
-    @State private var loading = true
+    @State private var userTurnId: String = ""
+    @State private var originalText: String = ""
+    @State private var editedText: String = ""
+    @State private var restoreFiles = false
     @State private var executing = false
     @State private var stoppingId: String?
     @State private var errorText: String?
@@ -369,7 +372,7 @@ struct GrokRewindSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("回溯到这条回答对应的提问执行之前。")
+                    Text("将当前会话截断到该轮提问之前，并立即发送下方编辑后的消息。")
                         .font(CodegTheme.secondary)
                         .foregroundStyle(palette.textSecondary)
 
@@ -377,98 +380,57 @@ struct GrokRewindSheet: View {
                         busySection
                     }
 
-                    // Mode picker
-                    VStack(spacing: 8) {
-                        ForEach(GrokRewindModeOption.allCases) { option in
-                            let selected = option == mode
-                            Button {
-                                guard !executing else { return }
-                                mode = option
-                            } label: {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(selected ? palette.accent : palette.textTertiary)
-                                        .padding(.top, 1)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(option.label)
-                                            .font(.system(size: 14.5, weight: .semibold))
-                                            .foregroundStyle(palette.text)
-                                        Text(option.subtitle)
-                                            .font(CodegTheme.caption)
-                                            .foregroundStyle(palette.textSecondary)
-                                    }
-                                    Spacer()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("编辑提问内容")
+                                .font(CodegTheme.caption.weight(.semibold))
+                                .foregroundStyle(palette.textTertiary)
+                            Spacer()
+                            if !originalText.isEmpty && editedText != originalText {
+                                Button("恢复原文") {
+                                    editedText = originalText
                                 }
-                                .padding(12)
-                                .background(selected ? palette.accentSoft : palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(selected ? palette.accent.opacity(0.55) : palette.border, lineWidth: selected ? 1 : 0.6)
-                                )
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.accent)
                             }
-                            .buttonStyle(CodegButtonStyle())
-                            .disabled(executing)
                         }
+                        TextEditor(text: $editedText)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(palette.text)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 110, maxHeight: 220)
+                            .padding(10)
+                            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
                     }
 
-                    if mode != .conversationOnly {
+                    Toggle(isOn: $restoreFiles) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("同时恢复该轮之后修改的文件")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.text)
+                            Text("仅当当前智能体支持文件回滚时生效，未提交改动可能被覆盖。")
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
+                    .tint(palette.destructive)
+                    .padding(12)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
+
+                    if restoreFiles {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.destructive)
-                            Text("这会还原文件，未提交的改动可能丢失。")
+                            Text("已开启文件还原，该轮之后的工作区文件修改将被回退。")
                                 .font(CodegTheme.caption)
                                 .foregroundStyle(palette.destructive)
                         }
                         .padding(11)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(palette.destructive.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    }
-
-                    if loading && !isBusy {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).tint(palette.accent)
-                            Text("正在加载回溯预览…")
-                                .font(CodegTheme.caption)
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                        .padding(.vertical, 6)
-                    }
-
-                    if let preview, mode != .conversationOnly {
-                        let allFiles = preview.cleanFiles + preview.conflicts
-                        if !allFiles.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("涉及文件（\(allFiles.count)）")
-                                    .font(CodegTheme.caption.weight(.semibold))
-                                    .foregroundStyle(palette.textTertiary)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(allFiles, id: \.self) { path in
-                                        let isConflict = preview.conflicts.contains(path)
-                                        HStack(spacing: 6) {
-                                            Image(systemName: isConflict ? "exclamationmark.circle" : "doc")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(isConflict ? palette.destructive : palette.textSecondary)
-                                            Text(path)
-                                                .font(.system(size: 12, design: .monospaced))
-                                                .foregroundStyle(isConflict ? palette.destructive : palette.text)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(palette.border, lineWidth: 0.6))
-
-                                if !preview.conflicts.isEmpty {
-                                    Text("部分文件在会话外被修改，确认后将覆盖这些改动。")
-                                        .font(CodegTheme.caption)
-                                        .foregroundStyle(palette.destructive)
-                                }
-                            }
-                        }
                     }
 
                     if let errorText, !errorText.isEmpty {
@@ -490,7 +452,8 @@ struct GrokRewindSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 0.6))
                             .disabled(executing)
 
-                        let canConfirm = !executing && !isBusy && !loading && preview != nil && errorText == nil
+                        let canConfirm = !executing && !isBusy && !userTurnId.isEmpty
+                            && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         Button {
                             Task { await performExecute() }
                         } label: {
@@ -500,13 +463,13 @@ struct GrokRewindSheet: View {
                                 } else {
                                     Image(systemName: "arrow.uturn.backward")
                                 }
-                                Text("确认回溯")
+                                Text("回溯并重发")
                             }
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(palette.sendForeground)
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
-                            .background(mode == .conversationOnly ? palette.accent : palette.destructive, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(restoreFiles ? palette.destructive : palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .opacity(canConfirm ? 1 : 0.4)
                         }
                         .buttonStyle(CodegButtonStyle())
@@ -517,10 +480,17 @@ struct GrokRewindSheet: View {
                 .padding(16)
             }
             .background(palette.background.ignoresSafeArea())
-            .navigationTitle("从此处回溯")
+            .navigationTitle("编辑并回溯")
             .navigationBarTitleDisplayMode(.inline)
-            .task(id: "\(mode.rawValue)-\(isBusy)") {
-                await loadPreview()
+            .onAppear {
+                if let ctx = session.findUserContextForTurn(turnId) {
+                    userTurnId = ctx.id
+                    originalText = ctx.text
+                    if editedText.isEmpty { editedText = ctx.text }
+                } else {
+                    userTurnId = turnId
+                    errorText = "未能定位到对应的用户提问，请先加载完整对话后再试。"
+                }
             }
         }
         .presentationDetents([.medium, .large])
@@ -592,42 +562,18 @@ struct GrokRewindSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.warning.opacity(0.35), lineWidth: 0.6))
     }
 
-    private func loadPreview() async {
-        guard !isBusy else {
-            loading = false
-            preview = nil
-            return
-        }
-        loading = true
-        preview = nil
-        errorText = nil
-        do {
-            let res = try await session.previewRewind(turnId: turnId, mode: mode.rawValue)
-            preview = res
-            errorText = res.conflicts.isEmpty ? res.error : nil
-        } catch {
-            errorText = error.localizedDescription
-        }
-        loading = false
-    }
-
     private func performExecute() async {
-        guard !executing, !isBusy, let preview, errorText == nil else { return }
+        guard !executing, !isBusy, !userTurnId.isEmpty else { return }
         executing = true
+        errorText = nil
         defer { executing = false }
         do {
-            let res = try await session.executeRewind(
-                turnId: turnId,
-                mode: mode.rawValue,
-                fingerprint: preview.pointFingerprint
+            try await session.rewindAndResend(
+                userTurnId: userTurnId,
+                originalText: originalText,
+                newText: editedText,
+                restoreFiles: restoreFiles
             )
-            if !res.success {
-                errorText = res.error ?? "回溯失败"
-                return
-            }
-            if mode != .filesOnly, let restored = res.promptText, !restored.isEmpty {
-                onRestorePrompt(restored)
-            }
             dismiss()
         } catch {
             errorText = error.localizedDescription

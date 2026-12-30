@@ -144,10 +144,16 @@ struct AuxiliaryPanelView: View {
     @State private var transitionSettled = false
     @State private var codeWrapLines = true
 
-    // Cached Message Navigation state (never recomputed in body / drag)
+    // 消息导航缓存与筛选状态（支持全会话目录、仅图片、正倒序与会话内全文查找）
     @State private var navSearch = ""
     @State private var cachedNavTurns: [NavTurnItem] = []
     @State private var buildingNavTurns = false
+    @State private var navOnlyImages = false
+    @State private var navNewestFirst = false
+    @State private var navFullTextMode = false
+    @State private var navFindMatches: [ConversationFindMatch] = []
+    @State private var isFindingFullText = false
+    @State private var navFindTask: Task<Void, Never>?
 
     // Cached Workspace File Tree & Preview state (never rebuilt in body / drag)
     @StateObject private var fileBrowser = AuxFileBrowserStore()
@@ -259,11 +265,15 @@ struct AuxiliaryPanelView: View {
             )
         }
         .task {
-            // Let the slide-in spring animation run at locked 120fps before kicking off heavy work
+            // 等待面板滑入动画平稳完成后再加载目录大纲与工作区数据。
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             transitionSettled = true
             await rebuildNavCache()
+            if session.historyOffset > 0 && session.navOutlineTurns.isEmpty {
+                await session.loadNavOutlineIfNeeded()
+                await rebuildNavCache()
+            }
             guard !Task.isCancelled else { return }
             if let pending = controller.pendingFileTarget {
                 controller.pendingFileTarget = nil
@@ -426,7 +436,10 @@ struct AuxiliaryPanelView: View {
             overviewTab
         case .nav:
             navTab
-                .task(id: session.historyRevision) { await session.loadNavOutlineIfNeeded() }
+                .task(id: "\(session.historyRevision)-\(session.historyOffset)") {
+                    await session.loadNavOutlineIfNeeded()
+                    await rebuildNavCache()
+                }
         case .subagents:
             SubagentCards(session: session, onOpenConversation: onOpenConversation, onClose: onClose)
                 .id(ObjectIdentifier(session))
@@ -620,21 +633,52 @@ struct AuxiliaryPanelView: View {
         buildingNavTurns = false
     }
 
+    /// 防抖执行会话内全文查找（覆盖用户提问与助手回复）。
+    private func scheduleNavFullTextFind(_ raw: String) {
+        navFindTask?.cancel()
+        navFindTask = nil
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard navFullTextMode, !trimmed.isEmpty else {
+            isFindingFullText = false
+            navFindMatches = []
+            return
+        }
+        isFindingFullText = true
+        navFindTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await session.findInConversation(query: trimmed)
+            guard !Task.isCancelled else { return }
+            if navSearch.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                navFindMatches = results
+                isFindingFullText = false
+            }
+        }
+    }
+
     private var navTab: some View {
         let needle = navSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let items = needle.isEmpty
-            ? cachedNavTurns
-            : cachedNavTurns.filter { $0.preview.lowercased().contains(needle) || "#\($0.index)".contains(needle) }
+        let filteredBase = cachedNavTurns.filter { item in
+            if navOnlyImages && !item.hasImage { return false }
+            if needle.isEmpty { return true }
+            return item.preview.lowercased().contains(needle) || "#\(item.index)".contains(needle)
+        }
+        let items = navNewestFirst ? Array(filteredBase.reversed()) : filteredBase
+        let showingFullText = navFullTextMode && !needle.isEmpty
+
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13))
                     .foregroundStyle(palette.textTertiary)
-                TextField("搜索对话消息快速跳转", text: $navSearch)
+                TextField(navFullTextMode ? "查找本会话全部内容（含助手回复）" : "搜索对话消息或输入 #序号 跳转", text: $navSearch)
                     .font(.system(size: 13))
                     .foregroundStyle(palette.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                if isFindingFullText || session.loadingNavOutline {
+                    ProgressView().controlSize(.mini).tint(palette.accent)
+                }
                 if !navSearch.isEmpty {
                     Button { navSearch = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -648,23 +692,143 @@ struct AuxiliaryPanelView: View {
             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
-            HStack {
-                Text(needle.isEmpty ? "共 \(cachedNavTurns.count) 条" : "\(items.count) / \(cachedNavTurns.count) 条")
-                    .font(CodegTheme.caption)
-                    .foregroundStyle(palette.textTertiary)
-                Spacer()
+            // 筛选与排序工具条：支持条数统计、仅含图片、搜全文（含助手回复）及正倒序切换。
+            HStack(spacing: 6) {
+                if showingFullText {
+                    Text("全文命中 \(navFindMatches.count) 处")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.accent)
+                } else {
+                    Text(needle.isEmpty && !navOnlyImages
+                         ? "共 \(cachedNavTurns.count) 条"
+                         : "\(items.count) / \(cachedNavTurns.count) 条")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textTertiary)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    navFullTextMode.toggle()
+                    scheduleNavFullTextFind(navSearch)
+                } label: {
+                    Label("搜全文", systemImage: "doc.text.magnifyingglass")
+                        .font(CodegTheme.micro.weight(.medium))
+                        .foregroundStyle(navFullTextMode ? palette.accentForeground : palette.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(navFullTextMode ? palette.accent : palette.elevated, in: Capsule())
+                        .overlay(Capsule().stroke(navFullTextMode ? Color.clear : palette.border, lineWidth: 0.5))
+                }
+                .buttonStyle(CodegButtonStyle())
+
+                if !navFullTextMode {
+                    Button {
+                        navOnlyImages.toggle()
+                    } label: {
+                        Label("含图", systemImage: "photo")
+                            .font(CodegTheme.micro.weight(.medium))
+                            .foregroundStyle(navOnlyImages ? palette.accentForeground : palette.textSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(navOnlyImages ? palette.accent : palette.elevated, in: Capsule())
+                            .overlay(Capsule().stroke(navOnlyImages ? Color.clear : palette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(CodegButtonStyle())
+
+                    Button {
+                        navNewestFirst.toggle()
+                    } label: {
+                        Image(systemName: navNewestFirst ? "arrow.down.to.line" : "arrow.up.to.line")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.textSecondary)
+                            .frame(width: 26, height: 24)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().stroke(palette.border, lineWidth: 0.5))
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .accessibilityLabel(navNewestFirst ? "切换为最早在前" : "切换为最新在前")
+                }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.bottom, 6)
 
             Divider().overlay(palette.border)
 
-            if (buildingNavTurns || !transitionSettled) && cachedNavTurns.isEmpty && !session.turns.isEmpty {
+            if showingFullText {
+                if isFindingFullText && navFindMatches.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView().tint(palette.accent)
+                        Text("正在全文查找…")
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if navFindMatches.isEmpty {
+                    ContentUnavailableView(
+                        "未找到匹配内容",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("请尝试更换关键词。")
+                    )
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(navFindMatches) { match in
+                                let navItem = cachedNavTurns.indices.contains(match.place.turnIndex)
+                                    ? cachedNavTurns[match.place.turnIndex]
+                                    : nil
+                                Button {
+                                    Task {
+                                        if let targetId = await session.resolveUserRoundIndex(match.place.turnIndex) {
+                                            onJumpToTurn?(targetId)
+                                            onClose()
+                                        }
+                                    }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Text("#\(match.place.turnIndex + 1)")
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(palette.accent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(palette.accentSoft, in: Capsule())
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(match.role == "owner" ? "你" : "助手回复")
+                                                    .font(CodegTheme.micro.weight(.semibold))
+                                                    .foregroundStyle(match.role == "owner" ? palette.accent : palette.textSecondary)
+                                                Text("命中 \(match.count) 处")
+                                                    .font(CodegTheme.micro)
+                                                    .foregroundStyle(palette.textTertiary)
+                                            }
+                                            if let preview = navItem?.preview, !preview.isEmpty {
+                                                Text(preview)
+                                                    .font(CodegTheme.caption)
+                                                    .foregroundStyle(palette.text)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "arrow.turn.down.right")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(palette.textTertiary)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(CodegButtonStyle())
+                                Divider().overlay(palette.border)
+                            }
+                        }
+                    }
+                }
+            } else if (buildingNavTurns || session.loadingNavOutline || !transitionSettled) && cachedNavTurns.isEmpty && (!session.turns.isEmpty || session.historyOffset > 0) {
                 VStack(spacing: 10) {
                     ProgressView().tint(palette.accent)
-                    Text("正在整理消息目录…")
+                    Text("正在加载全会话消息目录…")
                         .font(CodegTheme.caption)
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -673,7 +837,9 @@ struct AuxiliaryPanelView: View {
                 ContentUnavailableView(
                     cachedNavTurns.isEmpty ? "暂无对话消息" : "没有匹配的消息",
                     systemImage: "list.bullet.indent",
-                    description: Text("发送消息后，可在此目录一键定位到任意回合。")
+                    description: Text(cachedNavTurns.isEmpty
+                                      ? "发送消息后，可在此目录一键定位到任意回合。"
+                                      : "可开启「搜全文」查找助手回复内容。")
                 )
             } else {
                 ScrollView {
@@ -716,6 +882,11 @@ struct AuxiliaryPanelView: View {
                         }
                     }
                 }
+            }
+        }
+        .onChange(of: navSearch) { _, next in
+            if navFullTextMode {
+                scheduleNavFullTextFind(next)
             }
         }
     }

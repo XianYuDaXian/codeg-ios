@@ -43,6 +43,10 @@ struct SidebarDrawerView: View {
     @State private var renameDraft = ""
     @State private var detailAssistant: AssistantInfo?
     @State private var remoteSearchResults: [DbConversationSummary]? = nil
+    @State private var remoteSearchHits: [ConversationSearchHit]? = nil
+    @State private var searchStatus: ConversationSearchStatus? = nil
+    @State private var searchHasMore = false
+    @State private var enablingSearchIndex = false
     @State private var isSearchingContent = false
     @State private var contentSearchTask: Task<Void, Never>?
 
@@ -74,6 +78,8 @@ struct SidebarDrawerView: View {
         .onAppear { rebuildCache() }
         .onChange(of: query) { _, next in
             remoteSearchResults = nil
+            remoteSearchHits = nil
+            searchHasMore = false
             rebuildCache()
             scheduleContentSearch(next)
         }
@@ -245,6 +251,11 @@ struct SidebarDrawerView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 60)
                 } else {
+                    // v0.61 全局全文搜索结果视图（输入关键词时优先展示服务端全文检索与高亮摘录）
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let hits = remoteSearchHits {
+                        fullTextSearchResultsSection(hits: hits)
+                    } else {
                     // 0. 置顶 (Pinned) — only shown when pinned items exist
                     if !cachedPinned.isEmpty {
                         Section {
@@ -506,6 +517,7 @@ struct SidebarDrawerView: View {
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -821,11 +833,18 @@ struct SidebarDrawerView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(displayTitle(conversation))
-                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 5) {
+                        if conversation.isUnread && !isSelected {
+                            Circle()
+                                .fill(Color(red: 0.25, green: 0.56, blue: 0.98))
+                                .frame(width: 6.5, height: 6.5)
+                        }
+                        Text(displayTitle(conversation))
+                            .font(.system(size: 13.5, weight: (isSelected || conversation.isUnread) ? .semibold : .regular))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                     if let snippet = conversation.searchSnippet?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !snippet.isEmpty, !query.isEmpty {
                         Text(snippet)
@@ -857,6 +876,16 @@ struct SidebarDrawerView: View {
                             .tint(palette.warning)
                             .scaleEffect(0.85)
                             .id("running-\(conversation.id)")
+                    } else if conversation.waitsForBackgroundWork {
+                        Image(systemName: "gearshape.2.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.accent)
+                            .accessibilityLabel("后台任务运行中")
+                    } else if conversation.turnFailed {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.destructive)
+                            .accessibilityLabel("上一回合执行失败")
                     } else if isError {
                         Image(systemName: "xmark.circle")
                             .font(.system(size: 13))
@@ -1036,6 +1065,8 @@ struct SidebarDrawerView: View {
         )
     }
 
+    /// v0.61 全局全文搜索：调用 `conversation_search` 返回标题与正文高亮摘录及索引状态；
+    /// 若服务端版本不支持则降级为按标题搜索。
     private func scheduleContentSearch(_ rawQuery: String) {
         contentSearchTask?.cancel()
         contentSearchTask = nil
@@ -1043,6 +1074,8 @@ struct SidebarDrawerView: View {
         guard !trimmed.isEmpty else {
             isSearchingContent = false
             remoteSearchResults = nil
+            remoteSearchHits = nil
+            searchHasMore = false
             return
         }
         guard let client = model.apiClient else {
@@ -1051,18 +1084,205 @@ struct SidebarDrawerView: View {
         }
         isSearchingContent = true
         contentSearchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 260_000_000)
+            try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled else { return }
             do {
-                let hits = try await client.listAllConversations(search: trimmed, searchMessages: true)
+                let response = try await client.conversationSearch(query: trimmed, limit: 60)
                 guard !Task.isCancelled else { return }
                 if query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                    remoteSearchResults = hits
+                    remoteSearchHits = response.hits
+                    searchStatus = response.status
+                    searchHasMore = response.more
+                    remoteSearchResults = response.hits.map(\.conversation)
                     isSearchingContent = false
                 }
             } catch {
+                // 低版本服务端无 `conversation_search` 时回退标题过滤。
+                if let fallback = try? await client.listAllConversations(search: trimmed),
+                   !Task.isCancelled,
+                   query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                    remoteSearchResults = fallback
+                    remoteSearchHits = nil
+                }
                 if !Task.isCancelled {
                     isSearchingContent = false
+                }
+            }
+        }
+    }
+
+    /// 渲染 v0.61 全文搜索摘录中的 `\u{2}...\u{3}` 命中高亮片段。
+    private func highlightedExcerpt(_ raw: String, role: String) -> AttributedString {
+        var result = AttributedString()
+        let prefix: String
+        switch role {
+        case "owner": prefix = "你："
+        case "agent": prefix = "助手："
+        case "prompt": prefix = "提示："
+        default: prefix = ""
+        }
+        if !prefix.isEmpty {
+            var p = AttributedString(prefix)
+            p.foregroundColor = palette.textTertiary
+            p.font = .system(size: 11.5, weight: .medium)
+            result.append(p)
+        }
+        let markOpen: Character = "\u{0002}"
+        let markClose: Character = "\u{0003}"
+        var buffer = ""
+        var highlighted = false
+        func flush() {
+            guard !buffer.isEmpty else { return }
+            var seg = AttributedString(buffer)
+            if highlighted {
+                seg.foregroundColor = palette.accent
+                seg.font = .system(size: 11.5, weight: .semibold)
+                seg.backgroundColor = palette.accentSoft
+            } else {
+                seg.foregroundColor = palette.textSecondary
+                seg.font = .system(size: 11.5)
+            }
+            result.append(seg)
+            buffer.removeAll(keepingCapacity: true)
+        }
+        for ch in raw {
+            if ch == markOpen {
+                flush()
+                highlighted = true
+            } else if ch == markClose {
+                flush()
+                highlighted = false
+            } else {
+                buffer.append(ch)
+            }
+        }
+        flush()
+        return result
+    }
+
+    /// v0.61 全局全文搜索结果列表（对齐网页端搜索弹窗样式与跳转行为）。
+    @ViewBuilder
+    private func fullTextSearchResultsSection(hits: [ConversationSearchHit]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(searchHasMore ? "找到 \(hits.count)+ 个会话" : "找到 \(hits.count) 个会话")
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.textTertiary)
+                Spacer()
+                if let status = searchStatus, status.building {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini).tint(palette.accent)
+                        Text("索引 \(status.done)/\(status.total)")
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+
+            if let status = searchStatus, !status.enabled {
+                HStack(spacing: 8) {
+                    Text("服务端全文索引未开启，当前仅支持标题搜索")
+                        .font(CodegTheme.micro)
+                        .foregroundStyle(palette.textSecondary)
+                    Spacer()
+                    Button {
+                        guard !enablingSearchIndex, let client = model.apiClient else { return }
+                        enablingSearchIndex = true
+                        Task {
+                            defer { enablingSearchIndex = false }
+                            if let updated = try? await client.conversationSearchSetEnabled(true) {
+                                searchStatus = updated
+                                scheduleContentSearch(query)
+                            }
+                        }
+                    } label: {
+                        Text(enablingSearchIndex ? "开启中…" : "开启索引")
+                            .font(CodegTheme.micro.weight(.semibold))
+                            .foregroundStyle(palette.accent)
+                    }
+                    .disabled(enablingSearchIndex)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 10)
+            }
+
+            if hits.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 22))
+                        .foregroundStyle(palette.textTertiary)
+                    Text("没有找到匹配的会话或消息内容")
+                        .font(CodegTheme.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+            } else {
+                ForEach(hits) { hit in
+                    let conv = hit.conversation
+                    let isSelected = selectedConversationId == conv.id
+                    let folderLabel = cachedFolderNames[conv.folderId] ?? ""
+                    let agentLabel = model.agentDisplayName(conv.agentType)
+                    let timeLabel = compactRelativeTime(hit.best?.at ?? conv.updatedAt ?? conv.createdAt)
+                    Button {
+                        if let best = hit.best {
+                            model.queueSearchLocate(conversationId: conv.id, matchId: best.matchId)
+                        }
+                        onSelectConversation(conv)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .center, spacing: 7) {
+                                DesktopAgentIcon(agent: conv.agentType, size: 15)
+                                    .foregroundStyle(palette.text)
+                                if conv.isUnread && !isSelected {
+                                    Circle()
+                                        .fill(Color(red: 0.25, green: 0.56, blue: 0.98))
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(displayTitle(conv))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(palette.text)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if hit.matches > 0 {
+                                    Text("\(hit.matches) 处")
+                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(palette.textTertiary)
+                                }
+                            }
+                            if let best = hit.best, !best.excerpt.isEmpty {
+                                Text(highlightedExcerpt(best.excerpt, role: best.role))
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            HStack(spacing: 4) {
+                                if !folderLabel.isEmpty {
+                                    Text(folderLabel)
+                                    Text("·")
+                                }
+                                Text(agentLabel)
+                                if !timeLabel.isEmpty {
+                                    Text("·")
+                                    Text(timeLabel)
+                                }
+                            }
+                            .font(CodegTheme.micro)
+                            .foregroundStyle(palette.textTertiary)
+                            .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(isSelected ? palette.surface : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .padding(.horizontal, 6)
+                    Divider().overlay(palette.border.opacity(0.6)).padding(.leading, 14)
                 }
             }
         }

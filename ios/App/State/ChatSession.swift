@@ -297,11 +297,34 @@ final class ChatSession: ObservableObject {
 
     private(set) var historyOffset = 0
     @Published private(set) var loadingEarlier = false
+    @Published private(set) var loadingNavOutline = false
+    private var outlineLoadTask: Task<Void, Never>?
     private func cacheKey(_ id: Int) -> NSString { HistoryWindow.key(server: serverId, conversation: id) }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
-    /// Turns above the loaded history window (message navigator outline).
+    /// 当前窗口上方尚未加载的完整骨架（用于消息导航自动展示与按完整轮次分页）。
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
+    /// v0.61 已停止会话处理卡片状态（如配额耗尽、限流或源异常）。
+    @Published private(set) var conversationStop: ConversationStopInfo?
+    @Published private(set) var answeringConversationStop = false
+
+    /// 窗口上方尚未加载的真实用户轮次数，避免将原始步骤偏移误显示为轮次。
+    var remainingUserRounds: Int {
+        guard historyOffset > 0 else { return 0 }
+        let outlineCount: Int
+        if !navOutlineTurns.isEmpty {
+            outlineCount = navOutlineTurns.reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
+        } else if let known = outlineUserCount {
+            outlineCount = known
+        } else {
+            outlineCount = 0
+        }
+        // 若当前窗口首条为非 user（单轮步骤超长被服务端截断），至少还需补全当前这一轮。
+        if outlineCount == 0 {
+            return 1
+        }
+        return outlineCount
+    }
     private var completedSummary: String?
     private var activityCommand: String?
     private var activityDetail: IslandDetail?
@@ -459,8 +482,9 @@ final class ChatSession: ObservableObject {
         (isConnected || isPrompting) && conversationId != nil && supportsFork && connectionIdValue != nil
     }
 
+    /// 是否支持通过 v0.61 `acp_send_prompt(rewind:)` 进行编辑回溯重发。
     var canRewindGrok: Bool {
-        agentType.lowercased() == "grok" && conversationId != nil && connectionIdValue != nil
+        (supportsRewind || agentType.lowercased() == "grok") && conversationId != nil && connectionIdValue != nil
     }
 
     /// Grok answers side questions through `_x.ai/btw`; Codex uses its native
@@ -517,13 +541,21 @@ final class ChatSession: ObservableObject {
             if case .plan(let entries) = block.kind { return entries }
         }
         for turn in turns.reversed() {
+            var outputsById: [String: String] = [:]
+            for block in turn.blocks {
+                if case .toolResult(let id, let output, let isError, _) = block,
+                   let id, !id.isEmpty, !isError, let output, !output.isEmpty {
+                    outputsById[id] = output
+                }
+            }
             var parser = ToolPlanParser()
             var last: [PlanEntry]?
             for block in turn.blocks {
                 switch block {
                 case .plan(let entries): last = entries
-                case .toolUse(_, let name, let input, let status, _) where status != "failed":
-                    if let entries = parser.apply(toolName: name, input: input) { last = entries }
+                case .toolUse(let id, let name, let input, let status, _) where status != "failed":
+                    let out = id.flatMap { outputsById[$0] }
+                    if let entries = parser.apply(toolName: name, input: input, output: out) { last = entries }
                 default: break
                 }
             }
@@ -640,6 +672,7 @@ final class ChatSession: ObservableObject {
                     await self?.loadHistory()
                     await self?.loadMessageChecks()
                     await self?.refreshConversationSource(includeSwitchOptions: false)
+                    await self?.refreshConversationStop()
                 }
             }
             return
@@ -648,7 +681,8 @@ final class ChatSession: ObservableObject {
             async let historyTask: Void = loadHistory()
             async let connectTask: Void = connect()
             async let sourceTask: Void = refreshConversationSource(includeSwitchOptions: false)
-            _ = await (historyTask, connectTask, sourceTask)
+            async let stopTask: Void = refreshConversationStop()
+            _ = await (historyTask, connectTask, sourceTask, stopTask)
             Task { [weak self] in await self?.loadMessageChecks() }
             return
         }
@@ -748,6 +782,12 @@ final class ChatSession: ObservableObject {
             Task { [weak self] in
                 await self?.refreshChildConversations()
             }
+            // 有更早历史时后台自动预取轻量骨架，供消息导航自动展示和整轮分页使用。
+            if historyOffset > 0 && navOutlineTurns.isEmpty {
+                Task { [weak self] in
+                    await self?.loadNavOutlineIfNeeded()
+                }
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -762,41 +802,186 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    /// 加载更早的对话：v0.61 服务端没有 `get_folder_conversation_turns`，
-    /// 改用 `get_folder_conversation` 的 `fromIndex` 窗口取回从更早偏移开始的完整尾部。
-    func loadEarlier() async {
+    /// 按完整用户轮次加载更早的对话：
+    /// 先借助全会话轻量骨架定位用户轮次边界，每次至少将当前截断轮及前若干完整轮一次性拉全，
+    /// 避免单轮包含上百步骤时逐小批加载不完。
+    func loadEarlier(roundsPerBatch: Int = 3) async {
         guard !loadingEarlier, !stopped, let id = conversationId, historyOffset > 0 else { return }
         loadingEarlier = true
         defer { loadingEarlier = false }
+
+        if navOutlineTurns.isEmpty {
+            await loadNavOutlineIfNeeded()
+        }
+        guard !stopped, conversationId == id, historyOffset > 0 else { return }
+
         let before = historyOffset
-        let target = max(0, before - HistoryWindow.initial)
-        ClientLog.shared.record("history", "earlier id=\(id) before=\(before) from=\(target)")
+        let target = computeWholeRoundStartIndex(before: before, roundsPerBatch: max(1, roundsPerBatch))
+        ClientLog.shared.record("history", "earlier_whole_round id=\(id) before=\(before) from=\(target)")
         await loadHistory(fromIndex: target)
         guard !stopped, conversationId == id else { return }
-        ClientLog.shared.record("history", "earlier applied id=\(id) offset=\(historyOffset) turns=\(turns.count)")
+        ClientLog.shared.record("history", "earlier_whole_round applied id=\(id) offset=\(historyOffset) turns=\(turns.count)")
     }
 
-    /// 消息导航的大纲：0.61 服务端没有 `get_folder_conversation_outline`，
-    /// 用 `withoutReplies` 取全会话轮次，只保留当前窗口之前的轮次做目录。
-    func loadNavOutlineIfNeeded() async {
-        guard !stopped, let id = conversationId, historyOffset > 0, navOutlineTurns.isEmpty else { return }
-        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision
-        guard let allTurns = try? await client.getFolderConversationOutlineTurns(conversationId: id) else { return }
-        guard !Task.isCancelled, !stopped, conversationId == id, historyRevision == revision, historyOffset == beforeIndex else { return }
-        guard allTurns.count >= beforeIndex else { return }
-        let outline = Array(allTurns.prefix(beforeIndex))
-        historyRevision += 1
-        navOutlineTurns = outline
-        if let cached = client.historyCache.object(forKey: cacheKey(id)), cached.hash == hash,
-           cached.offset == beforeIndex, beforeIndex < 3000 {
-            cached.outline = outline
+    /// 根据骨架中的用户轮次边界计算整轮加载起点。
+    private func computeWholeRoundStartIndex(before: Int, roundsPerBatch: Int) -> Int {
+        guard before > 0 else { return 0 }
+        let outline = navOutlineTurns
+        guard !outline.isEmpty else {
+            // 骨架未能获取时加大步长兜底，避免每次只拉 6 步。
+            return max(0, before - 80)
         }
+        let limit = min(before, outline.count)
+        var userIndices: [Int] = []
+        userIndices.reserveCapacity(64)
+        for idx in 0..<limit where outline[idx].role == "user" {
+            userIndices.append(idx)
+        }
+        guard !userIndices.isEmpty else {
+            return 0
+        }
+
+        let currentStartsMidRound = turns.first.map { $0.role != "user" } ?? false
+        let maxSoftRawTurns = 360
+
+        if currentStartsMidRound {
+            // 当前轮在服务端被截断：先确保将这一整轮完整退回到它的 user 起点。
+            let currentRoundStart = userIndices[userIndices.count - 1]
+            var chosen = currentRoundStart
+            var extraRounds = 0
+            var cursor = userIndices.count - 2
+            while cursor >= 0 && extraRounds < max(0, roundsPerBatch - 1) {
+                let candidate = userIndices[cursor]
+                if before - candidate > maxSoftRawTurns {
+                    break
+                }
+                chosen = candidate
+                extraRounds += 1
+                cursor -= 1
+            }
+            return chosen
+        }
+
+        // 当前窗口已对齐到用户轮起点：至少完整加载前 1 轮，且在软上限内尽量加载 roundsPerBatch 轮。
+        var chosen = userIndices[userIndices.count - 1]
+        var pickedRounds = 1
+        var cursor = userIndices.count - 2
+        while cursor >= 0 && pickedRounds < roundsPerBatch {
+            let candidate = userIndices[cursor]
+            if before - candidate > maxSoftRawTurns {
+                break
+            }
+            chosen = candidate
+            pickedRounds += 1
+            cursor -= 1
+        }
+        return chosen
     }
 
+    /// 消息导航的大纲：v0.61 用 `withoutReplies` 拉取全会话轻量骨架，
+    /// 仅保留当前窗口之前的轮次做目录与整轮分页索引。
+    func loadNavOutlineIfNeeded() async {
+        guard !stopped, let id = conversationId, historyOffset > 0 else { return }
+        if !navOutlineTurns.isEmpty && navOutlineTurns.count == historyOffset { return }
+        if let existing = outlineLoadTask {
+            await existing.value
+            return
+        }
+        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision
+        loadingNavOutline = true
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.loadingNavOutline = false
+                self.outlineLoadTask = nil
+            }
+            guard let allTurns = try? await self.client.getFolderConversationOutlineTurns(conversationId: id) else { return }
+            guard !Task.isCancelled, !self.stopped, self.conversationId == id,
+                  self.historyRevision == revision, self.historyOffset == beforeIndex else { return }
+            guard allTurns.count >= beforeIndex else { return }
+            let outline = Array(allTurns.prefix(beforeIndex))
+            self.outlineUserCount = outline.reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
+            self.historyRevision += 1
+            self.navOutlineTurns = outline
+            if let cached = self.client.historyCache.object(forKey: self.cacheKey(id)), cached.hash == hash,
+               cached.offset == beforeIndex, beforeIndex < 3000 {
+                cached.outline = outline
+            }
+        }
+        outlineLoadTask = task
+        await task.value
+    }
+
+    /// 定位导航目录中的目标消息：若在当前窗口之前，按整轮边界一次性加载到位。
     func resolveNavTarget(_ target: String) async -> Bool {
-        guard let index = navOutlineTurns.firstIndex(where: { $0.id == target }) else { return true }
-        await loadHistory(fromIndex: index)
-        return !stopped && turns.contains { $0.id == target }
+        if turns.contains(where: { $0.id == target || $0.actionTurnId == target }) {
+            return true
+        }
+        if historyOffset > 0 && navOutlineTurns.isEmpty {
+            await loadNavOutlineIfNeeded()
+        }
+        guard let index = navOutlineTurns.firstIndex(where: { $0.id == target || $0.actionTurnId == target }) else {
+            return turns.contains(where: { $0.id == target || $0.actionTurnId == target })
+        }
+        // 回退到该消息所属完整用户轮次的起点，确保目标上下文完整。
+        var roundStart = index
+        while roundStart > 0 && navOutlineTurns[roundStart].role != "user" {
+            roundStart -= 1
+        }
+        await loadHistory(fromIndex: roundStart)
+        return !stopped && turns.contains(where: { $0.id == target || $0.actionTurnId == target })
+    }
+
+    /// 按逻辑轮次序号（从 0 开始计完整用户轮次）加载并定位到目标消息 ID。
+    func resolveUserRoundIndex(_ roundIndex: Int) async -> String? {
+        if historyOffset > 0 && navOutlineTurns.isEmpty {
+            await loadNavOutlineIfNeeded()
+        }
+        let allKnown = navOutlineTurns + turns
+        var currentRound = -1
+        var matchedRawIndex: Int?
+        for (idx, turn) in allKnown.enumerated() where turn.role == "user" {
+            currentRound += 1
+            if currentRound == roundIndex {
+                matchedRawIndex = idx
+                break
+            }
+        }
+        if matchedRawIndex == nil && roundIndex >= 0 && roundIndex < allKnown.count {
+            matchedRawIndex = roundIndex
+        }
+        guard let rawIdx = matchedRawIndex else { return nil }
+        let targetId = allKnown[rawIdx].id
+        if rawIdx < historyOffset {
+            await loadHistory(fromIndex: rawIdx)
+        }
+        return turns.first(where: { $0.id == targetId })?.id ?? targetId
+    }
+
+    /// 解析全局全文搜索命中记录，按需加载历史并返回可滚动跳转的消息 ID。
+    func locateAndLoadSearchMatch(matchId: Int64) async -> String? {
+        guard !stopped, let id = conversationId else { return nil }
+        guard let place = try? await client.conversationSearchLocate(
+            conversationId: id,
+            matchId: matchId,
+            connectionId: connectionIdValue
+        ) else {
+            return nil
+        }
+        guard !stopped, conversationId == id else { return nil }
+        return await resolveUserRoundIndex(place.turnIndex)
+    }
+
+    /// 在当前会话内进行全文查找（覆盖用户与助手回复）。
+    func findInConversation(query: String) async -> [ConversationFindMatch] {
+        guard !stopped, let id = conversationId else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return (try? await client.conversationFind(
+            conversationId: id,
+            query: trimmed,
+            connectionId: connectionIdValue
+        )) ?? []
     }
 
     func refreshChildConversations() async {
@@ -856,8 +1041,23 @@ final class ChatSession: ObservableObject {
         asyncTasks.removeAll { ids.contains($0.taskId) }
     }
 
+    /// 读取后台任务日志：优先调用 v0.61 `acp_read_task_output` 获取尾部追尾内容，
+    /// 避免大日志文件超出单文件读取上限；不可用时回退到文件直读。
+    func loadTaskOutput(task: AsyncTaskRecord) async throws -> String {
+        if let cid = connectionIdValue {
+            if let chunk = try? await client.readTaskOutput(connectionId: cid, taskId: task.taskId, offset: 0, maxBytes: 256 * 1024) {
+                if !chunk.text.isEmpty || chunk.size == 0 {
+                    return chunk.text
+                }
+            }
+        }
+        if let path = task.outputFilePath, !path.isEmpty {
+            return try await loadTaskOutputFile(path: path)
+        }
+        return task.outputTail ?? ""
+    }
+
     func loadTaskOutputFile(path: String) async throws -> String {
-        // The preview endpoint can silently truncate a log. Request the actual file or surface its error.
         let encoded = try await client.readFileBase64(path: path, maxBytes: 16 * 1024 * 1024)
         guard let data = Data(base64Encoded: encoded) else { throw CocoaError(.fileReadCorruptFile) }
         return String(decoding: data, as: UTF8.self)
@@ -868,7 +1068,8 @@ final class ChatSession: ObservableObject {
         attachments: [PromptAttachment],
         ksSelectedTerms: Set<String> = [],
         ksRules: [KsPreviewRule] = [],
-        ksOptimisticSpans: [[KsRewriteSpan]]? = nil
+        ksOptimisticSpans: [[KsRewriteSpan]]? = nil,
+        rewind: RewindTargetPayload? = nil
     ) async {
         ClientLog.shared.record("chat", "send id=\(conversationId ?? 0) chars=\(text.count) files=\(attachments.count)")
         guard !isCompacting else { return }
@@ -1015,7 +1216,8 @@ final class ChatSession: ObservableObject {
                     blocks: blocks,
                     folderId: folderId,
                     conversationId: conversationId,
-                    clientMessageId: clientMessageId
+                    clientMessageId: clientMessageId,
+                    rewind: rewind
                 )
             } catch let api as CodegAPIError where api.isConnectionReplaced {
                 // 会话已切换至另一连接，跟随新连接后复用相同 clientMessageId 重试发送。
@@ -1026,7 +1228,8 @@ final class ChatSession: ObservableObject {
                         blocks: blocks,
                         folderId: folderId,
                         conversationId: conversationId,
-                        clientMessageId: clientMessageId
+                        clientMessageId: clientMessageId,
+                        rewind: rewind
                     )
                 } else {
                     throw api
@@ -2282,39 +2485,90 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    func previewRewind(turnId: String, mode: String) async throws -> GrokRewindResult {
-        guard let cid = connectionIdValue, let convId = conversationId else {
-            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话未连接或未保存"])
+    /// 根据目标 turnId 解析对应的用户提问 ID 与正文，供 v0.61 编辑回溯使用。
+    func findUserContextForTurn(_ turnId: String) -> (id: String, text: String)? {
+        guard let idx = turns.firstIndex(where: { $0.id == turnId || $0.actionTurnId == turnId }) else {
+            return nil
         }
-        return try await client.acpRewind(
-            connectionId: cid,
-            conversationId: convId,
-            turnId: turnId,
-            mode: mode,
-            execute: false,
-            expectedFingerprint: nil
-        )
+        if turns[idx].role == "user" {
+            let raw = assistantPlainText(turns[idx].blocks)
+            return (turns[idx].actionTurnId, UserMessageSanitizer.clean(raw))
+        }
+        for i in stride(from: idx - 1, through: 0, by: -1) {
+            if turns[i].role == "user" {
+                let raw = assistantPlainText(turns[i].blocks)
+                return (turns[i].actionTurnId, UserMessageSanitizer.clean(raw))
+            }
+        }
+        return nil
     }
 
-    func executeRewind(turnId: String, mode: String, fingerprint: String) async throws -> GrokRewindResult {
-        guard let cid = connectionIdValue, let convId = conversationId else {
-            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话未连接或未保存"])
+    /// v0.61 编辑并从此回溯重发：通过 `acp_send_prompt` 携带 `rewind` 原子完成截断与重发。
+    func rewindAndResend(
+        userTurnId: String,
+        originalText: String,
+        newText: String,
+        restoreFiles: Bool
+    ) async throws {
+        guard conversationId != nil else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话尚未保存"])
         }
-        let result = try await client.acpRewind(
-            connectionId: cid,
-            conversationId: convId,
-            turnId: turnId,
-            mode: mode,
-            execute: true,
-            expectedFingerprint: fingerprint
+        let trimmedNew = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNew.isEmpty else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "编辑后的消息内容不能为空"])
+        }
+        if connectionIdValue == nil {
+            await connectIfNeeded()
+        }
+        guard connectionIdValue != nil else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话尚未建立连接"])
+        }
+        let target = RewindTargetPayload(
+            itemId: userTurnId,
+            text: originalText,
+            restoreFiles: restoreFiles
         )
-        if result.success {
-            contextUsage = preserveConfiguredCapacity()
-            await loadHistory()
-            onConversationChanged?()
-            showTransientNotice("已回溯到指定回合")
+        await send(text: trimmedNew, attachments: [], rewind: target)
+        if let err = errorMessage, !err.isEmpty {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: err])
         }
-        return result
+        contextUsage = preserveConfiguredCapacity()
+        onConversationChanged?()
+    }
+
+    /// 拉取 v0.61 已停止会话状态卡片（配额耗尽、限流或源异常）。
+    func refreshConversationStop() async {
+        guard !stopped, let id = conversationId else {
+            conversationStop = nil
+            return
+        }
+        do {
+            let stop = try await client.getConversationStop(conversationId: id)
+            guard !stopped, conversationId == id else { return }
+            conversationStop = stop
+        } catch {
+            // 服务端未开启或低版本无该接口时静默忽略。
+        }
+    }
+
+    /// 响应已停止会话卡片决策（重试、切换源、等待或忽略）。
+    func answerConversationStop(action: [String: Any]) async {
+        guard !answeringConversationStop, let id = conversationId, let stop = conversationStop else { return }
+        answeringConversationStop = true
+        defer { answeringConversationStop = false }
+        do {
+            try await client.answerConversationStop(
+                conversationId: id,
+                attemptId: stop.attemptId,
+                action: action,
+                remember: false
+            )
+            await refreshConversationStop()
+            await refreshConversationSource(includeSwitchOptions: false)
+            onConversationChanged?()
+        } catch {
+            showTransientNotice("处理失败：\(readable(error))")
+        }
     }
 
     func stopAsyncTask(taskId: String) async -> Bool {
@@ -2665,10 +2919,15 @@ final class ChatSession: ObservableObject {
 
     func handleFrame(_ frame: [String: Any]) {
         guard !stopped else { return }
-        if let channel = frame["channel"] as? String, channel == "agent://event",
-           let payload = dictionary(frame["payload"]) {
-            applyTranscript(payload)
-            return
+        if let channel = frame["channel"] as? String {
+            if channel == "agent://event", let payload = dictionary(frame["payload"]) {
+                applyTranscript(payload)
+                return
+            }
+            if channel == "conversation-stop-changed" {
+                Task { [weak self] in await self?.refreshConversationStop() }
+                return
+            }
         }
         guard let type = frame["type"] as? String else { return }
         if let id = frame["connection_id"] as? String, id != connectionIdValue { return }

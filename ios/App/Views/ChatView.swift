@@ -889,9 +889,8 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             dismissedKeyboardForCurrentDrag = false
             if activeWriter == .userDrag || activeWriter == .userInertia {
                 activeWriter = .none
-                // UIKit can report the unchanged offset before notifying us of content growth.
-                // Preserve the last drag's bottom intent until the size observer catches up.
-                stickToBottom = !blocksAutoFollowForExpansion && (near || stickToBottom)
+                // 用户拖拽或惯性滚动结束时严格以当前是否贴近底部为准，避免上滑后被意外拉回底部。
+                stickToBottom = !blocksAutoFollowForExpansion && near
             } else if activeWriter == .expandAnchor {
                 // Keep the tapped header in place as lazy rows resolve their heights.
                 pinActiveExpansionIfNeeded(in: sv, event: "expand_sync_offset")
@@ -1940,7 +1939,8 @@ struct ChatContent: View {
     @StateObject private var scrollController = ChatScrollController()
     @State private var expandedPendingUser = false
     @State private var didInitialScroll = false
-    @State private var visibleTurnLimit = HistoryWindow.initial
+    /// 已按完整用户轮次从服务端拉取的窗口直接完整展示，不再二次截断为 6 条。
+    @State private var visibleTurnLimit = Int.max
     @State private var trackedFirstTurnId: String? = nil
     @State private var selectingTextItem: ShareTextItem?
     @State private var selectingAskedText: String?
@@ -1964,8 +1964,12 @@ struct ChatContent: View {
         session.displayHistoryTurns(prefixCount: historyCount).count
     }
 
-    private var hiddenEarlierCount: Int {
-        session.historyOffset + max(0, displayHistoryCount - visibleTurnLimit)
+    private var hasEarlierHistory: Bool {
+        session.historyOffset > 0
+    }
+
+    private var remainingEarlierRounds: Int {
+        session.remainingUserRounds
     }
 
     var body: some View {
@@ -2011,14 +2015,15 @@ struct ChatContent: View {
                                 if session.isDraft {
                                     newChatEmptyState
                                 } else {
-                                    if hiddenEarlierCount > 0 {
+                                    if hasEarlierHistory {
                                         Button {
                                             guard !session.loadingEarlier else { return }
                                             scrollController.configureSession(scrollSessionKey)
                                             let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
-                                            let visibleStart = max(0, allDisplay.count - visibleTurnLimit)
-                                            let visibleIds = allDisplay[visibleStart..<allDisplay.count].map(\.id)
-                                            let token = scrollController.beginPrependAnchor(orderedVisibleTurnIds: visibleIds)
+                                            // 优先锚定在第一条用户消息上，避免半截助手回合合并后首条 ID 变化导致锚点偏移。
+                                            let userIds = allDisplay.filter { $0.turn.role == "user" }.map(\.id)
+                                            let anchorIds = userIds.isEmpty ? allDisplay.map(\.id) : userIds
+                                            let token = scrollController.beginPrependAnchor(orderedVisibleTurnIds: anchorIds)
                                             let scrollToAnchor: (String, UnitPoint) -> Void = { targetId, anchor in
                                                 var tx = Transaction()
                                                 tx.disablesAnimations = true
@@ -2026,38 +2031,34 @@ struct ChatContent: View {
                                                     proxy.scrollTo(targetId, anchor: anchor)
                                                 }
                                             }
-                                            if displayHistoryCount > visibleTurnLimit {
-                                                visibleTurnLimit += HistoryWindow.initial
-                                                scrollController.completePrependAnchor(
-                                                    sessionKey: token.sessionKey,
-                                                    generation: token.generation,
-                                                    scrollToId: scrollToAnchor
-                                                )
-                                            } else {
-                                                let beforeOffset = session.historyOffset
-                                                let beforeCount = session.turns.count
-                                                Task {
-                                                    await session.loadEarlier()
-                                                    if session.historyOffset < beforeOffset || session.turns.count > beforeCount {
-                                                        visibleTurnLimit = max(visibleTurnLimit, displayHistoryCount)
-                                                        scrollController.completePrependAnchor(
-                                                            sessionKey: token.sessionKey,
-                                                            generation: token.generation,
-                                                            scrollToId: scrollToAnchor
-                                                        )
-                                                    } else {
-                                                        scrollController.cancelPrependAnchor(
-                                                            sessionKey: token.sessionKey,
-                                                            generation: token.generation
-                                                        )
-                                                    }
+                                            let beforeOffset = session.historyOffset
+                                            let beforeCount = session.turns.count
+                                            Task {
+                                                await session.loadEarlier()
+                                                if session.historyOffset < beforeOffset || session.turns.count > beforeCount {
+                                                    scrollController.completePrependAnchor(
+                                                        sessionKey: token.sessionKey,
+                                                        generation: token.generation,
+                                                        scrollToId: scrollToAnchor
+                                                    )
+                                                } else {
+                                                    scrollController.cancelPrependAnchor(
+                                                        sessionKey: token.sessionKey,
+                                                        generation: token.generation
+                                                    )
                                                 }
                                             }
                                         } label: {
                                             HStack(spacing: 6) {
-                                                Image(systemName: session.loadingEarlier ? "hourglass" : "clock.arrow.circlepath")
-                                                    .font(.system(size: 12, weight: .medium))
-                                                Text("加载更早的对话（还有 \(hiddenEarlierCount) 轮）")
+                                                if session.loadingEarlier {
+                                                    ProgressView().controlSize(.mini).tint(palette.accent)
+                                                } else {
+                                                    Image(systemName: "clock.arrow.circlepath")
+                                                        .font(.system(size: 12, weight: .medium))
+                                                }
+                                                Text(session.loadingEarlier
+                                                     ? "正在加载更早的完整对话…"
+                                                     : "加载更早的对话（还有 \(remainingEarlierRounds) 轮）")
                                                     .font(CodegTheme.caption.weight(.medium))
                                             }
                                             .foregroundStyle(palette.textSecondary)
@@ -2289,6 +2290,7 @@ struct ChatContent: View {
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if !isOverview, let cid = session.conversationId {
                                 model.setVisibleConversationId(cid)
+                                consumePendingSearchLocateIfNeeded(conversationId: cid)
                             }
                             scrollController.trace("appear turns=\(session.turns.count) offset=\(session.historyOffset) limit=\(visibleTurnLimit)")
                             if !didInitialScroll && (!session.turns.isEmpty || hasLiveTurn) {
@@ -2304,6 +2306,12 @@ struct ChatContent: View {
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             if !isOverview, let nextId {
                                 model.setVisibleConversationId(nextId)
+                                consumePendingSearchLocateIfNeeded(conversationId: nextId)
+                            }
+                        }
+                        .onChange(of: model.pendingSearchLocate) { _, _ in
+                            if !isOverview, let cid = session.conversationId {
+                                consumePendingSearchLocateIfNeeded(conversationId: cid)
                             }
                         }
                     }
@@ -2324,6 +2332,42 @@ struct ChatContent: View {
                         .zIndex(3)
                     }
 
+                    // 独立隔离悬浮圆形回到底部按钮的动画，避免切换时牵动 ScrollView 布局。
+                    VStack(spacing: 0) {
+                        if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
+                            Button {
+                                scrollController.configureSession(scrollSessionKey)
+                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                                scrollController.scrollToBottom(
+                                    animated: true,
+                                    reduceMotion: reduceMotion,
+                                    fallbackScroll: {
+                                        if reduceMotion {
+                                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                        } else {
+                                            withAnimation(.easeOut(duration: 0.25)) {
+                                                proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                            }
+                                        }
+                                    }
+                                )
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(palette.text)
+                                    .frame(width: 40, height: 40)
+                                    .background(palette.elevated, in: Circle())
+                                    .overlay(Circle().stroke(palette.borderStrong, lineWidth: 0.7))
+                                    .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+                            }
+                            .buttonStyle(CodegButtonStyle())
+                            .accessibilityLabel("回到底部")
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
+                    .zIndex(4)
                 }
             }
         }
@@ -2610,6 +2654,9 @@ struct ChatContent: View {
                 }
                 .id(plan.approvalId)
             }
+            if let stop = session.conversationStop {
+                ConversationStopBanner(stop: stop, session: session)
+            }
 
             if session.grokInteractions.contains(where: { $0.kind != "interject" }) {
                 InteractionViewport(height: viewportHeight) {
@@ -2702,21 +2749,8 @@ struct ChatContent: View {
                 onOpenAsyncTasks: onOpenAsyncTasks
             )
             .disabled(session.isCompacting)
-            HStack(spacing: 4) {
-                ChatContextUsageBar(store: session.usageStore)
-                if !scrollController.isNearBottom && !session.isDraft {
-                    Button {
-                        scrollController.configureSession(scrollSessionKey)
-                        scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                        scrollController.scrollToBottom(animated: true, reduceMotion: reduceMotion)
-                    } label: {
-                        Image(systemName: "arrow.down.to.line").font(.body.weight(.medium))
-                            .foregroundStyle(palette.text).frame(width: 44, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("回到底部")
-                }
-            }.frame(maxWidth: .infinity, minHeight: 32, alignment: .trailing)
+            ChatContextUsageBar(store: session.usageStore)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -2749,6 +2783,16 @@ struct ChatContent: View {
             return "conv-\(cid)"
         }
         return "draft-\(ObjectIdentifier(session).hashValue)"
+    }
+
+    /// 若用户是从全局全文搜索结果点入当前会话，自动定位并滚动到命中的那一轮。
+    private func consumePendingSearchLocateIfNeeded(conversationId: Int) {
+        guard let matchId = model.consumeSearchLocate(for: conversationId) else { return }
+        Task {
+            if let targetId = await session.locateAndLoadSearchMatch(matchId: matchId) {
+                scrollTargetTurnId = targetId
+            }
+        }
     }
 
     private func scroll(_ proxy: ScrollViewProxy, animated: Bool = true, force: Bool = false) {
@@ -3095,17 +3139,10 @@ private struct HistoryRows: View, Equatable {
         let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
         let visible = visibleDisplayTurns(from: allDisplay)
         let lastDisplayId = allDisplay.last?.id
-        let recent = visible.suffix(2)
-        let earlier = visible.dropLast(recent.count)
-        // Never virtualize the bottom anchor's neighbors: their async placeholders can
-        // grow by several screens while iOS 17 is resolving the bottom inset.
+        // 统一使用非嵌套的平铺 VStack 渲染已按轮次分页的历史记录，
+        // 彻底避免 iOS 上 VStack 内嵌 LazyVStack 异步撑开时导致顶部坐标漂移、无法滑到最顶部。
         VStack(alignment: .leading, spacing: 18) {
-            if !earlier.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    rows(earlier, allDisplay: allDisplay, lastDisplayId: lastDisplayId)
-                }
-            }
-            rows(recent, allDisplay: allDisplay, lastDisplayId: lastDisplayId)
+            rows(visible, allDisplay: allDisplay, lastDisplayId: lastDisplayId)
         }
     }
 
@@ -3172,5 +3209,127 @@ private struct HistoryRows: View, Equatable {
     private func visibleDisplayTurns(from allDisplay: [DisplayTurn]) -> ArraySlice<DisplayTurn> {
         let start = max(0, allDisplay.count - visibleTurnLimit)
         return allDisplay[start..<allDisplay.count]
+    }
+}
+
+/// v0.61 已停止会话处理卡片：当会话因配额耗尽、限流或异常暂停时，提供重试、切换源与忽略操作。
+private struct ConversationStopBanner: View {
+    let stop: ConversationStopInfo
+    @ObservedObject var session: ChatSession
+    @Environment(\.codegPalette) private var palette
+
+    private var reasonTitle: String {
+        switch stop.reason {
+        case "quota", "rate_limit", "usage_limit": return "当前智能体源已触达限额"
+        case "auth", "unauthorized": return "当前智能体源认证已失效"
+        case "not_in_this_folder": return "当前目录不允许使用该智能体源"
+        default: return "当前会话已暂停等待处理"
+        }
+    }
+
+    private var phaseNote: String? {
+        switch stop.phase {
+        case "waiting": return "已设置为到达重置时间后自动继续"
+        case "taken": return "正在执行恢复操作…"
+        default: return nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.warning)
+                Text(reasonTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.text)
+                Spacer(minLength: 4)
+                if session.answeringConversationStop {
+                    ProgressView().controlSize(.mini).tint(palette.accent)
+                }
+            }
+
+            if let detail = stop.error ?? stop.failure?.displayMessage ?? phaseNote, !detail.isEmpty {
+                Text(detail)
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await session.answerConversationStop(action: ["type": "retry"]) }
+                    } label: {
+                        Text("立即重试")
+                            .font(CodegTheme.caption.weight(.semibold))
+                            .foregroundStyle(palette.accentForeground)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(palette.accent, in: Capsule())
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .disabled(session.answeringConversationStop)
+
+                    ForEach(stop.offers) { offer in
+                        Button {
+                            var action: [String: Any] = [
+                                "type": "switch",
+                                "to": offer.instance,
+                                "stop_background_work": !stop.runningTasks.isEmpty,
+                            ]
+                            if let model = offer.model, !model.isEmpty {
+                                action["model"] = model
+                            }
+                            Task { await session.answerConversationStop(action: action) }
+                        } label: {
+                            let label = offer.model.map { "\(offer.instance) · \($0)" } ?? offer.instance
+                            Text("切换至 \(label)")
+                                .font(CodegTheme.caption.weight(.semibold))
+                                .foregroundStyle(palette.text)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                                .background(palette.surface, in: Capsule())
+                                .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                        }
+                        .buttonStyle(CodegButtonStyle())
+                        .disabled(session.answeringConversationStop)
+                    }
+
+                    if stop.until != nil && stop.phase != "waiting" {
+                        Button {
+                            Task { await session.answerConversationStop(action: ["type": "wait"]) }
+                        } label: {
+                            Text("等待自动恢复")
+                                .font(CodegTheme.caption.weight(.medium))
+                                .foregroundStyle(palette.text)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                                .background(palette.surface, in: Capsule())
+                                .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                        }
+                        .buttonStyle(CodegButtonStyle())
+                        .disabled(session.answeringConversationStop)
+                    }
+
+                    Button {
+                        Task { await session.answerConversationStop(action: ["type": "cancel"]) }
+                    } label: {
+                        Text("忽略")
+                            .font(CodegTheme.caption.weight(.medium))
+                            .foregroundStyle(palette.textSecondary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(CodegButtonStyle())
+                    .disabled(session.answeringConversationStop)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.warning.opacity(0.45), lineWidth: 0.8))
     }
 }

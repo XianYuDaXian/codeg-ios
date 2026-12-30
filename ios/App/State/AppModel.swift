@@ -297,9 +297,17 @@ final class AppModel: ObservableObject {
     @Published var pendingOpenConversationId: Int?
     @Published var pendingOpenExternalSessionId: String?
     @Published var pendingOpenNonce = UUID()
+    /// 全局全文搜索命中定位目标：打开对应会话后自动滚动到命中轮次。
+    struct PendingSearchLocate: Equatable {
+        let conversationId: Int
+        let matchId: Int64
+        let nonce: UUID
+    }
+
     /// Personal Agent deep-link target (`0` = primary bot, `> 0` = specific bot id).
     @Published var pendingOpenPersonalBotId: Int?
     @Published var pendingOpenPersonalNonce = UUID()
+    @Published var pendingSearchLocate: PendingSearchLocate?
     /// In-app bottom slide-up completion toast when App is in foreground (replaces system/Dynamic Island popup).
     @Published var foregroundToast: ForegroundCompletionToast?
 
@@ -2080,8 +2088,41 @@ final class AppModel: ObservableObject {
         pendingOpenPersonalBotId = nil
     }
 
+    /// 预约在打开指定会话后跳转到全文搜索命中的消息位置。
+    func queueSearchLocate(conversationId: Int, matchId: Int64) {
+        pendingSearchLocate = PendingSearchLocate(
+            conversationId: conversationId,
+            matchId: matchId,
+            nonce: UUID()
+        )
+    }
+
+    /// 取出并消费指定会话的待定位搜索命中 ID。
+    func consumeSearchLocate(for conversationId: Int) -> Int64? {
+        guard let pending = pendingSearchLocate, pending.conversationId == conversationId else {
+            return nil
+        }
+        pendingSearchLocate = nil
+        return pending.matchId
+    }
+
     func setVisibleConversationId(_ id: Int?) {
         setVisibleActivity(id.map(String.init))
+        if let id {
+            markConversationReadIfNeeded(id)
+        }
+    }
+
+    /// 进入存在未读回合的会话时，立即向服务端上报已读水位并清除本地未读标记。
+    func markConversationReadIfNeeded(_ conversationId: Int) {
+        guard let idx = conversationSummaries.firstIndex(where: { $0.id == conversationId }),
+              conversationSummaries[idx].isUnread,
+              let endedAt = conversationSummaries[idx].turnEndedAt,
+              let client = apiClient else { return }
+        conversationSummaries[idx].readThroughAt = endedAt
+        Task {
+            try? await client.markConversationRead(conversationId: conversationId, seenTurnEndedAt: endedAt)
+        }
     }
 
     func setVisiblePersonalBotId(_ botId: Int?) {

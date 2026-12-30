@@ -283,14 +283,14 @@ final class CodegClient {
         try await call("list_all_folder_details")
     }
 
-    func listAllConversations(search: String? = nil, searchMessages: Bool = false) async throws -> [DbConversationSummary] {
+    /// 拉取全部会话列表（v0.61 中该接口只按标题过滤，正文检索统一走 `conversationSearch`）。
+    func listAllConversations(search: String? = nil) async throws -> [DbConversationSummary] {
         var args: [String: Any] = [
             "folderIds": NSNull(),
             "agentType": NSNull(),
             "sortBy": NSNull(),
             "status": NSNull(),
             "includeChildren": true,
-            "searchMessages": searchMessages ? true : NSNull(),
         ]
         if let search, !search.isEmpty {
             args["search"] = search
@@ -298,6 +298,95 @@ final class CodegClient {
             args["search"] = NSNull()
         }
         return try await call("list_all_conversations", args: args)
+    }
+
+    /// v0.61 全局全文搜索：同时匹配会话标题与历史消息内容，返回高亮摘录与命中数。
+    func conversationSearch(
+        query: String,
+        folderIds: [Int]? = nil,
+        agentTypes: [String]? = nil,
+        limit: Int? = 60
+    ) async throws -> ConversationSearchResults {
+        var q: [String: Any] = ["query": query]
+        if let folderIds, !folderIds.isEmpty { q["folder_ids"] = folderIds }
+        if let agentTypes, !agentTypes.isEmpty { q["agent_types"] = agentTypes }
+        if let limit { q["limit"] = limit }
+        return try await call("conversation_search", args: ["query": q])
+    }
+
+    /// 解析搜索命中记录在对应会话中的轮次索引与消息 ID，用于打开后直达定位。
+    func conversationSearchLocate(
+        conversationId: Int,
+        matchId: Int64,
+        connectionId: String? = nil
+    ) async throws -> ConversationPlace? {
+        var args: [String: Any] = [
+            "conversationId": conversationId,
+            "matchId": matchId,
+        ]
+        if let connectionId, !connectionId.isEmpty {
+            args["connectionId"] = connectionId
+        }
+        let data = try await perform("conversation_search_locate", args: args)
+        if data.isEmpty || isJSONNull(data) { return nil }
+        return try CodegJSON.decoder.decode(ConversationPlace.self, from: data)
+    }
+
+    /// 查询全文搜索索引开关与后台构建进度。
+    func conversationSearchStatus() async throws -> ConversationSearchStatus {
+        try await call("conversation_search_status", args: [:])
+    }
+
+    /// 开启或关闭服务端全文搜索索引。
+    func conversationSearchSetEnabled(_ enabled: Bool) async throws -> ConversationSearchStatus {
+        try await call("conversation_search_set_enabled", args: ["enabled": enabled])
+    }
+
+    /// 会话内全文查找，覆盖用户消息与助手回复。
+    func conversationFind(
+        conversationId: Int,
+        query: String,
+        connectionId: String? = nil
+    ) async throws -> [ConversationFindMatch] {
+        var args: [String: Any] = [
+            "conversationId": conversationId,
+            "query": query,
+        ]
+        if let connectionId, !connectionId.isEmpty {
+            args["connectionId"] = connectionId
+        }
+        return try await call("conversation_find", args: args)
+    }
+
+    /// 上报会话已读水位，消除侧边栏未读红点。
+    func markConversationRead(conversationId: Int, seenTurnEndedAt: Int64) async throws {
+        try await callVoid("mark_conversation_read", args: [
+            "conversationId": conversationId,
+            "seenTurnEndedAt": seenTurnEndedAt,
+        ])
+    }
+
+    /// 获取当前会话的停止挂起状态卡片（如配额耗尽、限流或源异常）。
+    func getConversationStop(conversationId: Int) async throws -> ConversationStopInfo? {
+        let data = try await perform("conversation_stop_get", args: ["conversationId": conversationId])
+        if data.isEmpty || isJSONNull(data) { return nil }
+        return try CodegJSON.decoder.decode(ConversationStopInfo.self, from: data)
+    }
+
+    /// 提交已停止会话的恢复决策（重试、切换源、等待重置或忽略）。
+    func answerConversationStop(
+        conversationId: Int,
+        attemptId: String,
+        action: [String: Any],
+        remember: Bool = false
+    ) async throws {
+        try await callVoid("source_stop_answer", args: [
+            "conversationId": conversationId,
+            "attemptId": attemptId,
+            "action": action,
+            "remember": remember,
+            "others": [],
+        ])
     }
 
     func getFolderConversation(conversationId: Int, tailTurns: Int = 80) async throws -> DbConversationDetail {
@@ -811,25 +900,19 @@ final class CodegClient {
         return try await callPlain("acp_fork", args: args)
     }
 
-    func acpRewind(
+    /// 通过 v0.61 `acp_read_task_output` 增量追尾读取后台任务日志，支持超大日志文件。
+    func readTaskOutput(
         connectionId: String,
-        conversationId: Int,
-        turnId: String,
-        mode: String,
-        execute: Bool,
-        expectedFingerprint: String? = nil
-    ) async throws -> GrokRewindResult {
-        var args: [String: Any] = [
+        taskId: String,
+        offset: UInt64 = 0,
+        maxBytes: Int = 256 * 1024
+    ) async throws -> TaskOutputChunk {
+        try await call("acp_read_task_output", args: [
             "connectionId": connectionId,
-            "conversationId": conversationId,
-            "turnId": turnId,
-            "mode": mode,
-            "execute": execute,
-        ]
-        if let expectedFingerprint, !expectedFingerprint.isEmpty {
-            args["expectedFingerprint"] = expectedFingerprint
-        }
-        return try await callPlain("acp_rewind", args: args)
+            "taskId": taskId,
+            "offset": offset,
+            "maxBytes": maxBytes,
+        ])
     }
 
     func sendGrokInteraction(connectionId: String, command: [String: Any]) async throws -> GrokInteractionResult {
@@ -935,12 +1018,15 @@ final class CodegClient {
         return try await call("create_chat_conversation", args: args)
     }
 
+    /// 发送消息：优先走 v0.61 幂等接口 `acp_send_prompt`（支持携带 `rewind` 原子编辑回溯），
+    /// 若服务端正在排队发送则返回 `{ sending: true }` 时继续以同一 `clientMessageId` 等待确认。
     func prompt(
         connectionId: String?,
         blocks: [[String: Any]],
         folderId: Int?,
         conversationId: Int?,
-        clientMessageId: String?
+        clientMessageId: String?,
+        rewind: RewindTargetPayload? = nil
     ) async throws {
         var args: [String: Any] = [
             "blocks": blocks,
@@ -953,7 +1039,32 @@ final class CodegClient {
         if let folderId { args["folderId"] = folderId }
         if let conversationId { args["conversationId"] = conversationId }
         if let clientMessageId { args["clientMessageId"] = clientMessageId }
-        try await callVoid("acp_prompt", args: args)
+        if let rewind { args["rewind"] = rewind.jsonObject }
+
+        // 无 clientMessageId 且无回溯参数时直接调用 acp_prompt，否则使用幂等 acp_send_prompt。
+        guard clientMessageId != nil || rewind != nil else {
+            try await callVoid("acp_prompt", args: args)
+            return
+        }
+
+        for attempt in 0..<8 {
+            do {
+                let data = try await perform("acp_send_prompt", args: args)
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if obj["sending"] as? Bool == true {
+                        try await Task.sleep(nanoseconds: 1_200_000_000)
+                        continue
+                    }
+                    if obj["unknown"] as? Bool == true {
+                        throw CodegAPIError(code: "delivery_unknown", message: "消息发送状态未知，请刷新会话确认", status: nil)
+                    }
+                }
+                return
+            } catch let api as CodegAPIError where attempt == 0 && rewind == nil && (api.status == 404 || api.status == 501) {
+                try await callVoid("acp_prompt", args: args)
+                return
+            }
+        }
     }
 
     func cancel(connectionId: String) async throws {

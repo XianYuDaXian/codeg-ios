@@ -290,9 +290,9 @@ struct ToolPlanParser {
     private var order: [String] = []
     private var byID: [String: PlanEntry] = [:]
 
-    static func parseEntries(toolName: String, input: String?) -> [PlanEntry]? {
+    static func parseEntries(toolName: String, input: String?, output: String? = nil) -> [PlanEntry]? {
         var parser = Self()
-        return parser.apply(toolName: toolName, input: input)
+        return parser.apply(toolName: toolName, input: input, output: output)
     }
 
     static func summary(_ entries: [PlanEntry]) -> String {
@@ -305,12 +305,16 @@ struct ToolPlanParser {
         "updatesteps", "todowrite", "updateplan", "writetodos", "updatingplan", "更新计划",
     ]
 
-    static func mayBePlanTool(toolName: String, input: String?) -> Bool {
+    static func mayBePlanTool(toolName: String, input: String?, output: String? = nil) -> Bool {
+        let normalized = toolName.lowercased().filter { $0.isLetter }
+        if planToolNames.contains(where: { normalized.contains($0) }) {
+            if let input, !input.isEmpty { return true }
+            if let output, !output.isEmpty { return true }
+        }
         guard let input,
               input.contains("todos") || input.contains("plan") || input.contains("entries") || input.contains("steps") else {
             return false
         }
-        let normalized = toolName.lowercased().filter { $0.isLetter }
         if planToolNames.contains(where: { normalized.contains($0) }) { return true }
         return input.contains("\"variant\"")
     }
@@ -318,16 +322,104 @@ struct ToolPlanParser {
     static func projecting(_ blocks: [LiveBlock]) -> [LiveBlock] {
         var parser = Self()
         return blocks.map { block in
-            guard case .toolCall(let tool) = block.kind, !tool.isError,
-                  mayBePlanTool(toolName: tool.title, input: tool.rawInput),
-                  let entries = parser.apply(toolName: tool.title, input: tool.rawInput) else { return block }
+            guard case .toolCall(let tool) = block.kind, !tool.isError else { return block }
+            let output = tool.rawOutput ?? tool.content
+            guard mayBePlanTool(toolName: tool.title, input: tool.rawInput, output: output),
+                  let entries = parser.apply(toolName: tool.title, input: tool.rawInput, output: output) else { return block }
             return LiveBlock(id: block.id, kind: .plan(entries))
         }
     }
 
-    mutating func apply(toolName: String, input: String?) -> [PlanEntry]? {
-        guard Self.mayBePlanTool(toolName: toolName, input: input),
-              let input,
+    private static func normalizeStatus(_ raw: String?) -> String {
+        switch (raw ?? "pending").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "done", "completed", "complete", "x": return "completed"
+        case "in_progress", "in-progress", "running", "active", "doing": return "in_progress"
+        case "failed", "error": return "failed"
+        case "skipped", "cancelled", "canceled": return "skipped"
+        default: return "pending"
+        }
+    }
+
+    /// 解析 `todo_write` 等计划工具返回的合并后完整列表文本（如 `- [completed] t1: 任务描述`），
+    /// 避免增量 `merge: true` 只含 `id` 时缺失正文或条目不全。
+    private static func parseOutputEntries(_ output: String?) -> [(id: String, entry: PlanEntry)]? {
+        guard let output else { return nil }
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 先尝试 JSON 格式输出（包含 todos / steps / entries / plan 数组）
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            let arr: [[String: Any]]?
+            if let list = obj as? [[String: Any]] {
+                arr = list
+            } else if let dict = obj as? [String: Any] {
+                arr = ["todos", "steps", "entries", "plan"].compactMap { dict[$0] as? [[String: Any]] }.first
+            } else {
+                arr = nil
+            }
+            if let arr, !arr.isEmpty {
+                var parsed: [(String, PlanEntry)] = []
+                for (idx, item) in arr.enumerated() {
+                    let id = (item["id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue ?? "#\(idx)"
+                    guard let title = ["content", "title", "step", "text"].compactMap({ item[$0] as? String }).first,
+                          !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    let status = normalizeStatus(item["status"] as? String)
+                    parsed.append((id, PlanEntry(content: title, priority: item["priority"] as? String, status: status)))
+                }
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+
+        // 解析行式清单：`- [status] id: content` 或 `- [status] content`
+        var rows: [(String, PlanEntry)] = []
+        for (lineIdx, rawLine) in trimmed.components(separatedBy: .newlines).enumerated() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("- [") || line.hasPrefix("* [") else { continue }
+            guard let closeIdx = line.firstIndex(of: "]") else { continue }
+            let bracketStart = line.index(line.startIndex, offsetBy: 3)
+            guard bracketStart <= closeIdx else { continue }
+            let rawStatus = String(line[bracketStart..<closeIdx])
+            let afterBracket = line[line.index(after: closeIdx)...].trimmingCharacters(in: .whitespaces)
+            guard !afterBracket.isEmpty else { continue }
+
+            let id: String
+            let content: String
+            if let colonRange = afterBracket.range(of: ": ") {
+                let candidateId = String(afterBracket[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let rest = String(afterBracket[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !candidateId.isEmpty && !candidateId.contains(" ") && candidateId.count <= 32 && !rest.isEmpty {
+                    id = candidateId
+                    content = rest
+                } else {
+                    id = "#\(lineIdx)"
+                    content = afterBracket
+                }
+            } else {
+                id = "#\(lineIdx)"
+                content = afterBracket
+            }
+            rows.append((id, PlanEntry(content: content, priority: nil, status: normalizeStatus(rawStatus))))
+        }
+        return rows.isEmpty ? nil : rows
+    }
+
+    mutating func apply(toolName: String, input: String?, output: String? = nil) -> [PlanEntry]? {
+        guard Self.mayBePlanTool(toolName: toolName, input: input, output: output) else { return nil }
+
+        // 若工具已返回合并后的完整清单（例如 `todo_write` 的 stdout），以输出为准并同步刷新累积状态。
+        if let fromOutput = Self.parseOutputEntries(output) {
+            order.removeAll(keepingCapacity: true)
+            byID.removeAll(keepingCapacity: true)
+            for (id, entry) in fromOutput {
+                if byID[id] == nil { order.append(id) }
+                byID[id] = entry
+            }
+            return order.compactMap { byID[$0] }
+        }
+
+        guard let input,
               let root = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return nil }
         let dict = (root["arguments"] as? [String: Any]) ?? (root["input"] as? [String: Any]) ?? root
         let variant = (dict["variant"] as? String) ?? (root["variant"] as? String) ?? ""
@@ -335,20 +427,12 @@ struct ToolPlanParser {
         guard Self.planToolNames.contains(where: { name.contains($0) }),
               let arr = ["steps", "todos", "entries", "plan"].compactMap({ dict[$0] as? [[String: Any]] }).first else { return nil }
         if dict["merge"] as? Bool != true { order.removeAll(); byID.removeAll() }
-        for (index,item) in arr.enumerated() {
+        for (index, item) in arr.enumerated() {
             let id = (item["id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue ?? "#\(index)"
             let prior = byID[id]
             let title = ["title", "content", "step", "text"].compactMap { item[$0] as? String }.first ?? prior?.content ?? id
             guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let rawStatus = ((item["status"] as? String) ?? prior?.status ?? "pending").lowercased()
-            let normalizedStatus: String
-            switch rawStatus {
-            case "done", "completed": normalizedStatus = "completed"
-            case "in_progress", "running", "active": normalizedStatus = "in_progress"
-            case "failed", "error": normalizedStatus = "failed"
-            case "skipped", "cancelled": normalizedStatus = "skipped"
-            default: normalizedStatus = "pending"
-            }
+            let normalizedStatus = Self.normalizeStatus((item["status"] as? String) ?? prior?.status)
             if prior == nil { order.append(id) }
             byID[id] = PlanEntry(
                 content: title,

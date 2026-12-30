@@ -200,16 +200,16 @@ struct AsyncTaskOutputSheet: View {
     }
 
     private func reloadLog(_ task: AsyncTaskRecord) async {
-        guard let path = task.outputFilePath, loadingFileTaskIds.insert(task.taskId).inserted else { return }
+        guard loadingFileTaskIds.insert(task.taskId).inserted else { return }
         defer { loadingFileTaskIds.remove(task.taskId) }
         do {
-            let content = try await session.loadTaskOutputFile(path: path)
+            let content = try await session.loadTaskOutput(task: task)
             guard !Task.isCancelled else { return }
             fullOutputByTask[task.taskId] = await Task.detached { TaskLogSnapshot(content) }.value
             logErrors[task.taskId] = nil
         } catch {
             guard !Task.isCancelled else { return }
-            logErrors[task.taskId] = "读取日志失败（单文件上限 16 MB）：\(error.localizedDescription)"
+            logErrors[task.taskId] = "读取任务日志失败：\(error.localizedDescription)"
         }
     }
 

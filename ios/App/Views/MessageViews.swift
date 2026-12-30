@@ -141,7 +141,8 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         switch block {
         case .toolUse(let id, let name, let input, let status, let childId):
             flushImages(index)
-            if status != "failed", id.flatMap({ results[$0]?.1 }) != true, let planEntries = plan.apply(toolName: name, input: input) {
+            let matchedOutput = id.flatMap { results[$0]?.0 }
+            if status != "failed", id.flatMap({ results[$0]?.1 }) != true, let planEntries = plan.apply(toolName: name, input: input, output: matchedOutput) {
                 flushTools(index)
                 if let id, !id.isEmpty { used.insert(id) }
                 rawPieces.append(TurnPiece(id: "plan-tool-\(index)", body: .plan(planEntries)))
