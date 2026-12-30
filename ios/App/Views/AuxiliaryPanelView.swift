@@ -650,6 +650,15 @@ struct AuxiliaryPanelView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
+            HStack {
+                Text(needle.isEmpty ? "共 \(cachedNavTurns.count) 条" : "\(items.count) / \(cachedNavTurns.count) 条")
+                    .font(CodegTheme.caption)
+                    .foregroundStyle(palette.textTertiary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
+
             Divider().overlay(palette.border)
 
             if (buildingNavTurns || !transitionSettled) && cachedNavTurns.isEmpty && !session.turns.isEmpty {

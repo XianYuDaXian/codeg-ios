@@ -1004,12 +1004,15 @@ final class CodegClient {
         )
     }
 
-    /// Message-navigator outline of the history above the loaded window.
-    func getFolderConversationOutline(conversationId: Int, beforeIndex: Int) async throws -> ConversationOutlineResponse {
-        try await call("get_folder_conversation_outline", args: [
+    /// 消息导航的大纲：0.61 服务端没有 `get_folder_conversation_outline`，
+    /// 用 `withoutReplies` 拉全会话轮次，由服务端裁掉回复内容与图片。
+    func getFolderConversationOutlineTurns(conversationId: Int) async throws -> [MessageTurn] {
+        struct OutlineDetail: Decodable { let turns: [MessageTurn] }
+        let detail: OutlineDetail = try await call("get_folder_conversation", args: [
             "conversationId": conversationId,
-            "beforeIndex": beforeIndex,
+            "withoutReplies": true,
         ])
+        return detail.turns
     }
 
     func stopAsyncTask(connectionId: String, taskId: String) async throws {

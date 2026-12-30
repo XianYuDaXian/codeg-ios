@@ -776,21 +776,21 @@ final class ChatSession: ObservableObject {
         ClientLog.shared.record("history", "earlier applied id=\(id) offset=\(historyOffset) turns=\(turns.count)")
     }
 
+    /// 消息导航的大纲：0.61 服务端没有 `get_folder_conversation_outline`，
+    /// 用 `withoutReplies` 取全会话轮次，只保留当前窗口之前的轮次做目录。
     func loadNavOutlineIfNeeded() async {
         guard !stopped, let id = conversationId, historyOffset > 0, navOutlineTurns.isEmpty else { return }
-        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision, count = outlineUserCount
-        let outline = try? await client.getFolderConversationOutline(conversationId: id, beforeIndex: beforeIndex)
+        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision
+        guard let allTurns = try? await client.getFolderConversationOutlineTurns(conversationId: id) else { return }
         guard !Task.isCancelled, !stopped, conversationId == id, historyRevision == revision, historyOffset == beforeIndex else { return }
-        if let outline, outline.turns.count == beforeIndex,
-           hash == nil || hash == outline.prefixHash,
-           count == nil || count == outline.turns.filter({ $0.role == "user" }).count {
-            historyRevision += 1
-            navOutlineTurns = outline.turns
-            if let cached = client.historyCache.object(forKey: cacheKey(id)), cached.hash == hash,
-               cached.offset == beforeIndex, beforeIndex < 3000 {
-                cached.outline = outline.turns
-            }
-        } // A missing or stale outline must never trigger a full transcript download.
+        guard allTurns.count >= beforeIndex else { return }
+        let outline = Array(allTurns.prefix(beforeIndex))
+        historyRevision += 1
+        navOutlineTurns = outline
+        if let cached = client.historyCache.object(forKey: cacheKey(id)), cached.hash == hash,
+           cached.offset == beforeIndex, beforeIndex < 3000 {
+            cached.outline = outline
+        }
     }
 
     func resolveNavTarget(_ target: String) async -> Bool {
