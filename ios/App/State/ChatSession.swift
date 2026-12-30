@@ -762,34 +762,18 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    /// 加载更早的对话：v0.61 服务端没有 `get_folder_conversation_turns`，
+    /// 改用 `get_folder_conversation` 的 `fromIndex` 窗口取回从更早偏移开始的完整尾部。
     func loadEarlier() async {
         guard !loadingEarlier, !stopped, let id = conversationId, historyOffset > 0 else { return }
         loadingEarlier = true
         defer { loadingEarlier = false }
-        let before = historyOffset, request = historyRequest
-        do {
-            ClientLog.shared.record("history", "earlier id=\(id) before=\(before) limit=\(HistoryWindow.initial)")
-            let page: OlderTurnsPage = try await client.call("get_folder_conversation_turns", args: [
-                "conversationId": id, "beforeIndex": before, "limit": HistoryWindow.initial
-            ])
-            guard !stopped, conversationId == id, request == historyRequest, before == historyOffset else { return }
-            guard page.prefixHashBeforeIndex == historyHash, page.turnsOffset >= 0,
-                  !page.turns.isEmpty, page.turnsOffset + page.turns.count == before else {
-                client.historyCache.removeObject(forKey: cacheKey(id))
-                await loadHistory()
-                return
-            }
-            historyRevision += 1
-            historyHash = page.prefixHash
-            historyOffset = page.turnsOffset
-            navOutlineTurns = Array(navOutlineTurns.prefix(historyOffset))
-            turns = page.turns + turns
-            ClientLog.shared.record("history", "prepended id=\(id) added=\(page.turns.count) offset=\(historyOffset) turns=\(turns.count)")
-            outlineUserCount = nil
-            rebuildHistoricalSubagents()
-        } catch let api as CodegAPIError where api.status == 404 {
-            if request == historyRequest { await loadHistory(fromIndex: max(0, before - HistoryWindow.initial)) }
-        } catch { if !Task.isCancelled { errorMessage = readable(error) } }
+        let before = historyOffset
+        let target = max(0, before - HistoryWindow.initial)
+        ClientLog.shared.record("history", "earlier id=\(id) before=\(before) from=\(target)")
+        await loadHistory(fromIndex: target)
+        guard !stopped, conversationId == id else { return }
+        ClientLog.shared.record("history", "earlier applied id=\(id) offset=\(historyOffset) turns=\(turns.count)")
     }
 
     func loadNavOutlineIfNeeded() async {
