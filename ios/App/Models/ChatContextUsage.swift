@@ -44,13 +44,15 @@ struct ChatLiveUsage: Equatable {
 struct ChatContextUsage: Equatable {
     var stats: ChatUsageStats?
     var live: ChatLiveUsage?
+    /// Codeg 模型提供方为该模型配置的上下文窗口，用于修正服务端上报的旧默认值。
+    var configuredCapacity: Int?
 
     func updating(_ envelope: [String: Any]) -> Self {
         guard envelope["type"] as? String == "usage_update",
               let next = ChatLiveUsage(envelope) else { return self }
         // Synthetic local commands can report zero without changing occupancy.
         if next.used == 0, let live, live.used > 0 { return self }
-        return Self(stats: stats, live: next)
+        return Self(stats: stats, live: next, configuredCapacity: configuredCapacity)
     }
 
     var used: Int? {
@@ -59,11 +61,15 @@ struct ChatContextUsage: Equatable {
     }
 
     var capacity: Int? {
+        if let configuredCapacity, configuredCapacity > 0 { return configuredCapacity }
         if let live, live.size > 0 { return live.size }
         return stats?.contextWindowMaxTokens
     }
 
     var percent: Double? {
+        if let configuredCapacity, configuredCapacity > 0, let used {
+            return min(100, max(0, Double(used) / Double(configuredCapacity) * 100))
+        }
         if let live, live.used > 0, live.size > 0 {
             return min(100, Double(live.used) / Double(live.size) * 100)
         }

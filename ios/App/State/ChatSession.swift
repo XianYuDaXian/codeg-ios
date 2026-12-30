@@ -319,6 +319,9 @@ final class ChatSession: ObservableObject {
     @Published private(set) var isSwitchingAgent: Bool = false
     @Published var pendingBusySwitch: PendingBusySwitch?
     @Published var pendingModeNotice: PendingModeNotice?
+    @Published private(set) var configuredContextCapacity: Int?
+    private var modelProviderConfigs: [ModelProviderConfig]?
+    private var contextCapacityModelId: String?
 
     // Live session options, Keysmith, background tasks & subagents
     @Published private(set) var modes: SessionModeStateInfo?
@@ -490,6 +493,13 @@ final class ChatSession: ObservableObject {
 
     var currentModelLabel: String? {
         configOptions.first(where: \.isModelOption)?.currentDisplayLabel
+    }
+
+    /// 当前选中的模型 id，用于匹配 Codeg 模型提供方配置的上下文窗口。
+    var currentModelId: String? {
+        guard let option = configOptions.first(where: \.isModelOption),
+              case .select(let info) = option.kind else { return nil }
+        return info.currentValue.isEmpty ? nil : info.currentValue
     }
 
     var currentThinkingLabel: String? {
@@ -1478,6 +1488,53 @@ final class ChatSession: ObservableObject {
         if source.next == nil || source.next?.agentType == agentType {
             pendingModeNotice = nil
         }
+        Task { [weak self] in await self?.refreshConfiguredContextCapacity() }
+    }
+
+    /// 拉取模型提供方配置，用配置的上下文窗口修正服务端上报的旧默认窗口。
+    func refreshConfiguredContextCapacity(force: Bool = false) async {
+        guard !stopped, let modelId = currentModelId, !modelId.isEmpty else { return }
+        guard force || contextCapacityModelId != modelId || configuredContextCapacity == nil else { return }
+        if modelProviderConfigs == nil || force {
+            if let providers = try? await client.listModelProviders() {
+                modelProviderConfigs = providers
+            }
+        }
+        guard !stopped, currentModelId == modelId else { return }
+        guard let providers = modelProviderConfigs else { return }
+
+        let sourceInstance = conversationSource?.instance ?? agentInstance
+        var resolved: Int?
+        if let sourceInstance, !sourceInstance.isEmpty {
+            for provider in providers where provider.sources.contains(where: { $0.instance == sourceInstance }) {
+                if let window = provider.models.first(where: { $0.id == modelId })?.contextWindow, window > 0 {
+                    resolved = window
+                    break
+                }
+            }
+        }
+        if resolved == nil {
+            let candidates = providers.compactMap { provider in
+                provider.models.first(where: { $0.id == modelId })?.contextWindow
+            }.filter { $0 > 0 }
+            if Set(candidates).count == 1 {
+                resolved = candidates.first
+            }
+        }
+        let normalized = (resolved ?? 0) > 0 ? resolved : nil
+        contextCapacityModelId = modelId
+        if configuredContextCapacity != normalized {
+            configuredContextCapacity = normalized
+            var updated = contextUsage
+            updated.configuredCapacity = normalized
+            contextUsage = updated
+        }
+    }
+
+    private func preserveConfiguredCapacity() -> ChatContextUsage {
+        var fresh = ChatContextUsage()
+        fresh.configuredCapacity = configuredContextCapacity
+        return fresh
     }
 
     /// 预约下一条消息切换为指定智能体；若选回当前智能体则撤回预约。
@@ -1764,6 +1821,7 @@ final class ChatSession: ObservableObject {
         openSocket()
         Task { [weak self] in
             await self?.refreshConversationSource(includeSwitchOptions: false)
+            await self?.refreshConfiguredContextCapacity(force: true)
             if let self, self.isKeysmithEligible {
                 await self.refreshKeysmithStatus(connectionId: newCid)
             }
@@ -2228,7 +2286,7 @@ final class ChatSession: ObservableObject {
             )
             agentSessionId = result.forkedSessionId
             resumeSessionId = result.forkedSessionId
-            contextUsage = ChatContextUsage()
+            contextUsage = preserveConfiguredCapacity()
             onConversationChanged?()
             await loadHistory()
             await loadMessageChecks()
@@ -2267,7 +2325,7 @@ final class ChatSession: ObservableObject {
             expectedFingerprint: fingerprint
         )
         if result.success {
-            contextUsage = ChatContextUsage()
+            contextUsage = preserveConfiguredCapacity()
             await loadHistory()
             onConversationChanged?()
             showTransientNotice("已回溯到指定回合")
@@ -2432,6 +2490,7 @@ final class ChatSession: ObservableObject {
             connectionIdValue = cid
             lastSyncedKsSignature = ""
             openSocket()
+            Task { [weak self] in await self?.refreshConfiguredContextCapacity(force: true) }
             if isKeysmithEligible {
                 Task { [weak self] in
                     await self?.refreshKeysmithStatus(connectionId: cid)
@@ -2719,7 +2778,10 @@ final class ChatSession: ObservableObject {
         if conversationId == nil { conversationId = snapshot.conversationId }
         if folderId == nil { folderId = snapshot.folderId }
         if let snapModes = snapshot.modes { modes = snapModes }
-        if !snapshot.configOptions.isEmpty { configOptions = snapshot.configOptions }
+        if !snapshot.configOptions.isEmpty {
+            configOptions = snapshot.configOptions
+            Task { [weak self] in await self?.refreshConfiguredContextCapacity() }
+        }
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
         nativeSideAvailable = snapshot.nativeSideAvailable
         grokUnavailableInteractions = snapshot.grokUnavailableInteractions
@@ -3370,7 +3432,10 @@ final class ChatSession: ObservableObject {
                              summaryText: currentSummaryExcerpt())
             }
         case .sessionConfigOptions(let options):
-            if configOptions != options { configOptions = options }
+            if configOptions != options {
+                configOptions = options
+                Task { [weak self] in await self?.refreshConfiguredContextCapacity() }
+            }
         case .availableCommands(let commands):
             if availableCommands != commands { availableCommands = commands }
         case .interactionResult(let result):

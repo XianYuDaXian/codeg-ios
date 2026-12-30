@@ -444,6 +444,29 @@ final class CodegProtocolTests: XCTestCase {
         XCTAssertEqual(ConversationChange(frame: ["channel": "sources-changed"]), .sourcesChanged)
     }
 
+    func testConfiguredContextCapacityOverridesStaleLiveSize() throws {
+        var usage = ChatContextUsage()
+        usage.live = ChatLiveUsage(["used": 294_513, "size": 256_000])
+        XCTAssertEqual(usage.capacity, 256_000)
+        XCTAssertEqual(usage.percent ?? 0, 100.0, accuracy: 0.01)
+
+        usage.configuredCapacity = 500_000
+        XCTAssertEqual(usage.capacity, 500_000)
+        XCTAssertEqual(usage.percent ?? 0, Double(294_513) / 500_000 * 100, accuracy: 0.01)
+
+        let providersJSON = """
+        [{
+          "id": 2,
+          "name": "LAN 37 - Grok",
+          "models": [{"id": "deepseek-v4.1-flash", "name": "deepseek-v4.1-flash", "contextWindow": 500000}],
+          "sources": [{"instance": "grok@lan37", "name": "LAN 37 - Grok", "protocol": "openai_responses"}]
+        }]
+        """.data(using: .utf8)!
+        let providers = try CodegJSON.decoder.decode([ModelProviderConfig].self, from: providersJSON)
+        XCTAssertEqual(providers.first?.models.first?.contextWindow, 500_000)
+        XCTAssertEqual(providers.first?.sources.first?.instance, "grok@lan37")
+    }
+
     private func object(_ json: String) -> [String: Any] {
         let data = json.data(using: .utf8)!
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]

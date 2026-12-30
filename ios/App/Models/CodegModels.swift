@@ -1743,3 +1743,24 @@ enum SourceErrorInfo: Equatable {
         }
     }
 }
+
+/// 模型提供方模型配置项（用于修正上下文窗口上限）。
+struct ModelProviderModelInfo: Decodable, Equatable {
+    let id: String
+    let name: String?
+    let contextWindow: Int?
+}
+
+/// 模型提供方绑定的来源实例。
+struct ModelProviderSourceInfo: Decodable, Equatable {
+    let instance: String
+    let name: String?
+}
+
+/// `list_model_providers` 返回的模型提供方摘要。
+struct ModelProviderConfig: Decodable, Equatable {
+    let id: Int
+    let name: String
+    let models: [ModelProviderModelInfo]
+    let sources: [ModelProviderSourceInfo]
+}
