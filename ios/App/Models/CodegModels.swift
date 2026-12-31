@@ -880,6 +880,48 @@ struct RewindTargetPayload {
     }
 }
 
+/// Grok 原生三模式回溯（`acp_rewind`）的预览与执行结果。
+struct GrokRewindResult: Decodable, Equatable {
+    let success: Bool
+    let revertedFiles: [String]
+    let cleanFiles: [String]
+    let conflicts: [String]
+    let promptText: String?
+    let error: String?
+    let pointFingerprint: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case success
+        case revertedFiles
+        case reverted_files
+        case cleanFiles
+        case clean_files
+        case conflicts
+        case promptText
+        case prompt_text
+        case error
+        case pointFingerprint
+        case point_fingerprint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        success = (try? c.decode(Bool.self, forKey: .success)) ?? false
+        revertedFiles = (try? c.decode([String].self, forKey: .revertedFiles))
+            ?? (try? c.decode([String].self, forKey: .reverted_files))
+            ?? []
+        cleanFiles = (try? c.decode([String].self, forKey: .cleanFiles))
+            ?? (try? c.decode([String].self, forKey: .clean_files))
+            ?? []
+        conflicts = (try? c.decode([String].self, forKey: .conflicts)) ?? []
+        promptText = (try? c.decodeIfPresent(String.self, forKey: .promptText))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .prompt_text))
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        pointFingerprint = (try? c.decodeIfPresent(String.self, forKey: .pointFingerprint))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .point_fingerprint))
+    }
+}
+
 // MARK: - Background Async Tasks & Subagents
 
 struct AsyncTaskRecord: Identifiable, Equatable {

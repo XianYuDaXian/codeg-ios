@@ -356,6 +356,8 @@ final class ChatSession: ObservableObject {
     // Live session options, Keysmith, background tasks & subagents
     @Published private(set) var modes: SessionModeStateInfo?
     @Published private(set) var configOptions: [SessionConfigOptionInfo] = []
+    /// v0.62 回合进行中暂存的配置项（后端返回 taken=false，将在当前回合结束后自动应用）。
+    @Published private(set) var heldConfigValues: [String: String] = [:]
     @Published private(set) var keysmithStatus: KeysmithSessionStatus?
     @Published private(set) var keysmithBusy: Bool = false
     @Published private(set) var noticeMessage: String?
@@ -388,6 +390,9 @@ final class ChatSession: ObservableObject {
     private var preferredModeId: String?
     private var preferredConfigValues: [String: String]
     private var workingDir: String?
+
+    /// 当前会话对应的工作区根路径，供工具步骤内联读取相对路径图片。
+    var workspaceRootPath: String? { workingDir }
     private var resumeSessionId: String?
     private var agentSessionId: String?
     private var connectionIdValue: String?
@@ -396,6 +401,9 @@ final class ChatSession: ObservableObject {
     private var lastAppliedSeq = 0
     private var lastTranscriptSeq = 0
     private var hasOpened = false
+    /// 正在拉取权威转写快照期间暂存实时事件，快照就绪后按序回放，避免步骤缺失或从头计数。
+    private var isRecoveringTranscript = false
+    private var bufferedTranscriptEvents: [[String: Any]] = []
 
     /// 追踪 Scheme A 转写项的类型与已追加字节偏移，确保 reasoning 与 assistant_text 准确分流。
     private struct TranscriptItemMeta {
@@ -489,9 +497,11 @@ final class ChatSession: ObservableObject {
         (isConnected || isPrompting) && conversationId != nil && supportsFork && connectionIdValue != nil
     }
 
-    /// 是否支持通过 v0.61 `acp_send_prompt(rewind:)` 进行编辑回溯重发。
+    /// Grok 会话支持原生三模式回溯（未连时面板会自动重连）；其他支持回溯的智能体走编辑回溯重发。
     var canRewindGrok: Bool {
-        (supportsRewind || agentType.lowercased() == "grok") && conversationId != nil && connectionIdValue != nil
+        guard conversationId != nil else { return false }
+        if agentType.lowercased() == "grok" { return true }
+        return supportsRewind && connectionIdValue != nil
     }
 
     /// Grok answers side questions through `_x.ai/btw`; Codex uses its native
@@ -523,7 +533,13 @@ final class ChatSession: ObservableObject {
     var connectionId: String? { connectionIdValue }
 
     var currentModelLabel: String? {
-        configOptions.first(where: \.isModelOption)?.currentDisplayLabel
+        guard let option = configOptions.first(where: \.isModelOption) else { return nil }
+        if let held = heldConfigValues[option.id],
+           case .select(let info) = option.kind,
+           let matched = info.allOptions.first(where: { $0.value == held }) {
+            return matched.name
+        }
+        return option.currentDisplayLabel
     }
 
     /// 当前选中的模型 id，用于匹配 Codeg 模型提供方配置的上下文窗口。
@@ -534,7 +550,13 @@ final class ChatSession: ObservableObject {
     }
 
     var currentThinkingLabel: String? {
-        configOptions.first(where: \.isThinkingOption)?.currentDisplayLabel
+        guard let option = configOptions.first(where: \.isThinkingOption) else { return nil }
+        if let held = heldConfigValues[option.id],
+           case .select(let info) = option.kind,
+           let matched = info.allOptions.first(where: { $0.value == held }) {
+            return matched.name
+        }
+        return option.currentDisplayLabel
     }
 
     var currentModeLabel: String? {
@@ -1667,9 +1689,33 @@ final class ChatSession: ObservableObject {
         preferredConfigValues[configId] = valueId
         guard let cid = connectionIdValue else { return }
         do {
-            try await client.setConfigOption(connectionId: cid, configId: configId, valueId: valueId)
+            let taken = try await client.setConfigOption(connectionId: cid, configId: configId, valueId: valueId)
+            if taken {
+                heldConfigValues.removeValue(forKey: configId)
+            } else {
+                heldConfigValues[configId] = valueId
+                showTransientNotice("已暂存设置，将在当前回合结束后生效")
+            }
         } catch {
             errorMessage = readable(error)
+        }
+    }
+
+    /// 当服务端下发最新配置项后，移除已同步生效的暂存标记。
+    private func reconcileHeldConfigValues(with options: [SessionConfigOptionInfo]) {
+        guard !heldConfigValues.isEmpty else { return }
+        if !isPrompting {
+            heldConfigValues.removeAll()
+            return
+        }
+        for option in options {
+            guard let held = heldConfigValues[option.id] else { continue }
+            switch option.kind {
+            case .select(let info):
+                if info.currentValue == held { heldConfigValues.removeValue(forKey: option.id) }
+            case .boolean(let info):
+                if (info.currentValue ? "true" : "false") == held { heldConfigValues.removeValue(forKey: option.id) }
+            }
         }
     }
 
@@ -2528,6 +2574,44 @@ final class ChatSession: ObservableObject {
         return nil
     }
 
+    /// Grok 原生三模式回溯：支持预览（execute=false）与执行（execute=true）。
+    func rewindGrok(
+        turnId: String,
+        mode: String,
+        execute: Bool,
+        expectedFingerprint: String?
+    ) async throws -> GrokRewindResult {
+        guard let convId = conversationId else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话尚未保存"])
+        }
+        if connectionIdValue == nil {
+            await connectIfNeeded()
+        }
+        guard let cid = connectionIdValue else {
+            throw NSError(domain: "Codeg", code: -1, userInfo: [NSLocalizedDescriptionKey: "会话尚未建立连接"])
+        }
+        let result = try await client.acpRewind(
+            connectionId: cid,
+            conversationId: convId,
+            turnId: turnId,
+            mode: mode,
+            execute: execute,
+            expectedFingerprint: expectedFingerprint
+        )
+        if execute && result.success {
+            if mode != "files_only" {
+                contextUsage = preserveConfiguredCapacity()
+                await loadHistory()
+                await loadMessageChecks()
+                onConversationChanged?()
+                showTransientNotice("已回溯至此处")
+            } else {
+                showTransientNotice("已还原工作区文件")
+            }
+        }
+        return result
+    }
+
     /// v0.61 编辑并从此回溯重发：通过 `acp_send_prompt` 携带 `rewind` 原子完成截断与重发。
     func rewindAndResend(
         userTurnId: String,
@@ -2981,6 +3065,9 @@ final class ChatSession: ObservableObject {
         consumedFeedbackIds.removeAll()
         transcriptItems.removeAll()
         transcriptRequestKinds.removeAll()
+        isRecoveringTranscript = false
+        bufferedTranscriptEvents.removeAll()
+        heldConfigValues.removeAll()
         isPrompting = false
         clearPendingText()
         lastTextActivityAt = -.infinity
@@ -3006,14 +3093,20 @@ final class ChatSession: ObservableObject {
         hasOpened = true
         ownerRetries = ChatRetryBudget()
         phase = .connected
-        if let tseq = intValue(frame["transcript_seq"]), tseq > lastTranscriptSeq {
-            lastTranscriptSeq = tseq
-        }
         let seq = intValue(frame["event_seq"]) ?? 0
         // An older snapshot must not rewind the cursor and replay already displayed steps.
         guard seq >= lastAppliedSeq else { return }
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
-        ClientLog.shared.record("snapshot", "seq=\(seq) active=\(snapshot.hasActiveTurn) blocks=\(snapshot.liveBlocks.count)")
+        let snapshotHasWorkBlocks = snapshot.liveBlocks.contains { block in
+            if case .steering = block.kind { return false }
+            return true
+        }
+        let shouldRecoverTranscript = snapshot.hasActiveTurn && !snapshotHasWorkBlocks
+        if !shouldRecoverTranscript,
+           let tseq = intValue(frame["transcript_seq"]), tseq > lastTranscriptSeq {
+            lastTranscriptSeq = tseq
+        }
+        ClientLog.shared.record("snapshot", "seq=\(seq) active=\(snapshot.hasActiveTurn) blocks=\(snapshot.liveBlocks.count) recover=\(shouldRecoverTranscript)")
         contextUsage.live = ChatLiveUsage(dictionary(raw["usage"]))
         let suggested = (raw["prompt_suggestion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         promptSuggestion = suggested?.isEmpty == false ? suggested : nil
@@ -3024,7 +3117,17 @@ final class ChatSession: ObservableObject {
         clearPendingText()
         lastTextActivityAt = -.infinity
         lastTextActivityThinking = nil
-        liveBlocks = snapshot.liveBlocks
+        if shouldRecoverTranscript {
+            // 若旧快照不含实时步骤，待权威转写快照返回再原子替换，避免先清空已展示的步骤。
+            if liveBlocks.isEmpty && !snapshot.liveBlocks.isEmpty {
+                liveBlocks = snapshot.liveBlocks
+            }
+        } else {
+            liveBlocks = snapshot.liveBlocks
+            if snapshot.liveBlocks.isEmpty {
+                transcriptItems.removeAll()
+            }
+        }
         activityCommand = ActivityPreview.command(in: liveBlocks)
         activityDetail = ActivityPreview.detail(for: liveBlocks)
         activityBlockID = liveBlocks.last?.id
@@ -3048,6 +3151,7 @@ final class ChatSession: ObservableObject {
         if let snapModes = snapshot.modes { modes = snapModes }
         if !snapshot.configOptions.isEmpty {
             configOptions = snapshot.configOptions
+            reconcileHeldConfigValues(with: snapshot.configOptions)
             Task { [weak self] in await self?.refreshConfiguredContextCapacity() }
         }
         if !snapshot.availableCommands.isEmpty { availableCommands = snapshot.availableCommands }
@@ -3083,7 +3187,7 @@ final class ChatSession: ObservableObject {
         }
         syncLiveSubagentsFromBlocks()
         if isPrompting {
-            if snapshot.liveBlocks.isEmpty && pendingPermission == nil && pendingQuestion == nil && pendingPlanApproval == nil {
+            if shouldRecoverTranscript {
                 recoverTranscript(full: true)
             }
             completedSummary = nil
@@ -3210,40 +3314,135 @@ final class ChatSession: ObservableObject {
 
     private func recoverTranscript(full: Bool = false) {
         guard let cid = connectionIdValue else { return }
+        if full {
+            isRecoveringTranscript = true
+            bufferedTranscriptEvents.removeAll()
+        }
         let since: Int? = full ? nil : (lastTranscriptSeq > 0 ? lastTranscriptSeq : nil)
         Task { [weak self] in
             guard let self else { return }
             do {
                 let snapshot = try await client.conversationTranscriptSnapshot(connectionId: cid, sinceSeq: since)
-                guard !stopped, connectionIdValue == cid else { return }
-                if let events = snapshot["events"] as? [[String: Any]] {
-                    for event in events { applyTranscript(event) }
+                guard !stopped, connectionIdValue == cid else {
+                    if full {
+                        isRecoveringTranscript = false
+                        bufferedTranscriptEvents.removeAll()
+                    }
+                    return
                 }
-                applyTranscriptSnapshot(snapshot)
-                if let seq = intValue(snapshot["seq"]) ?? intValue(snapshot["transcript_seq"]),
-                   seq > lastTranscriptSeq {
-                    lastTranscriptSeq = seq
+                let pending = full ? bufferedTranscriptEvents : []
+                if full {
+                    bufferedTranscriptEvents.removeAll()
+                    isRecoveringTranscript = false
                 }
+                if full {
+                    // 保留尚未确认送达的乐观插话气泡，快照重建后若未包含再补回。
+                    let optimisticSteers: [LiveFeedbackBubble] = liveBlocks.compactMap { block in
+                        if case .steering(let note) = block.kind, note.status != "delivered" {
+                            return note
+                        }
+                        return nil
+                    }
+                    clearPendingText()
+                    transcriptItems.removeAll()
+                    transcriptRequestKinds.removeAll()
+                    liveBlocks = []
+                    applyTranscriptSnapshot(snapshot)
+                    for note in optimisticSteers {
+                        let exists = liveBlocks.contains { block in
+                            guard case .steering(let cur) = block.kind else { return false }
+                            return cur.id == note.id || (cur.text == note.text && cur.images.map(\.data) == note.images.map(\.data))
+                        }
+                        if !exists {
+                            liveBlocks.adoptFeedback(note)
+                        }
+                    }
+                } else {
+                    if let events = snapshot["events"] as? [[String: Any]] {
+                        for event in events { applyTranscript(event) }
+                    }
+                    applyTranscriptSnapshot(snapshot)
+                }
+                if let seq = intValue(snapshot["seq"]) ?? intValue(snapshot["transcript_seq"]) {
+                    if full || seq > lastTranscriptSeq {
+                        lastTranscriptSeq = seq
+                    }
+                }
+                // 按序回放快照请求期间暂存的实时事件，确保新步骤衔接在权威历史步骤之后。
+                for event in pending {
+                    applyTranscript(event)
+                }
+                flushPendingText()
+                activityCommand = ActivityPreview.command(in: liveBlocks)
+                activityDetail = ActivityPreview.detail(for: liveBlocks)
+                activityBlockID = liveBlocks.last?.id
+                syncLiveSubagentsFromBlocks()
+                ClientLog.shared.record("transcript", "recovered full=\(full) seq=\(lastTranscriptSeq) blocks=\(liveBlocks.count) replayed=\(pending.count)")
             } catch {
+                if full {
+                    let pending = bufferedTranscriptEvents
+                    bufferedTranscriptEvents.removeAll()
+                    isRecoveringTranscript = false
+                    for event in pending { applyTranscript(event) }
+                }
                 ClientLog.shared.record("transcript", "recovery failed: \(readable(error))")
             }
         }
     }
 
-    /// 从 `/api/conversation_transcript_snapshot` 快照中恢复当前未完成回合的转写项与开放请求。
+    /// 从 `/api/conversation_transcript_snapshot` 快照中精确恢复当前未完成回合的全部转写步骤与开放请求。
     private func applyTranscriptSnapshot(_ snapshot: [String: Any]) {
         let turnsRaw = arrayOfDictionaries(snapshot["turns"])
-        let activeTurnId: String? = turnsRaw.last(where: { $0["stop_reason"] == nil || $0["stop_reason"] is NSNull })?["turn_id"] as? String
-        if let activeTurnId, !activeTurnId.isEmpty {
-            let itemsRaw = arrayOfDictionaries(snapshot["items"])
-            for rawItem in itemsRaw {
-                guard let parsed = CodegJSONRead.transcriptItem(rawItem) else { continue }
-                if parsed.turnId == nil || parsed.turnId == activeTurnId {
-                    applyTranscriptItem(parsed)
+        var closedTurnIds = Set<String>()
+        var activeTurnId: String?
+        for turn in turnsRaw {
+            guard let tid = turn["turn_id"] as? String, !tid.isEmpty else { continue }
+            let stopReason = turn["stop_reason"]
+            if stopReason == nil || stopReason is NSNull {
+                activeTurnId = tid
+            } else {
+                closedTurnIds.insert(tid)
+            }
+        }
+
+        let itemsRaw = arrayOfDictionaries(snapshot["items"])
+        let parsedItems = itemsRaw.compactMap { CodegJSONRead.transcriptItem($0) }
+
+        var startIndex: Int?
+        if let activeTurnId {
+            if let firstOfTurn = parsedItems.firstIndex(where: { $0.turnId == activeTurnId }) {
+                var idx = firstOfTurn
+                if idx > 0,
+                   parsedItems[idx - 1].type == "user_message",
+                   parsedItems[idx - 1].userSource != "steer",
+                   parsedItems[idx - 1].turnId == nil || parsedItems[idx - 1].turnId == activeTurnId {
+                    idx -= 1
                 }
+                startIndex = idx
+            }
+        }
+        // 回合尚未写入 turn 摘要但正在运行（或末尾仍有进行中的步骤）时，回退从最后一条非插话用户消息起恢复。
+        if startIndex == nil,
+           isPrompting || parsedItems.contains(where: { $0.status == "in_progress" || $0.status == "pending" }) {
+            if let lastPromptIdx = parsedItems.lastIndex(where: { $0.type == "user_message" && $0.userSource != "steer" }) {
+                let tailHasClosedOnly = parsedItems[lastPromptIdx...].allSatisfy { item in
+                    if let tid = item.turnId, closedTurnIds.contains(tid) { return true }
+                    return false
+                }
+                if !tailHasClosedOnly {
+                    startIndex = lastPromptIdx
+                }
+            }
+        }
+
+        if let startIndex {
+            for item in parsedItems[startIndex...] {
+                if let tid = item.turnId, closedTurnIds.contains(tid) { continue }
+                applyTranscriptItem(item)
             }
             flushPendingText()
         }
+
         let openRequests = arrayOfDictionaries(snapshot["open_requests"])
         for rawReq in openRequests {
             if let parsed = CodegJSONRead.transcriptRequest(rawReq) {
@@ -3264,16 +3463,18 @@ final class ChatSession: ObservableObject {
             hasOpened = false
             lastAppliedSeq = 0
             lastTranscriptSeq = 0
+            isRecoveringTranscript = false
+            bufferedTranscriptEvents.removeAll()
             transcriptItems.removeAll()
             transcriptRequestKinds.removeAll()
             recoverOwner()
         case "lagged", "server_shutdown":
-            recoverTranscript()
+            recoverTranscript(full: isPrompting)
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
         default:
-            recoverTranscript()
+            recoverTranscript(full: isPrompting)
             if socket?.state == .open {
                 attach(sinceSeq: lastAppliedSeq)
             }
@@ -3283,6 +3484,10 @@ final class ChatSession: ObservableObject {
     private func applyTranscript(_ payload: [String: Any]) {
         // 严格过滤非当前连接的转写广播，避免多会话串台并污染 lastTranscriptSeq。
         if let cid = payload["connection_id"] as? String, !cid.isEmpty, cid != connectionIdValue {
+            return
+        }
+        if isRecoveringTranscript {
+            bufferedTranscriptEvents.append(payload)
             return
         }
         if let seq = intValue(payload["seq"]) {
@@ -3704,6 +3909,7 @@ final class ChatSession: ObservableObject {
                 configOptions = options
                 Task { [weak self] in await self?.refreshConfiguredContextCapacity() }
             }
+            reconcileHeldConfigValues(with: options)
         case .availableCommands(let commands):
             if availableCommands != commands { availableCommands = commands }
         case .interactionResult(let result):

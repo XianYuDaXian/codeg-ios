@@ -2158,6 +2158,10 @@ struct ChatContent: View {
                             registerTurnAnchor: { scrollController.registerTurnAnchor($0, view: $1) }
                         ))
                         .scrollDismissesKeyboard(.immediately)
+                        .environment(\.readImageLoader, ReadImageLoader(
+                            client: session.client,
+                            workspaceRoot: session.workspaceRootPath
+                        ))
                         .environment(\.messageActions, MessageInteractionActions(
                             onQuote: { excerpt in
                                 insertQuotedText(excerpt)

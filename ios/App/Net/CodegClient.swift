@@ -525,12 +525,42 @@ final class CodegClient {
         ])
     }
 
-    func setConfigOption(connectionId: String, configId: String, valueId: String) async throws {
-        try await callVoid("acp_set_config_option", args: [
+    /// 设置会话配置项；v0.62 服务端返回 `true` 表示立即生效，`false` 表示回合结束后自动应用。
+    @discardableResult
+    func setConfigOption(connectionId: String, configId: String, valueId: String) async throws -> Bool {
+        let data = try await perform("acp_set_config_option", args: [
             "connectionId": connectionId,
             "configId": configId,
             "valueId": valueId,
         ])
+        if let taken = try? JSONDecoder().decode(Bool.self, from: data) {
+            return taken
+        }
+        return true
+    }
+
+    /// Grok 原生三模式回溯（`execute == false` 为预检预览，`execute == true` 为确认执行）。
+    func acpRewind(
+        connectionId: String,
+        conversationId: Int,
+        turnId: String,
+        mode: String,
+        execute: Bool,
+        expectedFingerprint: String? = nil
+    ) async throws -> GrokRewindResult {
+        var args: [String: Any] = [
+            "connectionId": connectionId,
+            "conversationId": conversationId,
+            "turnId": turnId,
+            "mode": mode,
+            "execute": execute,
+        ]
+        if let expectedFingerprint, !expectedFingerprint.isEmpty {
+            args["expectedFingerprint"] = expectedFingerprint
+        } else {
+            args["expectedFingerprint"] = NSNull()
+        }
+        return try await call("acp_rewind", args: args)
     }
 
     func keysmithSession(

@@ -23,6 +23,9 @@ struct QuestionPresentation {
     private typealias Object = [String: Any]
     private static let names: Set<String> = ["ask_user_question", "askuserquestion", "ask_user", "askuser",
                                               "request_user_input", "requestuserinput", "question", "提问", "询问用户"]
+    private static let answeredReportPrefix = "The user answered your question(s):"
+    private static let reportTail = "\nProceed with your task using these answers now."
+    private static let droidQueuedTail = "\n\nPending queued questions:"
 
     private static func isQuestion(_ name: String) -> Bool {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -127,14 +130,48 @@ struct QuestionPresentation {
             if text.hasPrefix("Wall time:"), let range = text.range(of: "Output:\n") {
                 return resolve(String(text[range.upperBound...]), items: items, depth: depth + 1)
             }
-            if text.hasPrefix("The user did not answer") || text.hasPrefix("The user dismissed") || text.hasPrefix("The user has indicated they have provided enough answers") || text == "(No answer provided)" { return Outcome(declined: true) }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("The user did not answer")
+                || trimmed.hasPrefix("The user dismissed")
+                || trimmed.hasPrefix("The user has indicated they have provided enough answers")
+                || trimmed == "(No answer provided)"
+                || trimmed == "Tool execution cancelled by user"
+                || trimmed == "Tool execution cancelled by user."
+                || trimmed == "Error: Tool execution cancelled by user"
+                || trimmed == "Error: Tool execution cancelled by user." {
+                return Outcome(declined: true)
+            }
+            // v0.62 多行问答答案锚定解析：按原问题文本定位区间，避免多行自由输入被拆断。
+            if let anchored = parseAnchoredReport(text, items: items) {
+                return anchored
+            }
+            if let droid = parseDroidReport(trimmed, items: items) {
+                return droid
+            }
             if text.hasPrefix("User has answered your questions:") || text.hasPrefix("Your questions have been answered:") {
                 var result = Outcome()
                 for (i, item) in items.enumerated() {
-                    guard let key = text.range(of: "\"\(item.spec.question)\"=\"") else { continue }
-                    let rest = text[key.upperBound...]
-                    let end = ["\", \"", "\". You can", "\" notes:", "\" selected preview:"].compactMap { rest.range(of: $0)?.lowerBound }.min() ?? rest.lastIndex(of: "\"") ?? rest.endIndex
-                    result.picks[i] = labels(String(rest[..<end]), spec: item.spec)
+                    let keyToken = "\"\(item.spec.question)\"="
+                    guard let keyRange = text.range(of: keyToken) else { continue }
+                    let afterEq = text[keyRange.upperBound...]
+                    let nextAnchor: String.Index? = items.dropFirst(i + 1).compactMap { next in
+                        guard !next.spec.question.isEmpty else { return nil }
+                        return afterEq.range(of: ", \"\(next.spec.question)\"=")?.lowerBound
+                    }.min()
+                    if afterEq.hasPrefix("\"") {
+                        let rest = afterEq.dropFirst()
+                        let endCandidates = [
+                            "\", \"", "\". You can", "\" notes:", "\" selected preview:"
+                        ].compactMap { rest.range(of: $0)?.lowerBound }
+                        let end = ([nextAnchor].compactMap { $0 } + endCandidates).min()
+                            ?? rest.lastIndex(of: "\"")
+                            ?? rest.endIndex
+                        result.picks[i] = labels(String(rest[..<end]), spec: item.spec)
+                    } else if afterEq.hasPrefix("(no option selected) notes: ") {
+                        let rest = afterEq.dropFirst("(no option selected) notes: ".count)
+                        let end = nextAnchor ?? rest.range(of: ". You can")?.lowerBound ?? rest.endIndex
+                        result.picks[i] = labels(String(rest[..<end]), spec: item.spec)
+                    }
                 }
                 return result.picks.isEmpty ? nil : result
             }
@@ -146,11 +183,61 @@ struct QuestionPresentation {
                 }
             }
             if !result.picks.isEmpty { return result }
-            if items.count == 1, !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("["), text != "null" {
-                return Outcome(picks: [0: labels(text, spec: items[0].spec)])
+            if items.count == 1, !trimmed.isEmpty, !trimmed.hasPrefix("{"), !trimmed.hasPrefix("["), trimmed != "null" {
+                return Outcome(picks: [0: labels(trimmed, spec: items[0].spec)])
             }
         }
         return nil
+    }
+
+    /// 对齐 `src/lib/ask-question.ts` 的 `parseAnchoredReport`，完整保留多行答案文本。
+    private static func parseAnchoredReport(_ body: String, items: [Item]) -> Outcome? {
+        guard let from = body.range(of: answeredReportPrefix)?.lowerBound else { return nil }
+        var found: [(index: Int, start: String.Index, valueStart: String.Index)] = []
+        var cursor = from
+        for (i, item) in items.enumerated() {
+            let header = item.spec.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            let question = item.spec.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entry = "\n\(found.count + 1). [\(header)] \(question)\n   → "
+            guard let range = body.range(of: entry, range: cursor..<body.endIndex) else { continue }
+            cursor = range.upperBound
+            found.append((index: i, start: range.lowerBound, valueStart: range.upperBound))
+        }
+        guard !found.isEmpty else { return nil }
+        let tailStart = body.range(of: reportTail, options: .backwards)?.lowerBound
+        let end = (tailStart != nil && tailStart! >= cursor) ? tailStart! : body.endIndex
+        var result = Outcome()
+        for pos in found.indices {
+            let itemIndex = found[pos].index
+            let upper = pos + 1 < found.count ? found[pos + 1].start : end
+            let value = String(body[found[pos].valueStart..<upper]).trimmingCharacters(in: .whitespacesAndNewlines)
+            result.picks[itemIndex] = labels(value, spec: items[itemIndex].spec)
+        }
+        return result
+    }
+
+    /// 对齐 `src/lib/ask-question.ts` 的 `parseDroidReport`，解析 Factory Droid 多行问答结果。
+    private static func parseDroidReport(_ text: String, items: [Item]) -> Outcome? {
+        var found: [(index: Int, start: String.Index, valueStart: String.Index)] = []
+        var cursor = text.startIndex
+        for (i, item) in items.enumerated() {
+            let asked = "\(i + 1). [question] \(item.spec.question.trimmingCharacters(in: .whitespacesAndNewlines))\n[answer] "
+            let entry = i == 0 ? asked : "\n\n\(asked)"
+            guard let range = text.range(of: entry, range: cursor..<text.endIndex) else { return nil }
+            if i == 0 && range.lowerBound != text.startIndex { return nil }
+            cursor = range.upperBound
+            found.append((index: i, start: range.lowerBound, valueStart: range.upperBound))
+        }
+        guard !found.isEmpty else { return nil }
+        let end = text.range(of: droidQueuedTail, range: cursor..<text.endIndex)?.lowerBound ?? text.endIndex
+        var result = Outcome()
+        for pos in found.indices {
+            let itemIndex = found[pos].index
+            let upper = pos + 1 < found.count ? found[pos + 1].start : end
+            let value = String(text[found[pos].valueStart..<upper]).trimmingCharacters(in: .whitespacesAndNewlines)
+            result.picks[itemIndex] = labels(value, spec: items[itemIndex].spec)
+        }
+        return result
     }
 
     private static func labels(_ value: Any, spec: QuestionSpec) -> [String] {

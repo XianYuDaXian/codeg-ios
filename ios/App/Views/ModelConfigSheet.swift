@@ -452,11 +452,22 @@ private struct ModelConfigSheetBody: View {
 
     @ViewBuilder
     private func configOptionSection(_ option: SessionConfigOptionInfo) -> some View {
+        let isHeld = !isConfiguringNextAgent && liveSession?.heldConfigValues[option.id] != nil
         VStack(alignment: .leading, spacing: 8) {
-            Text(localizedOptionTitle(option))
-                .font(CodegTheme.caption.weight(.semibold))
-                .foregroundStyle(palette.textSecondary)
-                .padding(.leading, 4)
+            HStack(spacing: 6) {
+                Text(localizedOptionTitle(option))
+                    .font(CodegTheme.caption.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                if isHeld {
+                    Text("下轮生效")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.warning.opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.leading, 4)
 
             switch option.kind {
             case .select(let info):
@@ -697,10 +708,15 @@ private struct ModelConfigSheetBody: View {
             }
             return fallback
         }
-        if let live = liveSession, let liveOpt = live.configOptions.first(where: { $0.id == option.id }) {
-            switch liveOpt.kind {
-            case .select(let s): return s.currentValue
-            case .boolean(let b): return b.currentValue ? "true" : "false"
+        if let live = liveSession {
+            if let held = live.heldConfigValues[option.id], !held.isEmpty {
+                return held
+            }
+            if let liveOpt = live.configOptions.first(where: { $0.id == option.id }) {
+                switch liveOpt.kind {
+                case .select(let s): return s.currentValue
+                case .boolean(let b): return b.currentValue ? "true" : "false"
+                }
             }
         }
         return model.draftConfigValues[option.id] ?? fallback

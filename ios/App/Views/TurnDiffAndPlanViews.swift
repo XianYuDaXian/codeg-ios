@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Unified File Diff Model & Parser (Matches Web `ReplyArtifacts` & Tool Diff Rows)
 
@@ -747,6 +748,8 @@ struct ToolStepDescriptor: Equatable {
     let diff: ToolFileDiff?
     let extraLinesBadge: String?
     let isMonospaceTarget: Bool
+    /// 当读取步骤指向本地图片文件时保留原始路径，用于内联渲染图片预览。
+    let readImagePath: String?
 
     init(
         kind: ToolStepKind,
@@ -757,7 +760,8 @@ struct ToolStepDescriptor: Equatable {
         metricText: String?,
         diff: ToolFileDiff?,
         extraLinesBadge: String?,
-        isMonospaceTarget: Bool
+        isMonospaceTarget: Bool,
+        readImagePath: String? = nil
     ) {
         self.kind = kind
         self.verb = verb
@@ -768,6 +772,7 @@ struct ToolStepDescriptor: Equatable {
         self.diff = diff
         self.extraLinesBadge = extraLinesBadge
         self.isMonospaceTarget = isMonospaceTarget
+        self.readImagePath = readImagePath
     }
 
     var compactSummary: String {
@@ -820,9 +825,10 @@ enum ToolStepClassifier {
 
         case .read:
             let fullPath = extractPath(from: dict, fallbackTitle: rawName)
-            let path = shortPath(fullPath)
-            let range = extractLineRange(from: dict)
-            let linesCount = extractReadLineCount(from: tool.output, dict: dict)
+            let isImage = Self.imageMimeType(for: fullPath) != nil
+            let path = isImage ? Self.imageFileName(for: fullPath) : shortPath(fullPath)
+            let range = isImage ? nil : extractLineRange(from: dict)
+            let linesCount = isImage ? nil : extractReadLineCount(from: tool.output, dict: dict)
             return ToolStepDescriptor(
                 kind: .read,
                 verb: "读取",
@@ -831,7 +837,8 @@ enum ToolStepClassifier {
                 metricText: linesCount.map { "\($0) 行" },
                 diff: nil,
                 extraLinesBadge: nil,
-                isMonospaceTarget: true
+                isMonospaceTarget: true,
+                readImagePath: isImage ? fullPath : nil
             )
 
         case .command:
@@ -1013,7 +1020,10 @@ enum ToolStepClassifier {
         }
 
         // Exact & suffix tool names
-        if lowerName == "read_file" || lowerName == "read" || lowerName == "read_text_file" || lowerName == "view_file" || lowerName == "view" {
+        if lowerName == "read_file" || lowerName == "read" || lowerName == "read_text_file"
+            || lowerName == "view_file" || lowerName == "view"
+            || lowerName == "view_image" || lowerName == "read_image"
+            || lowerName == "inspect_image" || lowerName == "show_image" || lowerName == "open_image" {
             return .read
         }
         if lowerName == "run_command" || lowerName == "bash" || lowerName == "exec_command" || lowerName == "execute_command"
@@ -1061,7 +1071,7 @@ enum ToolStepClassifier {
             if hasNonEmpty(dict, keys: ["glob"]) {
                 return .glob
             }
-            if hasNonEmpty(dict, keys: ["Path", "path", "file_path", "filePath", "TargetFile"]) {
+            if hasNonEmpty(dict, keys: ["Path", "path", "file_path", "filePath", "TargetFile", "image_path", "imagePath", "local_path"]) {
                 if hasNonEmpty(dict, keys: ["Content", "CodeContent", "content"]) { return .write }
                 if lowerKind == "edit" { return .edit }
                 return .read
@@ -1141,18 +1151,73 @@ enum ToolStepClassifier {
         return false
     }
 
+    private static let imageMimeByExtension: [String: String] = [
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "gif": "image/gif",
+        "svg": "image/svg+xml",
+        "avif": "image/avif",
+        "bmp": "image/bmp",
+        "ico": "image/x-icon",
+        "heic": "image/heic",
+        "heif": "image/heif",
+    ]
+
+    /// 按文件后缀识别本地图片 MIME 类型，非图片返回 nil。
+    static func imageMimeType(for rawPath: String) -> String? {
+        let cleaned = normalizeFilePath(rawPath)
+        guard !cleaned.isEmpty else { return nil }
+        let noQuery = cleaned.split(separator: "?", maxSplits: 1).first.map(String.init) ?? cleaned
+        let ext = (noQuery as NSString).pathExtension.lowercased()
+        return imageMimeByExtension[ext]
+    }
+
+    /// 提取用于卡片标题展示的文件名。
+    static func imageFileName(for rawPath: String) -> String {
+        let normalized = normalizeFilePath(rawPath).replacingOccurrences(of: "\\", with: "/")
+        let last = normalized.split(separator: "/").last.map(String.init) ?? normalized
+        return last.isEmpty ? shortPath(rawPath) : last
+    }
+
+    /// 清理路径中的引号与 `file://` 协议前缀，保留原始分隔符语义供服务端读取。
+    static func normalizeFilePath(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "'\"`"))
+        if text.lowercased().hasPrefix("file://") {
+            if let url = URL(string: text), url.isFileURL {
+                text = url.path
+            } else {
+                text = String(text.dropFirst(7))
+            }
+            // Windows file:///C:/... 规范为 C:/...
+            if text.hasPrefix("/"), text.count > 2 {
+                let idx = text.index(text.startIndex, offsetBy: 2)
+                if text[idx] == ":" {
+                    text = String(text.dropFirst())
+                }
+            }
+        }
+        return text
+    }
+
     private static func extractPath(from dict: [String: Any]?, fallbackTitle: String) -> String {
-        if let p = firstString(dict, keys: ["Path", "path", "file_path", "filePath", "TargetFile", "target_file", "notebook_path", "file", "filepath"]) {
-            return p
+        if let p = firstString(dict, keys: [
+            "Path", "path", "file_path", "filePath", "TargetFile", "target_file",
+            "image_path", "imagePath", "local_path", "localPath", "file_uri", "uri",
+            "notebook_path", "file", "filepath",
+        ]) {
+            return normalizeFilePath(p)
         }
         var t = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["File /", "File \\", "Read file ", "Read ", "Edit ", "Write "] {
+        for prefix in ["File /", "File \\", "Read file ", "Read ", "View image ", "View ", "Edit ", "Write "] {
             if t.hasPrefix(prefix) {
                 t = String(t.dropFirst(prefix.count))
                 break
             }
         }
-        return t.trimmingCharacters(in: CharacterSet(charactersIn: "'\"`"))
+        return normalizeFilePath(t)
     }
 
     private static func extractCommandDescription(from dict: [String: Any]?) -> String? {
@@ -1375,6 +1440,7 @@ struct ActivityToolRow: View, Equatable {
 
     private var hasExpandableBody: Bool {
         if let diff = descriptor.diff, !diff.lines.isEmpty { return true }
+        if descriptor.readImagePath != nil { return true }
         if let i = tool.input, !i.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if let o = tool.output, !o.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return false
@@ -1529,6 +1595,14 @@ struct ActivityToolRow: View, Equatable {
                 .frame(maxHeight: 280)
                 .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 0.5))
+        } else if let imagePath = desc.readImagePath,
+                  let mime = ToolStepClassifier.imageMimeType(for: imagePath) {
+            ReadImageStepPreview(
+                path: imagePath,
+                mime: mime,
+                rawInput: tool.input,
+                rawOutput: tool.output
+            )
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1659,6 +1733,263 @@ struct ActivityToolGroupRow: View, Equatable {
                 .padding(.top, 2)
                 .padding(.bottom, 4)
             }
+        }
+    }
+}
+
+// MARK: - Inline Image Preview for Read/View Image Tool Steps (Matches Web `ReadImagePreview`)
+
+/// 工具步骤中读取本地图片时使用的加载上下文（连接客户端 + 工作区根目录）。
+struct ReadImageLoader {
+    let client: CodegClient
+    let workspaceRoot: String?
+}
+
+extension EnvironmentValues {
+    @Entry var readImageLoader: ReadImageLoader? = nil
+}
+
+/// 内存级图片缓存，避免步骤折叠展开或列表复用时重复从服务端下载图片。
+private final class ReadImageFileCache {
+    final class Entry: NSObject {
+        let data: Data
+        let image: UIImage
+        init(data: Data, image: UIImage) {
+            self.data = data
+            self.image = image
+        }
+    }
+
+    static let shared = ReadImageFileCache()
+    private let cache: NSCache<NSString, Entry> = {
+        let c = NSCache<NSString, Entry>()
+        c.countLimit = 48
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+
+    func entry(for key: String) -> Entry? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(data: Data, image: UIImage, for key: String) {
+        let entry = Entry(data: data, image: image)
+        cache.setObject(entry, forKey: key as NSString, cost: data.count)
+    }
+}
+
+/// 对齐网页端 `ReadImagePreview`：在模型读取图片的工具步骤中内联渲染图片卡片，支持点击进入全屏缩放画廊。
+struct ReadImageStepPreview: View {
+    @Environment(\.codegPalette) private var palette
+    @Environment(\.readImageLoader) private var loader
+
+    let path: String
+    let mime: String
+    let rawInput: String?
+    let rawOutput: String?
+
+    @State private var imageData: Data?
+    @State private var image: UIImage?
+    @State private var loading = false
+    @State private var errorMessage: String?
+    @State private var showRawPayload = false
+
+    private var fileName: String {
+        ToolStepClassifier.imageFileName(for: path)
+    }
+
+    private var cacheKey: String {
+        "\(loader?.workspaceRoot ?? "")|\(path)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(fileName)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if hasRawDetails {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            showRawPayload.toggle()
+                        }
+                    } label: {
+                        Text(showRawPayload ? "隐藏参数" : "原始参数")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(palette.surface.opacity(0.6))
+
+            Divider().overlay(palette.border.opacity(0.7))
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let image, let imageData {
+                    let piece = ImagePieceData(
+                        id: "read-image-\(path)",
+                        data: nil,
+                        rawData: imageData,
+                        mimeType: mime,
+                        uri: path
+                    )
+                    GalleryButton(items: [piece], fittedSize: image.size) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 280)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(palette.borderStrong.opacity(0.6), lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                } else if loading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载图片…")
+                            .font(CodegTheme.caption)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+                } else if let errorMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.destructive)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(errorMessage)
+                                .font(CodegTheme.caption)
+                                .foregroundStyle(palette.textSecondary)
+                            Text(path)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.textTertiary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                } else {
+                    Text(path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(palette.textSecondary)
+                        .textSelection(.enabled)
+                }
+
+                if showRawPayload {
+                    Divider().overlay(palette.border.opacity(0.5))
+                    if let rawInput, !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("输入")
+                            .font(CodegTheme.micro.weight(.semibold))
+                            .foregroundStyle(palette.textTertiary)
+                        BoundedToolText(source: rawInput)
+                            .font(CodegTheme.code)
+                            .foregroundStyle(palette.textSecondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let rawOutput, !rawOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("输出")
+                            .font(CodegTheme.micro.weight(.semibold))
+                            .foregroundStyle(palette.textTertiary)
+                        BoundedToolText(source: rawOutput)
+                            .font(CodegTheme.code)
+                            .foregroundStyle(palette.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .background(palette.codeBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.6)
+        )
+        .task(id: cacheKey) {
+            await loadImage()
+        }
+    }
+
+    private var hasRawDetails: Bool {
+        if let rawInput, !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let rawOutput, !rawOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return false
+    }
+
+    private static func isHomeRelative(_ value: String) -> Bool {
+        value == "~" || value.hasPrefix("~/") || value.hasPrefix("~\\")
+    }
+
+    private static func isAbsolute(_ value: String) -> Bool {
+        if value.hasPrefix("/") || value.hasPrefix("\\\\") { return true }
+        guard value.count >= 3 else { return false }
+        let chars = Array(value.prefix(3))
+        return chars[0].isLetter && chars[1] == ":" && (chars[2] == "\\" || chars[2] == "/")
+    }
+
+    @MainActor
+    private func loadImage() async {
+        let key = cacheKey
+        if let cached = ReadImageFileCache.shared.entry(for: key) {
+            imageData = cached.data
+            image = cached.image
+            errorMessage = nil
+            loading = false
+            return
+        }
+        guard let loader else {
+            errorMessage = "当前视图不支持加载远程图片"
+            return
+        }
+        loading = true
+        errorMessage = nil
+        defer { loading = false }
+
+        do {
+            let maxBytes = 12 * 1024 * 1024
+            let b64: String
+            if Self.isHomeRelative(path) {
+                let home = try await loader.client.getHomeDirectory()
+                let suffix = String(path.dropFirst(1))
+                let trimmedHome = home.hasSuffix("/") || home.hasSuffix("\\") ? String(home.dropLast()) : home
+                let resolved = trimmedHome + suffix
+                b64 = try await loader.client.readFileBase64(path: resolved, maxBytes: maxBytes)
+            } else if Self.isAbsolute(path) {
+                b64 = try await loader.client.readFileBase64(path: path, maxBytes: maxBytes)
+            } else if let root = loader.workspaceRoot, !root.isEmpty {
+                b64 = try await loader.client.readWorkspaceFileBase64(rootPath: root, path: path, maxBytes: maxBytes)
+            } else {
+                errorMessage = "缺少工作区路径，无法读取相对图片路径"
+                return
+            }
+            guard !Task.isCancelled else { return }
+            guard let decoded = Data(base64Encoded: b64) else {
+                errorMessage = "图片数据解码失败"
+                return
+            }
+            guard let uiImage = UIImage(data: decoded) else {
+                errorMessage = mime == "image/svg+xml" ? "SVG 矢量图暂不支持直接渲染预览" : "图片格式不受支持或文件已损坏"
+                return
+            }
+            ReadImageFileCache.shared.store(data: decoded, image: uiImage, for: key)
+            imageData = decoded
+            image = uiImage
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMessage = "图片加载失败：\(error.localizedDescription)"
         }
     }
 }

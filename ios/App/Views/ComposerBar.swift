@@ -1056,6 +1056,7 @@ struct ComposerBar: View {
 
     private func selectedConfigValue(_ option: SessionConfigOptionInfo) -> String {
         if session.isDraft, let value = model.draftConfigValues[option.id] { return value }
+        if let held = session.heldConfigValues[option.id], !held.isEmpty { return held }
         if case .select(let info) = option.kind { return info.currentValue }
         return ""
     }

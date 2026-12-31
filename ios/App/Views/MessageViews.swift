@@ -247,6 +247,202 @@ struct SegmentSwitchBannerInfo: Equatable {
     let modelLabel: String?
 }
 
+/// 解析 v0.62 `<codeg-handoff ... version="...">...</codeg-handoff>` 交接包（对齐 `src/lib/handoff-text.ts`）。
+struct HandoffBundle: Equatable {
+    let owner: String?
+    let notes: String?
+    let task: String?
+
+    var summaryText: String {
+        [owner, task, notes]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+    }
+}
+
+enum HandoffBundleParser {
+    private static let openRegex = try? NSRegularExpression(
+        pattern: #"^\s*<codeg-handoff [a-z]+="[^"\n]*" version="\d+">\n"#
+    )
+    private static let closeTag = "</codeg-handoff>"
+    private static let headingRegex = try? NSRegularExpression(
+        pattern: #"(?m)^## (.+)\n(?=(?:- )?\[handoff v\d+ · )"#
+    )
+
+    private enum SectionKind {
+        case owner, context, notes, contract, external
+    }
+
+    private static let sectionMap: [String: SectionKind] = [
+        "Owner's words": .owner,
+        "Context (assistant replies, not requirements)": .context,
+        "Notes (understanding or suggestions)": .notes,
+        "Task contract (codeg)": .contract,
+        "External data": .external,
+    ]
+
+    private static let labelRegexes: [SectionKind: NSRegularExpression] = {
+        let patterns: [SectionKind: String] = [
+            .owner: #"(?m)^\[handoff v\d+ · .+ · owner · .+\](?: \(primary\))?$"#,
+            .context: #"(?m)^\[handoff v\d+ · .+$"#,
+            .notes: #"(?m)^- \[handoff v\d+ · [^\]\n]+\] from .+?: "#,
+            .contract: #"(?m)^\[handoff v\d+ · .+\]$"#,
+            .external: #"(?m)^\[handoff v\d+ · .+\]$"#,
+        ]
+        var result: [SectionKind: NSRegularExpression] = [:]
+        for (k, p) in patterns {
+            if let r = try? NSRegularExpression(pattern: p) { result[k] = r }
+        }
+        return result
+    }()
+
+    static func isHandoffText(_ text: String) -> Bool {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        guard normalized.contains(closeTag), let openRegex else { return false }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        return openRegex.firstMatch(in: normalized, options: [], range: range) != nil
+    }
+
+    static func parse(_ raw: String) -> HandoffBundle? {
+        let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        guard isHandoffText(text),
+              let closeRange = text.range(of: closeTag, options: .backwards),
+              let headingRegex else {
+            return nil
+        }
+        let bundle = String(text[..<closeRange.lowerBound])
+        let nsBundle = bundle as NSString
+        let fullRange = NSRange(location: 0, length: nsBundle.length)
+        let matches = headingRegex.matches(in: bundle, options: [], range: fullRange)
+
+        struct HeadingHit {
+            let kind: SectionKind
+            let start: Int
+            let bodyStart: Int
+        }
+        var hits: [HeadingHit] = []
+        for m in matches {
+            guard m.numberOfRanges >= 2 else { continue }
+            let title = nsBundle.substring(with: m.range(at: 1))
+            guard let kind = sectionMap[title] else { continue }
+            hits.append(HeadingHit(
+                kind: kind,
+                start: m.range.location,
+                bodyStart: m.range.location + m.range.length
+            ))
+        }
+
+        func words(for target: SectionKind) -> String? {
+            guard let labelRegex = labelRegexes[target] else { return nil }
+            var found: [String] = []
+            for (i, hit) in hits.enumerated() where hit.kind == target {
+                let end = i + 1 < hits.count ? hits[i + 1].start : nsBundle.length
+                guard end > hit.bodyStart else { continue }
+                let body = nsBundle.substring(with: NSRange(location: hit.bodyStart, length: end - hit.bodyStart))
+                let nsBody = body as NSString
+                let labelMatches = labelRegex.matches(in: body, options: [], range: NSRange(location: 0, length: nsBody.length))
+                var cursor = 0
+                for lm in labelMatches {
+                    if lm.range.location > cursor {
+                        let piece = nsBody.substring(with: NSRange(location: cursor, length: lm.range.location - cursor))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !piece.isEmpty { found.append(piece) }
+                    }
+                    cursor = lm.range.location + lm.range.length
+                }
+                if cursor < nsBody.length {
+                    let tail = nsBody.substring(with: NSRange(location: cursor, length: nsBody.length - cursor))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !tail.isEmpty { found.append(tail) }
+                }
+            }
+            return found.isEmpty ? nil : found.joined(separator: "\n\n")
+        }
+
+        let owner = words(for: .owner)
+        let notes = words(for: .notes)
+        let task = owner != nil ? nil : (words(for: .contract) ?? words(for: .external))
+        guard owner != nil || notes != nil || task != nil else { return nil }
+        return HandoffBundle(owner: owner, notes: notes, task: task)
+    }
+}
+
+/// 展示 `<codeg-handoff>` 交接包的折叠卡片（对齐网页端 `HandoffTextCard`）。
+struct HandoffTextCardView: View {
+    @Environment(\.codegPalette) private var palette
+    let bundle: HandoffBundle
+    let rawText: String
+    @State private var showFull = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("工作交接")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.text)
+                }
+                Spacer()
+                Button {
+                    showFull.toggle()
+                } label: {
+                    Text(showFull ? "收起全文" : "查看全文")
+                        .font(CodegTheme.caption.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showFull {
+                Text(rawText)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(palette.text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if let task = bundle.task, !task.isEmpty {
+                    Text(task)
+                        .font(.system(size: 14))
+                        .foregroundStyle(palette.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let owner = bundle.owner, !owner.isEmpty {
+                    labeledRow(title: "用户原话", content: owner)
+                }
+                if let notes = bundle.notes, !notes.isEmpty {
+                    labeledRow(title: "备注", content: notes)
+                }
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 340, alignment: .leading)
+        .background(palette.userBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.6)
+        )
+    }
+
+    private func labeledRow(title: String, content: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(CodegTheme.micro.weight(.semibold))
+                .foregroundStyle(palette.textTertiary)
+            Text(content)
+                .font(.system(size: 14))
+                .foregroundStyle(palette.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 2)
+    }
+}
+
 enum UserMessageSanitizer {
     private static let interjectionPrefix = "The user sent a message while you were working:\n<user_query>\n"
     private static let interjectionSuffix = "\n</user_query>\nIf the user is asking for a response, address the user first. After replying, complete any unfinished tasks from previous turns."
@@ -321,6 +517,11 @@ enum UserMessageSanitizer {
 
         if working.isEmpty {
             return ("", handoffMeta)
+        }
+
+        // v0.62 `<codeg-handoff>` 交接包提取可读摘要（供消息导航与预览展示）。
+        if let bundle = HandoffBundleParser.parse(working) {
+            return (bundle.summaryText, handoffMeta)
         }
 
         // 无 XML 包装标签时走快速路径。
@@ -531,17 +732,25 @@ struct TurnView: View {
         }
 
         if pieces.isEmpty, let fallback = joinedText, !fallback.isEmpty {
-            let resolved = UserMessageSanitizer.cleanWithSpans(fallback, spans: turn.keysmithSpans?.first)
-            if !resolved.text.isEmpty {
-                UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+            if let bundle = HandoffBundleParser.parse(fallback) {
+                HandoffTextCardView(bundle: bundle, rawText: fallback)
+            } else {
+                let resolved = UserMessageSanitizer.cleanWithSpans(fallback, spans: turn.keysmithSpans?.first)
+                if !resolved.text.isEmpty {
+                    UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+                }
             }
         }
         ForEach(pieces) { piece in
             switch piece.body {
             case .text(let text):
-                let resolved = UserMessageSanitizer.cleanWithSpans(text, spans: textSpanMap[piece.id])
-                if !resolved.text.isEmpty {
-                    UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+                if let bundle = HandoffBundleParser.parse(text) {
+                    HandoffTextCardView(bundle: bundle, rawText: text)
+                } else {
+                    let resolved = UserMessageSanitizer.cleanWithSpans(text, spans: textSpanMap[piece.id])
+                    if !resolved.text.isEmpty {
+                        UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+                    }
                 }
             case .image(let data, let mime, let uri):
                 BlockImage(data: data, mimeType: mime, uri: uri)
@@ -1107,8 +1316,8 @@ struct TurnView: View {
         return segments.isEmpty ? [TurnStepSegment(steps: [], finalOutputs: [])] : segments
     }
 
-    nonisolated static func splitTurnPieces(_ pieces: [TurnPiece]) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
-        // Find the last non-step anchor (trailing text/image/error after the last thinking/tool/plan)
+    nonisolated static func splitTurnPieces(_ pieces: [TurnPiece], isLive: Bool = false) -> (steps: [TurnPiece], finalOutputs: [TurnPiece]) {
+        // 定位最后一个步骤块（思考、工具、计划、说明、问答）。
         var lastStepIdx = -1
         for (idx, piece) in pieces.enumerated() {
             switch piece.body {
@@ -1120,6 +1329,19 @@ struct TurnView: View {
         }
         guard lastStepIdx >= 0 else {
             return ([], pieces)
+        }
+        // 回合进行中且已产生步骤时，将尾部中间文字保留在步骤折叠组内，避免先当正文输出再收起造成页面跳变。
+        if isLive {
+            var steps: [TurnPiece] = []
+            var finalOutputs: [TurnPiece] = []
+            for (idx, piece) in pieces.enumerated() {
+                if idx > lastStepIdx, case .question = piece.body {
+                    finalOutputs.append(piece)
+                } else {
+                    steps.append(piece)
+                }
+            }
+            return (steps, finalOutputs)
         }
         return (Array(pieces.prefix(lastStepIdx + 1)), Array(pieces.dropFirst(lastStepIdx + 1)))
     }
@@ -1604,7 +1826,7 @@ private struct LiveAssistantSegment: View, Equatable {
 
     var body: some View {
         let pieces = groupedLiveItems
-        let split = TurnView.splitTurnPieces(pieces)
+        let split = TurnView.splitTurnPieces(pieces, isLive: isPrompting)
         return VStack(alignment: .leading, spacing: 10) {
             if !split.steps.isEmpty {
                 TurnStepsCollapseGroup(
@@ -2609,7 +2831,7 @@ extension View {
     }
 }
 
-private struct GalleryButton<Label: View>: View {
+struct GalleryButton<Label: View>: View {
     @Environment(\.messageActions) private var actions
     let items: [ImagePieceData]
     var fittedSize: CGSize?
