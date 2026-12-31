@@ -32,7 +32,31 @@ struct NavTurnItem: Identifiable, Sendable {
 
     static func build(earlier: [MessageTurn], loaded: [MessageTurn], live: [LiveNavMessage],
                       inFlight: String?) -> [NavTurnItem] {
-        let loadedIDs = Set(loaded.map(\.id))
+        // 当大纲覆盖全会话（包括当前窗口之后）时，按大纲原始时间顺序合入已加载完整消息，
+        // 避免分窗回看历史时窗口内消息错位排到列表末尾。
+        let orderedTurns: [MessageTurn]
+        if earlier.isEmpty {
+            orderedTurns = loaded
+        } else {
+            var loadedById: [String: MessageTurn] = [:]
+            loadedById.reserveCapacity(loaded.count)
+            for turn in loaded { loadedById[turn.id] = turn }
+            var merged: [MessageTurn] = []
+            merged.reserveCapacity(max(earlier.count, loaded.count))
+            var used = Set<String>()
+            for turn in earlier {
+                if let full = loadedById[turn.id] {
+                    merged.append(full)
+                    used.insert(full.id)
+                } else {
+                    merged.append(turn)
+                }
+            }
+            for turn in loaded where !used.contains(turn.id) {
+                merged.append(turn)
+            }
+            orderedTurns = merged
+        }
         var seen = Set<String>()
         var result: [NavTurnItem] = []
         func append(_ id: String, text: String, hasImage: Bool) {
@@ -42,7 +66,7 @@ struct NavTurnItem: Identifiable, Sendable {
             result.append(.init(id: id, index: result.count + 1, preview: preview, hasImage: hasImage))
         }
         var persisted = Set<String>()
-        for turn in earlier.filter({ !loadedIDs.contains($0.id) }) + loaded where turn.role == "user" {
+        for turn in orderedTurns where turn.role == "user" {
             var text: [String] = []
             var image = false
             for block in turn.blocks {

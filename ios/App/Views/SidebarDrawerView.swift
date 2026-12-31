@@ -1111,8 +1111,37 @@ struct SidebarDrawerView: View {
         }
     }
 
+    /// 估算字符显示宽度，中文及全角字符按 2 计、ASCII 按 1 计。
+    private static func displayWidthUnits(_ ch: Character) -> Int {
+        guard let scalar = ch.unicodeScalars.first else { return 1 }
+        return scalar.value > 0xFF ? 2 : 1
+    }
+
+    /// 限制首个命中标记 `\u{0002}` 前的前导上下文宽度，确保两行摘录内始终能看到高亮关键词。
+    private static func trimMarkedExcerpt(_ raw: String, maxLeadUnits: Int = 34) -> String {
+        let markOpen: Character = "\u{0002}"
+        guard let openIdx = raw.firstIndex(of: markOpen) else { return raw }
+        let lead = raw[..<openIdx]
+        var kept: [Character] = []
+        var units = 0
+        for ch in lead.reversed() {
+            let w = displayWidthUnits(ch)
+            if units + w > maxLeadUnits {
+                break
+            }
+            units += w
+            kept.append(ch)
+        }
+        if kept.count == lead.count {
+            return raw
+        }
+        let trimmedLead = String(kept.reversed()).trimmingCharacters(in: .whitespaces)
+        return "…" + trimmedLead + String(raw[openIdx...])
+    }
+
     /// 渲染 v0.61 全文搜索摘录中的 `\u{2}...\u{3}` 命中高亮片段。
     private func highlightedExcerpt(_ raw: String, role: String) -> AttributedString {
+        let visibleRaw = Self.trimMarkedExcerpt(raw)
         var result = AttributedString()
         let prefix: String
         switch role {
@@ -1145,7 +1174,7 @@ struct SidebarDrawerView: View {
             result.append(seg)
             buffer.removeAll(keepingCapacity: true)
         }
-        for ch in raw {
+        for ch in visibleRaw {
             if ch == markOpen {
                 flush()
                 highlighted = true
@@ -1230,7 +1259,7 @@ struct SidebarDrawerView: View {
                     let timeLabel = compactRelativeTime(hit.best?.at ?? conv.updatedAt ?? conv.createdAt)
                     Button {
                         if let best = hit.best {
-                            model.queueSearchLocate(conversationId: conv.id, matchId: best.matchId)
+                            model.queueSearchLocate(conversationId: conv.id, matchId: best.matchId, query: query)
                         }
                         onSelectConversation(conv)
                     } label: {

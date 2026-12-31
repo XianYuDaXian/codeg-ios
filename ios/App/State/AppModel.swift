@@ -301,6 +301,7 @@ final class AppModel: ObservableObject {
     struct PendingSearchLocate: Equatable {
         let conversationId: Int
         let matchId: Int64
+        let query: String?
         let nonce: UUID
     }
 
@@ -2089,21 +2090,22 @@ final class AppModel: ObservableObject {
     }
 
     /// 预约在打开指定会话后跳转到全文搜索命中的消息位置。
-    func queueSearchLocate(conversationId: Int, matchId: Int64) {
+    func queueSearchLocate(conversationId: Int, matchId: Int64, query: String? = nil) {
         pendingSearchLocate = PendingSearchLocate(
             conversationId: conversationId,
             matchId: matchId,
+            query: query,
             nonce: UUID()
         )
     }
 
     /// 取出并消费指定会话的待定位搜索命中 ID。
-    func consumeSearchLocate(for conversationId: Int) -> Int64? {
+    func consumeSearchLocate(for conversationId: Int) -> PendingSearchLocate? {
         guard let pending = pendingSearchLocate, pending.conversationId == conversationId else {
             return nil
         }
         pendingSearchLocate = nil
-        return pending.matchId
+        return pending
     }
 
     func setVisibleConversationId(_ id: Int?) {

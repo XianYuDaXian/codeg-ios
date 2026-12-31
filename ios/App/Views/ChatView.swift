@@ -24,6 +24,7 @@ struct ChatView: View {
     @State private var showFolderPicker = false
     @State private var showAsyncTaskSheet = false
     @State private var scrollTargetTurnId: String? = nil
+    @State private var scrollTargetHighlightQuery: String? = nil
 
     // Isolated controller (NOT @ObservedObject on ChatView) so aux panel transitions never re-render ChatView
     @State private var auxController = AuxPanelController()
@@ -40,10 +41,11 @@ struct ChatView: View {
             AuxiliaryPanelOverlay(
                 controller: auxController,
                 session: session,
-                onJumpToTurn: { turnId in
+                onJumpToTurn: { turnId, query in
                     guard let current = session else { return }
                     Task {
                         if await current.resolveNavTarget(turnId), session === current {
+                            scrollTargetHighlightQuery = query
                             scrollTargetTurnId = turnId
                         }
                     }
@@ -213,6 +215,7 @@ struct ChatView: View {
                 onOpenPersonalAgent: onOpenPersonalAgent,
                 onOpenConversation: onOpenConversation,
                 scrollTargetTurnId: $scrollTargetTurnId,
+                scrollTargetHighlightQuery: $scrollTargetHighlightQuery,
                 isOverview: overviewItem != nil
             )
             .modifier(GrokChildHost(session: session))
@@ -473,6 +476,14 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
     private var displayLink: CADisplayLink?
     private var smoothScrollState: SmoothScrollState?
     private var collapseTurnFallbackGeneration: UInt64?
+    /// 向上滑近顶部边缘时的流式分页回调（仅用户主动滚动触发）。
+    var onReachTopEdge: (() -> Void)?
+    /// 向下滑近底部边缘时的流式分页回调（仅历史回看窗口且用户主动滚动触发）。
+    var onReachBottomEdge: (() -> Void)?
+    private var lastTopEdgeTrigger: TimeInterval = 0
+    private var lastBottomEdgeTrigger: TimeInterval = 0
+    private var topEdgeArmed = true
+    private var bottomEdgeArmed = true
     /// Test hook to simulate UIKit tracking/dragging/decelerating flags deterministically.
     var interactionStateProvider: ((UIScrollView) -> (tracking: Bool, dragging: Bool, decelerating: Bool))?
 
@@ -569,6 +580,10 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
         anchors.removeAll()
         capsuleViews.removeAll()
         turnAnchorViews.removeAll()
+        topEdgeArmed = true
+        bottomEdgeArmed = true
+        lastTopEdgeTrigger = 0
+        lastBottomEdgeTrigger = 0
         if let sv = scrollView {
             lastObservedOffsetY = sv.contentOffset.y
             lastObservedDistanceFromBottom = distanceFromBottom(sv)
@@ -928,6 +943,42 @@ final class ChatScrollController: NSObject, ObservableObject, UIGestureRecognize
             }
         }
         recomputeNearBottom(sv)
+        checkPaginationEdges(sv, currentY: currentY, currentDist: currentDist)
+    }
+
+    /// 供外部分页加载完成后重新解锁边缘触发，允许用户在顶/底部继续连续拉取。
+    func rearmTopEdge() {
+        topEdgeArmed = true
+    }
+
+    func rearmBottomEdge() {
+        bottomEdgeArmed = true
+    }
+
+    /// 检测用户主动滚动是否接近顶部或底部边缘，触发无按钮流式分页。
+    private func checkPaginationEdges(_ sv: UIScrollView, currentY: CGFloat, currentDist: CGFloat) {
+        guard activeWriter == .userDrag || activeWriter == .userInertia,
+              sv.bounds.height > 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let distanceFromTop = currentY - minOffset(sv)
+        if distanceFromTop > 260 {
+            topEdgeArmed = true
+        } else if distanceFromTop <= 160, topEdgeArmed, now - lastTopEdgeTrigger >= 0.35 {
+            topEdgeArmed = false
+            lastTopEdgeTrigger = now
+            DispatchQueue.main.async { [weak self] in
+                self?.onReachTopEdge?()
+            }
+        }
+        if currentDist > 260 {
+            bottomEdgeArmed = true
+        } else if currentDist <= 160, bottomEdgeArmed, now - lastBottomEdgeTrigger >= 0.35 {
+            bottomEdgeArmed = false
+            lastBottomEdgeTrigger = now
+            DispatchQueue.main.async { [weak self] in
+                self?.onReachBottomEdge?()
+            }
+        }
     }
 
     private func handleViewportChange(_ sv: UIScrollView) {
@@ -1927,6 +1978,7 @@ struct ChatContent: View {
     var onOpenPersonalAgent: (_ botId: Int?) -> Void
     var onOpenConversation: (_ conversationId: Int) -> Void
     @Binding var scrollTargetTurnId: String?
+    @Binding var scrollTargetHighlightQuery: String?
     var isOverview = false
     @Environment(\.overviewScrollTarget) private var overviewTarget
 
@@ -1946,6 +1998,9 @@ struct ChatContent: View {
     @State private var selectingAskedText: String?
     @State private var askingExcerptItem: ShareTextItem?
     @State private var galleryPayload: ImageGalleryPayload?
+    @State private var jumpHighlightTurnId: String? = nil
+    @State private var jumpHighlightQuery: String? = nil
+    @State private var jumpHighlightTask: Task<Void, Never>? = nil
     @State private var checkDetailRequest: MessageCheckDetailRequest?
     @State private var rewindRequest: RewindTurnRequest?
     @State private var forkConfirmTurnId: String?
@@ -2015,68 +2070,47 @@ struct ChatContent: View {
                                 if session.isDraft {
                                     newChatEmptyState
                                 } else {
-                                    if hasEarlierHistory {
-                                        Button {
-                                            guard !session.loadingEarlier else { return }
-                                            scrollController.configureSession(scrollSessionKey)
-                                            let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
-                                            // 优先锚定在第一条用户消息上，避免半截助手回合合并后首条 ID 变化导致锚点偏移。
-                                            let userIds = allDisplay.filter { $0.turn.role == "user" }.map(\.id)
-                                            let anchorIds = userIds.isEmpty ? allDisplay.map(\.id) : userIds
-                                            let token = scrollController.beginPrependAnchor(orderedVisibleTurnIds: anchorIds)
-                                            let scrollToAnchor: (String, UnitPoint) -> Void = { targetId, anchor in
-                                                var tx = Transaction()
-                                                tx.disablesAnimations = true
-                                                withTransaction(tx) {
-                                                    proxy.scrollTo(targetId, anchor: anchor)
-                                                }
-                                            }
-                                            let beforeOffset = session.historyOffset
-                                            let beforeCount = session.turns.count
-                                            Task {
-                                                await session.loadEarlier()
-                                                if session.historyOffset < beforeOffset || session.turns.count > beforeCount {
-                                                    scrollController.completePrependAnchor(
-                                                        sessionKey: token.sessionKey,
-                                                        generation: token.generation,
-                                                        scrollToId: scrollToAnchor
-                                                    )
-                                                } else {
-                                                    scrollController.cancelPrependAnchor(
-                                                        sessionKey: token.sessionKey,
-                                                        generation: token.generation
-                                                    )
-                                                }
-                                            }
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                if session.loadingEarlier {
-                                                    ProgressView().controlSize(.mini).tint(palette.accent)
-                                                } else {
-                                                    Image(systemName: "clock.arrow.circlepath")
-                                                        .font(.system(size: 12, weight: .medium))
-                                                }
-                                                Text(session.loadingEarlier
-                                                     ? "正在加载更早的完整对话…"
-                                                     : "加载更早的对话（还有 \(remainingEarlierRounds) 轮）")
-                                                    .font(CodegTheme.caption.weight(.medium))
-                                            }
-                                            .foregroundStyle(palette.textSecondary)
-                                            .padding(.horizontal, 14)
-                                            .frame(height: 34)
-                                            .background(palette.elevated, in: Capsule())
-                                            .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                                    if session.loadingEarlier {
+                                        HStack(spacing: 8) {
+                                            ProgressView().controlSize(.mini).tint(palette.accent)
+                                            Text("正在加载更早的对话…")
+                                                .font(CodegTheme.caption)
+                                                .foregroundStyle(palette.textSecondary)
                                         }
-                                        .buttonStyle(CodegButtonStyle())
                                         .frame(maxWidth: .infinity)
-                                        .padding(.bottom, 4)
+                                        .padding(.vertical, 6)
                                     }
-                                    HistoryRows(session: session, revision: session.transcriptRevision,
-                                                historyCount: historyCount,
-                                                checks: session.messageChecks, visibleTurnLimit: visibleTurnLimit)
+                                    HistoryRows(
+                                        session: session,
+                                        revision: session.transcriptRevision,
+                                        historyCount: historyCount,
+                                        checks: session.messageChecks,
+                                        visibleTurnLimit: visibleTurnLimit,
+                                        highlightedTurnId: jumpHighlightTurnId,
+                                        highlightQuery: jumpHighlightQuery
+                                    )
                                         .equatable()
+                                    if session.loadingNewer {
+                                        HStack(spacing: 8) {
+                                            ProgressView().controlSize(.mini).tint(palette.accent)
+                                            Text("正在加载较新的对话…")
+                                                .font(CodegTheme.caption)
+                                                .foregroundStyle(palette.textSecondary)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                    }
                                     if !session.pendingUserImages.isEmpty || (session.pendingUserText?.isEmpty == false) {
+                                        // 与持久化消息块（PromptBlocks.blocks 与 TurnView.userBody）保持一致：先文字后图片。
                                         VStack(alignment: .trailing, spacing: 8) {
+                                            if let pending = session.pendingUserText, !pending.isEmpty {
+                                                UserBubble(
+                                                    text: pending,
+                                                    rewriteSpans: session.pendingUserKeysmithSpans?.first ?? [],
+                                                    isCollapsible: true,
+                                                    expanded: $expandedPendingUser
+                                                )
+                                            }
                                             if session.pendingUserImages.count > 1 {
                                                 PhotoStackView(
                                                     items: session.pendingUserImages.map {
@@ -2086,14 +2120,6 @@ struct ChatContent: View {
                                                 )
                                             } else if let only = session.pendingUserImages.first {
                                                 BlockImage(rawData: only.data, mimeType: only.mimeType)
-                                            }
-                                            if let pending = session.pendingUserText, !pending.isEmpty {
-                                                UserBubble(
-                                                    text: pending,
-                                                    rewriteSpans: session.pendingUserKeysmithSpans?.first ?? [],
-                                                    isCollapsible: true,
-                                                    expanded: $expandedPendingUser
-                                                )
                                             }
                                         }
                                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -2233,10 +2259,10 @@ struct ChatContent: View {
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
                             scrollController.trace("turns \(oldCount)->\(newCount) offset=\(session.historyOffset) limit=\(visibleTurnLimit) prepend=\(wasPrepend)")
-                            if oldCount == 0 && newCount > 0 && !didInitialScroll {
+                            if oldCount == 0 && newCount > 0 && !didInitialScroll && !session.hasNewerHistory {
                                 scrollController.requestInitialBottom()
                                 didInitialScroll = true
-                            } else if !wasPrepend && scrollController.shouldAutoFollow {
+                            } else if !wasPrepend && !session.hasNewerHistory && scrollController.shouldAutoFollow {
                                 scroll(proxy, animated: true)
                             }
                         }
@@ -2255,6 +2281,7 @@ struct ChatContent: View {
                         }
                         .onChange(of: scrollTargetTurnId) { _, target in
                             guard let target else { return }
+                            let highlightQuery = scrollTargetHighlightQuery
                             scrollController.configureSession(scrollSessionKey)
                             let token = scrollController.beginTurnJump()
                             let displayTurns = session.displayHistoryTurns(prefixCount: historyCount)
@@ -2268,7 +2295,8 @@ struct ChatContent: View {
                                     visibleTurnLimit = needed
                                 }
                             }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                            activateJumpHighlight(turnId: resolvedTarget, query: highlightQuery)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                                 guard scrollController.canExecuteOperation(
                                     sessionKey: token.sessionKey,
                                     generation: token.generation
@@ -2286,12 +2314,19 @@ struct ChatContent: View {
                                 )
                             }
                             scrollTargetTurnId = nil
+                            scrollTargetHighlightQuery = nil
                         }
                         .onAppear {
                             scrollController.press.source = session.liveStore
                             trackedFirstTurnId = session.turns.first?.id
                             scrollController.configureSession(scrollSessionKey)
                             scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                            scrollController.onReachTopEdge = {
+                                triggerAutoLoadEarlier(proxy: proxy)
+                            }
+                            scrollController.onReachBottomEdge = {
+                                triggerAutoLoadNewer(proxy: proxy)
+                            }
                             if !isOverview, let cid = session.conversationId {
                                 model.setVisibleConversationId(cid)
                                 consumePendingSearchLocateIfNeeded(conversationId: cid)
@@ -2338,23 +2373,31 @@ struct ChatContent: View {
 
                     // 独立隔离悬浮圆形回到底部按钮的动画，避免切换时牵动 ScrollView 布局。
                     VStack(spacing: 0) {
-                        if !scrollController.isNearBottom && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
+                        if (!scrollController.isNearBottom || session.hasNewerHistory) && !session.isDraft && !(session.isLoadingHistory && session.turns.isEmpty) {
                             Button {
-                                scrollController.configureSession(scrollSessionKey)
-                                scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
-                                scrollController.scrollToBottom(
-                                    animated: true,
-                                    reduceMotion: reduceMotion,
-                                    fallbackScroll: {
-                                        if reduceMotion {
-                                            proxy.scrollTo("chat-bottom", anchor: .bottom)
-                                        } else {
-                                            withAnimation(.easeOut(duration: 0.25)) {
+                                if session.hasNewerHistory {
+                                    Task {
+                                        await session.returnToLatestWindow()
+                                        try? await Task.sleep(for: .milliseconds(40))
+                                        scroll(proxy, animated: false, force: true)
+                                    }
+                                } else {
+                                    scrollController.configureSession(scrollSessionKey)
+                                    scrollController.updateLatestTurnId(latestTurnId, hasLiveTurn: hasLiveTurn)
+                                    scrollController.scrollToBottom(
+                                        animated: true,
+                                        reduceMotion: reduceMotion,
+                                        fallbackScroll: {
+                                            if reduceMotion {
                                                 proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                            } else {
+                                                withAnimation(.easeOut(duration: 0.25)) {
+                                                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                                                }
                                             }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             } label: {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 15, weight: .bold))
@@ -2370,7 +2413,7 @@ struct ChatContent: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
-                    .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom)
+                    .animation(.easeInOut(duration: 0.2), value: scrollController.isNearBottom || !session.hasNewerHistory)
                     .zIndex(4)
                 }
             }
@@ -2789,13 +2832,87 @@ struct ChatContent: View {
         return "draft-\(ObjectIdentifier(session).hashValue)"
     }
 
-    /// 若用户是从全局全文搜索结果点入当前会话，自动定位并滚动到命中的那一轮。
+    /// 若用户是从全局全文搜索结果点入当前会话，按有界窗口定位并滚动到命中消息，并保持数秒关键词高亮。
     private func consumePendingSearchLocateIfNeeded(conversationId: Int) {
-        guard let matchId = model.consumeSearchLocate(for: conversationId) else { return }
+        guard let pending = model.consumeSearchLocate(for: conversationId) else { return }
+        let query = pending.query?.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
-            if let targetId = await session.locateAndLoadSearchMatch(matchId: matchId) {
+            if let targetId = await session.locateAndLoadSearchMatch(
+                matchId: pending.matchId,
+                query: (query?.isEmpty == false) ? query : nil
+            ) {
+                scrollTargetHighlightQuery = (query?.isEmpty == false) ? query : nil
                 scrollTargetTurnId = targetId
             }
+        }
+    }
+
+    /// 激活跳转落地行的瞬态高亮（含关键词正文字段高亮），持续 4 秒后平滑淡出。
+    private func activateJumpHighlight(turnId: String, query: String?) {
+        jumpHighlightTask?.cancel()
+        let cleaned = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+        jumpHighlightTurnId = turnId
+        jumpHighlightQuery = (cleaned?.isEmpty == false) ? cleaned : nil
+        jumpHighlightTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.45)) {
+                if jumpHighlightTurnId == turnId {
+                    jumpHighlightTurnId = nil
+                    jumpHighlightQuery = nil
+                }
+            }
+        }
+    }
+
+    /// 向上滑近顶部边缘时流式拉取更早完整轮次，并在加载完成后精确锁定原阅读位置。
+    private func triggerAutoLoadEarlier(proxy: ScrollViewProxy) {
+        guard !session.loadingEarlier, !session.loadingNewer, session.hasEarlierHistory else {
+            scrollController.rearmTopEdge()
+            return
+        }
+        scrollController.configureSession(scrollSessionKey)
+        let allDisplay = session.displayHistoryTurns(prefixCount: historyCount)
+        let userIds = allDisplay.filter { $0.turn.role == "user" }.map(\.id)
+        let anchorIds = userIds.isEmpty ? allDisplay.map(\.id) : userIds
+        let token = scrollController.beginPrependAnchor(orderedVisibleTurnIds: anchorIds)
+        Task {
+            let loaded = await session.loadEarlier(roundsPerBatch: 3)
+            if loaded {
+                scrollController.completePrependAnchor(
+                    sessionKey: token.sessionKey,
+                    generation: token.generation,
+                    scrollToId: { id, anchor in
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) { proxy.scrollTo(id, anchor: anchor) }
+                    }
+                )
+            } else {
+                scrollController.cancelPrependAnchor(sessionKey: token.sessionKey, generation: token.generation)
+            }
+            scrollController.rearmTopEdge()
+        }
+    }
+
+    /// 在历史回看窗口中向下滑近底部边缘时流式拉取较新轮次。
+    private func triggerAutoLoadNewer(proxy: ScrollViewProxy) {
+        guard !session.loadingNewer, !session.loadingEarlier, session.hasNewerHistory else {
+            scrollController.rearmBottomEdge()
+            return
+        }
+        scrollController.configureSession(scrollSessionKey)
+        let anchorId = session.displayHistoryTurns(prefixCount: historyCount).last?.id
+        let beforeOffset = session.historyOffset
+        Task {
+            let loaded = await session.loadNewer(roundsPerBatch: 3)
+            if loaded, session.historyOffset > beforeOffset, let anchorId {
+                try? await Task.sleep(for: .milliseconds(30))
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { proxy.scrollTo(anchorId, anchor: .bottom) }
+            }
+            scrollController.rearmBottomEdge()
         }
     }
 
@@ -3133,10 +3250,13 @@ private struct HistoryRows: View, Equatable {
     let historyCount: Int
     let checks: [MessageCheckView]
     let visibleTurnLimit: Int
+    let highlightedTurnId: String?
+    let highlightQuery: String?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.checks == rhs.checks
             && lhs.historyCount == rhs.historyCount && lhs.visibleTurnLimit == rhs.visibleTurnLimit
+            && lhs.highlightedTurnId == rhs.highlightedTurnId && lhs.highlightQuery == rhs.highlightQuery
     }
 
     var body: some View {
@@ -3160,13 +3280,18 @@ private struct HistoryRows: View, Equatable {
             let prevUser = turn.role == "assistant" ? precedingUserContext(for: item.id, in: allDisplay) : nil
             let resolved = resolvedChecksForTurn(item)
             let switchBanner = turn.role == "user" ? segmentSwitchBanner(for: item, in: allDisplay) : nil
+            let isHighlighted = highlightedTurnId.map { id in
+                item.id == id || item.memberIds.contains(id)
+            } ?? false
             TurnView(
                 turn: turn,
                 previousUserTurnId: prevUser?.id,
                 previousUserText: prevUser?.text,
                 canonicalCheckText: resolved.canonicalText,
                 messageChecks: resolved.checks,
-                switchedAgentBanner: switchBanner
+                switchedAgentBanner: switchBanner,
+                isJumpHighlighted: isHighlighted,
+                highlightQuery: isHighlighted ? highlightQuery : nil
             )
             .background(TurnAnchorReporter(turnId: item.id, register: scrollActions.registerTurnAnchor))
             .id(item.id)

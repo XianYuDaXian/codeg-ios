@@ -17,16 +17,22 @@ final class HistoryWindow {
     /// 与 `turns` 对齐的智能体标识列表（单智能体会话为空）。
     let turnAgents: [String]
     let offset: Int
+    /// 整个会话的历史总消息数（允许当前窗口位于会话中部，后方仍有较新历史）。
+    let turnsTotal: Int
     let hash: String?
     var outline: [MessageTurn] = []
     let externalId: String?
     let validatedAt: Date
     let bytes: Int
-    var total: Int { offset + turns.count }
+    /// 当前窗口右边界（不含）。
+    var endOffset: Int { offset + turns.count }
+    /// 窗口之后是否还有尚未加载的较新消息。
+    var hasNewer: Bool { endOffset < turnsTotal }
+    var total: Int { turnsTotal }
     var refreshIndex: Int? {
-        guard hash != nil, turns.count > 4, turns.count < 80,
+        guard !hasNewer, hash != nil, turns.count > 4, turns.count < 80,
               Date().timeIntervalSince(validatedAt) < 120 else { return nil }
-        return total - 4
+        return endOffset - 4
     }
 
     init(detail: DbConversationDetail, bytes: Int, base: HistoryWindow? = nil) {
@@ -51,12 +57,13 @@ final class HistoryWindow {
             turnAgents = detail.turnAgents.count == detail.turns.count ? detail.turnAgents : []
             self.bytes = bytes
         }
+        turnsTotal = max(detail.turnsTotal ?? (start + detail.turns.count), offset + turns.count)
     }
 
     func accepts(_ detail: DbConversationDetail, at index: Int) -> Bool {
-        guard detail.turnsOffset == index, index >= offset, index <= total,
+        guard !hasNewer, detail.turnsOffset == index, index >= offset, index <= endOffset,
               detail.turnsTotal == index + detail.turns.count,
-              index + detail.turns.count >= total, externalId == detail.summary.externalId,
+              index + detail.turns.count >= endOffset, externalId == detail.summary.externalId,
               let hash, let seam = detail.prefixHash else { return false }
         return Self.extend(hash, with: turns.prefix(index - offset)) == seam
     }

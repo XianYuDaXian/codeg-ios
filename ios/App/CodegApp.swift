@@ -59,7 +59,8 @@ private struct TranscriptFixture: View {
             }
             ChatContent(session: session, onOpenFolderPicker: {}, onOpenModelConfig: {},
                         onOpenAsyncTasks: {}, onOpenFileLink: { _ in }, onOpenPersonalAgent: { _ in },
-                        onOpenConversation: { _ in }, scrollTargetTurnId: .constant(nil))
+                        onOpenConversation: { _ in }, scrollTargetTurnId: .constant(nil),
+                        scrollTargetHighlightQuery: .constant(nil))
                 .id(ObjectIdentifier(session))
                 .safeAreaInset(edge: .bottom) { Color.clear.frame(height: inset ? 240 : 0) }
         }

@@ -68,7 +68,7 @@ final class AuxPanelController: ObservableObject {
 struct AuxiliaryPanelOverlay: View {
     @ObservedObject var controller: AuxPanelController
     let session: ChatSession?
-    var onJumpToTurn: (String) -> Void
+    var onJumpToTurn: (_ turnId: String, _ highlightQuery: String?) -> Void
     var onOpenConversation: ((Int) -> Void)? = nil
 
     @State private var isMounted = false
@@ -135,7 +135,7 @@ struct AuxiliaryPanelView: View {
 
     let panelWidth: CGFloat
     let isPresented: Bool
-    var onJumpToTurn: ((String) -> Void)? = nil
+    var onJumpToTurn: ((_ turnId: String, _ highlightQuery: String?) -> Void)? = nil
     var onOpenConversation: ((Int) -> Void)? = nil
     var onClose: () -> Void
 
@@ -270,7 +270,7 @@ struct AuxiliaryPanelView: View {
             guard !Task.isCancelled else { return }
             transitionSettled = true
             await rebuildNavCache()
-            if session.historyOffset > 0 && session.navOutlineTurns.isEmpty {
+            if (session.historyOffset > 0 || session.hasNewerHistory) && session.navOutlineTurns.isEmpty {
                 await session.loadNavOutlineIfNeeded()
                 await rebuildNavCache()
             }
@@ -779,9 +779,14 @@ struct AuxiliaryPanelView: View {
                                     ? cachedNavTurns[match.place.turnIndex]
                                     : nil
                                 Button {
+                                    let query = navSearch.trimmingCharacters(in: .whitespacesAndNewlines)
                                     Task {
-                                        if let targetId = await session.resolveUserRoundIndex(match.place.turnIndex) {
-                                            onJumpToTurn?(targetId)
+                                        if let targetId = await session.resolveSearchPlace(
+                                            match.place,
+                                            role: match.role,
+                                            query: query.isEmpty ? nil : query
+                                        ) {
+                                            onJumpToTurn?(targetId, query.isEmpty ? nil : query)
                                             onClose()
                                         }
                                     }
@@ -846,7 +851,8 @@ struct AuxiliaryPanelView: View {
                     LazyVStack(spacing: 0) {
                         ForEach(items) { item in
                             Button {
-                                onJumpToTurn?(item.id)
+                                let query = navSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+                                onJumpToTurn?(item.id, query.isEmpty ? nil : query)
                                 onClose()
                             } label: {
                                 HStack(alignment: .top, spacing: 10) {

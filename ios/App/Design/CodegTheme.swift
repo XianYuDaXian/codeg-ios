@@ -535,14 +535,202 @@ struct DisableScrollsToTop: UIViewRepresentable {
     }
 }
 
+/// 搜索跳转后的关键词高亮工具：拆词、大小写不敏感匹配，并为普通文本与 Markdown 段落涂上醒目琥珀色底纹。
+enum SearchTermHighlighter {
+    static func terms(from query: String?) -> [String] {
+        guard let query else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in trimmed.split(whereSeparator: \.isWhitespace) {
+            let token = String(raw).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard !token.isEmpty else { continue }
+            let key = token.lowercased()
+            if seen.insert(key).inserted {
+                result.append(token)
+            }
+        }
+        // 长词优先匹配，避免短词截断长词的高亮区间。
+        return result.sorted { $0.count > $1.count }
+    }
+
+    static func containsMatch(in text: String, query: String?) -> Bool {
+        let needles = terms(from: query)
+        guard !needles.isEmpty, !text.isEmpty else { return false }
+        for needle in needles {
+            if text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func highlight(
+        _ attributed: inout AttributedString,
+        terms: [String],
+        backgroundColor: Color = Color.orange.opacity(0.36),
+        foregroundColor: Color? = nil
+    ) {
+        guard !terms.isEmpty else { return }
+        let plain = String(attributed.characters)
+        guard !plain.isEmpty else { return }
+        for term in terms {
+            var searchStart = plain.startIndex
+            while searchStart < plain.endIndex,
+                  let range = plain.range(
+                      of: term,
+                      options: [.caseInsensitive, .diacriticInsensitive],
+                      range: searchStart..<plain.endIndex
+                  ) {
+                if let attrStart = AttributedString.Index(range.lowerBound, within: attributed),
+                   let attrEnd = AttributedString.Index(range.upperBound, within: attributed),
+                   attrStart < attrEnd {
+                    attributed[attrStart..<attrEnd].backgroundColor = backgroundColor
+                    if let fg = foregroundColor {
+                        attributed[attrStart..<attrEnd].foregroundColor = fg
+                    }
+                }
+                searchStart = range.upperBound
+            }
+        }
+    }
+
+    static func plainText(
+        _ raw: String,
+        query: String?,
+        textColor: Color? = nil
+    ) -> Text {
+        let needles = terms(from: query)
+        guard !needles.isEmpty, containsMatch(in: raw, query: query) else {
+            return Text(raw)
+        }
+        var attr = AttributedString(raw)
+        highlight(&attr, terms: needles, foregroundColor: textColor)
+        return Text(attr)
+    }
+
+    /// 将 Markdown 拆分为代码块/表格与普通段落，仅对命中关键词的普通段落做内联高亮渲染，其余结构保持原样。
+    enum HighlightBlock: Identifiable {
+        case markdown(id: Int, text: String)
+        case highlightedParagraph(id: Int, text: String)
+
+        var id: Int {
+            switch self {
+            case .markdown(let id, _): return id
+            case .highlightedParagraph(let id, _): return id
+            }
+        }
+    }
+
+    static func splitForHighlighting(_ source: String, terms: [String]) -> [HighlightBlock] {
+        guard !terms.isEmpty else { return [.markdown(id: 0, text: source)] }
+        let lines = source.components(separatedBy: "\n")
+        var blocks: [HighlightBlock] = []
+        var buffer: [String] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        var nextId = 0
+
+        func flushBuffer(isFenceBlock: Bool) {
+            guard !buffer.isEmpty else { return }
+            let chunk = buffer.joined(separator: "\n")
+            buffer.removeAll(keepingCapacity: true)
+            let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if !isFenceBlock {
+                let looksLikeTable = trimmed.contains("|") && trimmed.contains("\n|")
+                let matches = terms.contains {
+                    chunk.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                }
+                if matches && !looksLikeTable {
+                    blocks.append(.highlightedParagraph(id: nextId, text: chunk))
+                    nextId += 1
+                    return
+                }
+            }
+            blocks.append(.markdown(id: nextId, text: chunk))
+            nextId += 1
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if inFence {
+                buffer.append(line)
+                if let first = trimmed.first, first == fenceChar {
+                    let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                    if count >= fenceLen && trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty {
+                        inFence = false
+                        flushBuffer(isFenceBlock: true)
+                    }
+                }
+                continue
+            }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                flushBuffer(isFenceBlock: false)
+                fenceChar = trimmed.first ?? "`"
+                fenceLen = trimmed.prefix(while: { $0 == fenceChar }).count
+                inFence = true
+                buffer.append(line)
+                continue
+            }
+            if trimmed.isEmpty {
+                flushBuffer(isFenceBlock: false)
+            } else {
+                buffer.append(line)
+            }
+        }
+        flushBuffer(isFenceBlock: inFence)
+        return blocks.isEmpty ? [.markdown(id: 0, text: source)] : blocks
+    }
+}
+
+private struct HighlightedMarkdownParagraph: View {
+    let source: String
+    let terms: [String]
+    let palette: CodegPalette
+
+    var body: some View {
+        Text(renderedAttributed)
+            .font(.system(size: 15.5))
+            .foregroundStyle(palette.text)
+            .lineSpacing(4)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var renderedAttributed: AttributedString {
+        var attr: AttributedString
+        if let parsed = try? AttributedString(
+            markdown: source,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            attr = parsed
+        } else {
+            attr = AttributedString(source)
+        }
+        SearchTermHighlighter.highlight(
+            &attr,
+            terms: terms,
+            backgroundColor: Color.orange.opacity(palette.appearance == .paper ? 0.34 : 0.42),
+            foregroundColor: palette.text
+        )
+        return attr
+    }
+}
+
 struct MarkdownText: View {
     @Environment(\.codegPalette) private var palette
     let text: String
     let isStreaming: Bool
+    let highlightQuery: String?
 
-    init(_ text: String, isStreaming: Bool = false) {
+    init(_ text: String, isStreaming: Bool = false, highlightQuery: String? = nil) {
         self.text = text
         self.isStreaming = isStreaming
+        self.highlightQuery = highlightQuery
     }
 
     var body: some View {
@@ -627,7 +815,21 @@ struct MarkdownText: View {
     }
 
     @ViewBuilder private func sections(_ raw: String) -> some View {
-        if raw.utf8.count < 4096 {
+        let terms = SearchTermHighlighter.terms(from: highlightQuery)
+        if !terms.isEmpty && SearchTermHighlighter.containsMatch(in: raw, query: highlightQuery) {
+            let blocks = SearchTermHighlighter.splitForHighlighting(raw, terms: terms)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks) { block in
+                    switch block {
+                    case .markdown(_, let md):
+                        ReplySection(source: md, palette: palette).equatable()
+                    case .highlightedParagraph(_, let para):
+                        HighlightedMarkdownParagraph(source: para, terms: terms, palette: palette)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if raw.utf8.count < 4096 {
             ReplySection(source: raw, palette: palette).equatable()
         } else {
             let parts = ReplyLayout.sections(raw)

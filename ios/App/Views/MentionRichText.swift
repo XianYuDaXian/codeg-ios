@@ -905,6 +905,8 @@ struct MentionInlineText: View {
     var isDark: Bool
     var rewriteSpans: [KsRewriteSpan] = []
     var knownInvocations: Set<String>? = nil
+    /// 搜索跳转后的瞬态关键词高亮查询串。
+    var highlightQuery: String? = nil
 
     private var effectiveKnownInvocations: Set<String> {
         knownInvocations ?? envKnownInvocations
@@ -917,7 +919,8 @@ struct MentionInlineText: View {
                 fontSize: fontSize,
                 textColor: textColor,
                 isDark: isDark,
-                knownInvocations: effectiveKnownInvocations
+                knownInvocations: effectiveKnownInvocations,
+                highlightQuery: highlightQuery
             )
         } else {
             renderWithKeysmithSpans
@@ -926,7 +929,10 @@ struct MentionInlineText: View {
 
     private var renderWithKeysmithSpans: Text {
         let slices = KeysmithRewriteEngine.slice(text, spans: rewriteSpans)
-        guard !slices.isEmpty else { return Text(text) }
+        guard !slices.isEmpty else {
+            return SearchTermHighlighter.plainText(text, query: highlightQuery, textColor: textColor)
+        }
+        let highlightTerms = SearchTermHighlighter.terms(from: highlightQuery)
         return slices.reduce(Text("")) { partial, slice in
             switch slice {
             case .plain(let plain):
@@ -935,13 +941,17 @@ struct MentionInlineText: View {
                     fontSize: fontSize,
                     textColor: textColor,
                     isDark: isDark,
-                    knownInvocations: effectiveKnownInvocations
+                    knownInvocations: effectiveKnownInvocations,
+                    highlightQuery: highlightQuery
                 )
             case .rewrite(let matched, _, let index):
                 var attr = AttributedString(matched)
                 attr.swiftUI.foregroundColor = textColor
                 attr.swiftUI.underlineStyle = Text.LineStyle(pattern: .dash, color: textColor.opacity(0.85))
                 attr.link = URL(string: "\(Self.ksSpanURLScheme)://span/\(index)")
+                if !highlightTerms.isEmpty {
+                    SearchTermHighlighter.highlight(&attr, terms: highlightTerms, foregroundColor: textColor)
+                }
                 return partial + Text(attr)
             }
         }
@@ -961,10 +971,11 @@ struct MentionInlineText: View {
         fontSize: CGFloat,
         textColor: Color,
         isDark: Bool,
-        knownInvocations: Set<String> = []
+        knownInvocations: Set<String> = [],
+        highlightQuery: String? = nil
     ) -> Text {
         guard MentionParser.containsCandidate(raw, knownInvocations: knownInvocations) else {
-            return Text(raw)
+            return SearchTermHighlighter.plainText(raw, query: highlightQuery, textColor: textColor)
         }
         let segments = MentionParser.parse(
             raw,
@@ -972,7 +983,7 @@ struct MentionInlineText: View {
             requireTrailingBoundaryForInvocations: false
         )
         guard segments.contains(where: { if case .mention = $0 { return true }; return false }) else {
-            return Text(raw)
+            return SearchTermHighlighter.plainText(raw, query: highlightQuery, textColor: textColor)
         }
 
         let iconSize = round(fontSize * 0.92)
@@ -982,7 +993,7 @@ struct MentionInlineText: View {
         return segments.reduce(Text("")) { partial, segment in
             switch segment {
             case .text(let plain):
-                return partial + Text(plain)
+                return partial + SearchTermHighlighter.plainText(plain, query: highlightQuery, textColor: textColor)
             case .mention(let token):
                 let icon = MentionIconRenderer.inlineIcon(
                     for: token,

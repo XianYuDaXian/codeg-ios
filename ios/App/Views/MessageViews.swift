@@ -662,6 +662,10 @@ struct TurnView: View {
     var messageChecks: [MessageCheckView] = []
     /// 跨智能体切换横幅（由历史分段或交接上下文触发，与网页端分隔线样式一致）。
     var switchedAgentBanner: SegmentSwitchBannerInfo? = nil
+    /// 搜索或导航跳转落地后的瞬态整行高亮。
+    var isJumpHighlighted: Bool = false
+    /// 搜索跳转后在目标消息正文内保持高亮的关键词查询串。
+    var highlightQuery: String? = nil
     @State private var copied = false
     @State private var shareItem: ShareTextItem?
     @State private var showModelPopover = false
@@ -670,6 +674,20 @@ struct TurnView: View {
 
     var body: some View {
         VStack(alignment: role == "user" ? .trailing : .leading, spacing: CodegTheme.s8) {
+            if isJumpHighlighted, let q = highlightQuery, !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("已定位「\(q.trimmingCharacters(in: .whitespacesAndNewlines))」")
+                        .font(CodegTheme.micro.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color.orange)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+                .transition(.opacity)
+            }
             if role == "user" {
                 userBody
             } else if role == "system" {
@@ -694,6 +712,17 @@ struct TurnView: View {
                 assistantBody(PreparedAssistant(turn.blocks))
             }
         }
+        .padding(.horizontal, isJumpHighlighted ? 8 : 0)
+        .padding(.vertical, isJumpHighlighted ? 6 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(isJumpHighlighted ? Color.orange.opacity(palette.appearance == .paper ? 0.11 : 0.16) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isJumpHighlighted ? Color.orange.opacity(0.55) : Color.clear, lineWidth: 1)
+        )
+        .animation(.easeOut(duration: 0.45), value: isJumpHighlighted)
         .frame(maxWidth: .infinity, alignment: role == "user" ? .trailing : .leading)
         .onChange(of: copied) { _, isCopied in
             guard isCopied else { return }
@@ -746,7 +775,7 @@ struct TurnView: View {
             } else {
                 let resolved = UserMessageSanitizer.cleanWithSpans(fallback, spans: turn.keysmithSpans?.first)
                 if !resolved.text.isEmpty {
-                    UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+                    UserBubble(text: resolved.text, rewriteSpans: resolved.spans, highlightQuery: highlightQuery)
                 }
             }
         }
@@ -758,7 +787,7 @@ struct TurnView: View {
                 } else {
                     let resolved = UserMessageSanitizer.cleanWithSpans(text, spans: textSpanMap[piece.id])
                     if !resolved.text.isEmpty {
-                        UserBubble(text: resolved.text, rewriteSpans: resolved.spans)
+                        UserBubble(text: resolved.text, rewriteSpans: resolved.spans, highlightQuery: highlightQuery)
                     }
                 }
             case .image(let data, let mime, let uri):
@@ -1223,7 +1252,7 @@ struct TurnView: View {
     private func pieceView(_ piece: TurnPiece) -> some View {
         switch piece.body {
         case .text(let text):
-            MarkdownText(text)
+            MarkdownText(text, highlightQuery: highlightQuery)
         case .thinking(let text):
             ThinkingBlock(text: text)
         case .toolGroup(let tools):
@@ -1962,6 +1991,7 @@ struct UserBubble: View {
     let text: String
     var rewriteSpans: [KsRewriteSpan] = []
     var isCollapsible: Bool = true
+    var highlightQuery: String? = nil
     private let externalExpanded: Binding<Bool>?
     /// 超过该字符上限的用户长消息在独立阅读弹窗中展示，避免主列表展开超大文本导致界面卡顿。
     private static let inlineExpandCharacterLimit = 3500
@@ -1976,12 +2006,14 @@ struct UserBubble: View {
         text: String,
         rewriteSpans: [KsRewriteSpan] = [],
         isCollapsible: Bool = true,
-        expanded: Binding<Bool>? = nil
+        expanded: Binding<Bool>? = nil,
+        highlightQuery: String? = nil
     ) {
         self.text = text
         self.rewriteSpans = rewriteSpans
         self.isCollapsible = isCollapsible
         self.externalExpanded = expanded
+        self.highlightQuery = highlightQuery
     }
 
     private var requiresReaderSheet: Bool {
@@ -2010,7 +2042,11 @@ struct UserBubble: View {
     }
 
     private var isCollapsed: Bool {
-        isOverflowing && !isExpanded
+        // 搜索跳转高亮命中时保持展开（在字符上限内），确保命中关键词立即可见。
+        if let q = highlightQuery, !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !requiresReaderSheet {
+            return false
+        }
+        return isOverflowing && !isExpanded
     }
 
     private func updateMeasuredHeight(_ next: CGFloat) {
@@ -2037,7 +2073,8 @@ struct UserBubble: View {
                     fontSize: 15.5,
                     textColor: palette.userBubbleText,
                     isDark: palette.appearance != .paper,
-                    rewriteSpans: rewriteSpans
+                    rewriteSpans: rewriteSpans,
+                    highlightQuery: highlightQuery
                 )
                 .environment(\.openURL, OpenURLAction { url in
                     if let idx = MentionInlineText.parseKeysmithSpanIndex(from: url),

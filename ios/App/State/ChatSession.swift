@@ -273,9 +273,72 @@ final class ChatSession: ObservableObject {
 
     // History may already contain the prompt, partial steps and steering shown by the live turn.
     func historyPrefixCount(_ history: [MessageTurn], inFlight: String?) -> Int {
-        guard let id = promptMessageId, !id.isEmpty, id == inFlight,
-              pendingUserText?.isEmpty == false || !pendingUserImages.isEmpty else { return history.count }
-        return history.lastIndex { $0.role == "user" && $0.id == id } ?? history.count
+        guard pendingUserText?.isEmpty == false || !pendingUserImages.isEmpty else { return history.count }
+        if let id = promptMessageId, !id.isEmpty, id == inFlight,
+           let index = history.lastIndex(where: { $0.role == "user" && ($0.id == id || $0.actionTurnId == id) }) {
+            return index
+        }
+        // 若服务端明确标注了另一条不同的 inFlight 消息，不误裁历史。
+        if let id = promptMessageId, !id.isEmpty, let inFlight, !inFlight.isEmpty, id != inFlight {
+            return history.count
+        }
+
+        // 仅在当前回合处于进行中且服务端尚未对齐 inFlight 时，对历史末尾最后一条用户消息执行内容去重，
+        // 避免关闭重进后乐观气泡与已落盘历史重复渲染，同时保留用户此前故意连续发送的相同消息。
+        guard isPrompting else { return history.count }
+        guard let lastUserIdx = history.lastIndex(where: { $0.role == "user" }) else { return history.count }
+        let hasCompletedAssistantAfter = history[(lastUserIdx + 1)...].contains {
+            $0.role == "assistant" && $0.completedAt != nil
+        }
+        if hasCompletedAssistantAfter {
+            return history.count
+        }
+        let lastUser = history[lastUserIdx]
+        if let startedMs = turnStartedAtMs,
+           let rawTs = lastUser.timestamp,
+           let date = ChineseTime.parseDate(rawTs) {
+            let turnMs = Int64(date.timeIntervalSince1970 * 1000)
+            if turnMs < startedMs - 30_000 {
+                return history.count
+            }
+        }
+
+        let expectedText = UserMessageSanitizer.clean(pendingUserText ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedImages = pendingUserImages.map(\.data)
+        let historyText = UserMessageSanitizer.clean(
+            lastUser.blocks.compactMap { block -> String? in
+                if case .text(let value) = block { return value }
+                return nil
+            }.joined(separator: "\n")
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var historyImageCount = 0
+        var historyImageBytes: [Data] = []
+        for block in lastUser.blocks {
+            if case .image(let b64, _, _) = block {
+                historyImageCount += 1
+                if let b64, !b64.isEmpty,
+                   let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+                    historyImageBytes.append(decoded)
+                }
+            }
+        }
+
+        let textMatches = historyText == expectedText
+        let imagesMatch: Bool
+        if expectedImages.isEmpty {
+            imagesMatch = historyImageCount == 0
+        } else if historyImageBytes.count == expectedImages.count {
+            imagesMatch = historyImageBytes == expectedImages || historyImageCount == expectedImages.count
+        } else {
+            imagesMatch = historyImageCount == expectedImages.count
+        }
+
+        if textMatches && imagesMatch && (!expectedText.isEmpty || !expectedImages.isEmpty) {
+            return lastUserIdx
+        }
+        return history.count
     }
 
     private(set) var historyRevision = 0
@@ -283,6 +346,8 @@ final class ChatSession: ObservableObject {
     private var historyHash: String?
     private var outlineUserCount: Int?
     private var openingTicket: String?
+    private var automaticEarlierLoadTask: Task<Void, Never>?
+    private var automaticEarlierLoadGeneration = 0
 
     func beginOpeningHistory() {
         guard let id = conversationId else { return }
@@ -296,8 +361,18 @@ final class ChatSession: ObservableObject {
     }
 
     private(set) var historyOffset = 0
+    /// 整个会话的历史消息总条数（用于判断窗口后方是否还有较新消息）。
+    private(set) var historyTotal = 0
     @Published private(set) var loadingEarlier = false
+    @Published private(set) var loadingNewer = false
     @Published private(set) var loadingNavOutline = false
+
+    /// 有界分窗参数：单次跳转仅拉取目标轮附近少量轮次，双向流式分页保持内存与视图数封顶。
+    private static let maxBoundedWindowTurns = 96
+    private static let jumpWindowMaxRawTurns = 48
+
+    var hasEarlierHistory: Bool { historyOffset > 0 }
+    var hasNewerHistory: Bool { historyOffset + turns.count < historyTotal }
     private var outlineLoadTask: Task<Void, Never>?
     private func cacheKey(_ id: Int) -> NSString { HistoryWindow.key(server: serverId, conversation: id) }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
@@ -320,7 +395,8 @@ final class ChatSession: ObservableObject {
         guard historyOffset > 0 else { return 0 }
         let outlineCount: Int
         if !navOutlineTurns.isEmpty {
-            outlineCount = navOutlineTurns.reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
+            let prefixLimit = min(historyOffset, navOutlineTurns.count)
+            outlineCount = navOutlineTurns.prefix(prefixLimit).reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
         } else if let known = outlineUserCount {
             outlineCount = known
         } else {
@@ -659,6 +735,7 @@ final class ChatSession: ObservableObject {
                 turnAgentById = map
             }
             historyOffset = cached.offset
+            historyTotal = cached.turnsTotal
             historyHash = cached.hash
             navOutlineTurns = cached.outline
             isLoadingHistory = false
@@ -765,8 +842,12 @@ final class ChatSession: ObservableObject {
         await connect()
     }
 
-    func loadHistory(fromIndex: Int? = nil) async {
+    func loadHistory(fromIndex: Int? = nil, limit: Int? = nil, forceLatest: Bool = false) async {
         guard !stopped, let id = conversationId else { return }
+        // 用户正在浏览历史中部窗口时，忽略后台周期刷新，避免强行拉离阅读位置。
+        if fromIndex == nil && !forceLatest && hasNewerHistory {
+            return
+        }
         historyRequest += 1
         let request = historyRequest
         isLoadingHistory = turns.isEmpty && liveBlocks.isEmpty && !isPrompting
@@ -775,20 +856,25 @@ final class ChatSession: ObservableObject {
         do {
             var args = ["conversationId": id]
             var base: HistoryWindow?
-            if let fromIndex { args["fromIndex"] = fromIndex }
-            else if turns.count > HistoryWindow.initial, let cached = client.historyCache.object(forKey: key),
-                    historyOffset < cached.offset {
+            if forceLatest {
+                args["tailTurns"] = HistoryWindow.initial
+            } else if let fromIndex {
+                args["fromIndex"] = fromIndex
+                if let limit, limit > 0 {
+                    args["limit"] = limit
+                }
+            } else if turns.count > HistoryWindow.initial, let cached = client.historyCache.object(forKey: key),
+                      historyOffset < cached.offset, !hasNewerHistory, turns.count <= Self.maxBoundedWindowTurns {
                 // Preserve older pages opened in this session when a turn completes.
                 args["fromIndex"] = historyOffset
-            }
-            else if let cached = client.historyCache.object(forKey: key),
-                    cached.externalId == resumeSessionId, let index = cached.refreshIndex {
+            } else if let cached = client.historyCache.object(forKey: key),
+                      cached.externalId == resumeSessionId, let index = cached.refreshIndex {
                 base = cached
                 args["fromIndex"] = index
             } else {
                 args["tailTurns"] = turns.isEmpty ? HistoryWindow.coldStart : HistoryWindow.initial
             }
-            ClientLog.shared.record("history", "request id=\(id) req=\(request) tail=\(args["tailTurns"] ?? -1) from=\(args["fromIndex"] ?? -1) cached=\(turns.count) offset=\(historyOffset)")
+            ClientLog.shared.record("history", "request id=\(id) req=\(request) tail=\(args["tailTurns"] ?? -1) from=\(args["fromIndex"] ?? -1) limit=\(args["limit"] ?? -1) cached=\(turns.count) offset=\(historyOffset) total=\(historyTotal)")
             var (history, bytes) = try await client.history(args)
             guard !stopped, conversationId == id, request == historyRequest else { return }
             if let cached = base, let index = args["fromIndex"], !cached.accepts(history.detail, at: index) {
@@ -801,9 +887,11 @@ final class ChatSession: ObservableObject {
                   detail.summary.id == id, !Task.isCancelled else { return }
             if folderId == nil { folderId = detail.summary.folderId }
             let window = HistoryWindow(detail: detail, bytes: bytes, base: base)
-            if window.turns.count <= 80, window.bytes <= 12 * 1024 * 1024 {
+            if !window.hasNewer, window.turns.count <= 80, window.bytes <= 12 * 1024 * 1024 {
                 client.historyCache.setObject(window, forKey: key, cost: window.bytes)
-            } else { client.historyCache.removeObject(forKey: key) }
+            } else if !window.hasNewer {
+                client.historyCache.removeObject(forKey: key)
+            }
             if let external = detail.summary.externalId, !external.isEmpty, connectionIdValue == nil {
                 resumeSessionId = external
                 agentSessionId = external
@@ -814,10 +902,15 @@ final class ChatSession: ObservableObject {
             inFlightUserTurnId = detail.inFlightUserTurnId
             historyRevision += 1
             if base == nil { outlineUserCount = detail.userTurnsBeforeOffset }
-            let reuseOutline = historyHash != nil && historyHash == window.hash && navOutlineTurns.count == window.offset
+            let reuseOutline = !navOutlineTurns.isEmpty && navOutlineTurns.count == window.turnsTotal
             historyOffset = window.offset
+            historyTotal = window.turnsTotal
             historyHash = window.hash
-            if reuseOutline { window.outline = navOutlineTurns } else { navOutlineTurns = [] }
+            if reuseOutline {
+                window.outline = navOutlineTurns
+            } else if !navOutlineTurns.isEmpty && window.turnsTotal != navOutlineTurns.count {
+                navOutlineTurns = []
+            }
             if window.turnAgents.count == window.turns.count && !window.turnAgents.isEmpty {
                 var map: [String: String] = [:]
                 map.reserveCapacity(window.turns.count)
@@ -829,14 +922,14 @@ final class ChatSession: ObservableObject {
                 turnAgentById = [:]
             }
             if turns != window.turns { turns = window.turns }
-            ClientLog.shared.record("history", "applied id=\(id) req=\(request) bytes=\(bytes) returned=\(detail.turns.count) offset=\(historyOffset) turns=\(turns.count) blocks=\(turns.reduce(0) { $0 + $1.blocks.count }) revision=\(transcriptRevision)")
+            ClientLog.shared.record("history", "applied id=\(id) req=\(request) bytes=\(bytes) returned=\(detail.turns.count) offset=\(historyOffset) total=\(historyTotal) turns=\(turns.count) blocks=\(turns.reduce(0) { $0 + $1.blocks.count }) revision=\(transcriptRevision)")
             if title == nil { title = detail.summary.title }
             rebuildHistoricalSubagents()
             Task { [weak self] in
                 await self?.refreshChildConversations()
             }
-            // 有更早历史时后台自动预取轻量骨架，供消息导航自动展示和整轮分页使用。
-            if historyOffset > 0 && navOutlineTurns.isEmpty {
+            // 有窗口外历史时后台自动预取全会话轻量骨架，供消息导航展示和双向整轮分页使用。
+            if (historyOffset > 0 || hasNewerHistory) && navOutlineTurns.count != historyTotal {
                 Task { [weak self] in
                     await self?.loadNavOutlineIfNeeded()
                 }
@@ -850,39 +943,104 @@ final class ChatSession: ObservableObject {
                 turns = []
                 navOutlineTurns = []
                 historyOffset = 0
+                historyTotal = 0
             }
             errorMessage = readable(error)
         }
     }
 
-    /// 按完整用户轮次加载更早的对话：
-    /// 先借助全会话轻量骨架定位用户轮次边界，每次至少将当前截断轮及前若干完整轮一次性拉全，
-    /// 避免单轮包含上百步骤时逐小批加载不完。
-    func loadEarlier(roundsPerBatch: Int = 3) async {
-        guard !loadingEarlier, !stopped, let id = conversationId, historyOffset > 0 else { return }
+    /// 向上滚动触发的自动分页（保留兼容入口）。
+    func loadEarlierIfNeeded() {
+        guard !stopped, !loadingEarlier, !loadingNewer, historyOffset > 0 else { return }
+        automaticEarlierLoadGeneration += 1
+        let generation = automaticEarlierLoadGeneration
+        automaticEarlierLoadTask?.cancel()
+        automaticEarlierLoadTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, self.automaticEarlierLoadGeneration == generation else { return }
+            _ = await self.loadEarlier(roundsPerBatch: 3)
+        }
+    }
+
+    /// 按完整用户轮次流式加载更早的对话，并维持有界窗口避免长会话挂载过多视图。
+    @discardableResult
+    func loadEarlier(roundsPerBatch: Int = 3) async -> Bool {
+        guard !loadingEarlier, !loadingNewer, !stopped, let id = conversationId, historyOffset > 0 else { return false }
         loadingEarlier = true
         defer { loadingEarlier = false }
 
-        if navOutlineTurns.isEmpty {
+        if navOutlineTurns.count < historyTotal {
             await loadNavOutlineIfNeeded()
         }
-        guard !stopped, conversationId == id, historyOffset > 0 else { return }
+        guard !stopped, conversationId == id, historyOffset > 0 else { return false }
 
         let before = historyOffset
         let target = computeWholeRoundStartIndex(before: before, roundsPerBatch: max(1, roundsPerBatch))
-        ClientLog.shared.record("history", "earlier_whole_round id=\(id) before=\(before) from=\(target)")
-        await loadHistory(fromIndex: target)
-        guard !stopped, conversationId == id else { return }
-        ClientLog.shared.record("history", "earlier_whole_round applied id=\(id) offset=\(historyOffset) turns=\(turns.count)")
+        guard target < before else { return false }
+
+        let currentEnd = before + turns.count
+        let added = before - target
+        let fetchLimit: Int?
+        if hasNewerHistory || (historyTotal - target) > Self.maxBoundedWindowTurns {
+            let keepBottom = min(currentEnd, before + max(36, Self.maxBoundedWindowTurns - added))
+            let desiredEnd = min(historyTotal, max(keepBottom, target + Self.maxBoundedWindowTurns))
+            fetchLimit = desiredEnd < historyTotal ? (desiredEnd - target) : nil
+        } else {
+            fetchLimit = nil
+        }
+
+        ClientLog.shared.record("history", "earlier_whole_round id=\(id) before=\(before) from=\(target) limit=\(fetchLimit ?? -1)")
+        await loadHistory(fromIndex: target, limit: fetchLimit)
+        guard !stopped, conversationId == id else { return false }
+        ClientLog.shared.record("history", "earlier_whole_round applied id=\(id) offset=\(historyOffset) total=\(historyTotal) turns=\(turns.count)")
+        return historyOffset < before
     }
 
-    /// 根据骨架中的用户轮次边界计算整轮加载起点。
+    /// 当处于历史回看窗口且用户向下滑近底部边缘时，流式加载更接近当前的对话轮次。
+    @discardableResult
+    func loadNewer(roundsPerBatch: Int = 3) async -> Bool {
+        guard !loadingNewer, !loadingEarlier, !stopped, let id = conversationId, hasNewerHistory else { return false }
+        loadingNewer = true
+        defer { loadingNewer = false }
+
+        if navOutlineTurns.count < historyTotal {
+            await loadNavOutlineIfNeeded()
+        }
+        guard !stopped, conversationId == id, hasNewerHistory else { return false }
+
+        let currentStart = historyOffset
+        let currentEnd = historyOffset + turns.count
+        let nextEnd = computeWholeRoundEndIndex(after: currentEnd, roundsPerBatch: max(1, roundsPerBatch))
+        guard nextEnd > currentEnd else { return false }
+
+        let nextStart: Int
+        if nextEnd - currentStart <= Self.maxBoundedWindowTurns {
+            nextStart = currentStart
+        } else {
+            let minStart = max(currentStart, nextEnd - Self.maxBoundedWindowTurns)
+            nextStart = alignToUserRoundStart(atOrAfter: minStart, upperBound: max(minStart, currentEnd - 24))
+        }
+        let fetchLimit: Int? = nextEnd < historyTotal ? (nextEnd - nextStart) : nil
+
+        ClientLog.shared.record("history", "newer_whole_round id=\(id) prev=\(currentStart)..<\(currentEnd) next=\(nextStart)..<\(nextEnd)")
+        await loadHistory(fromIndex: nextStart, limit: fetchLimit)
+        guard !stopped, conversationId == id else { return false }
+        return (historyOffset + turns.count) > currentEnd
+    }
+
+    /// 从历史回看窗口一键回到最新尾部窗口。
+    func returnToLatestWindow() async {
+        guard !stopped, conversationId != nil, hasNewerHistory else { return }
+        await loadHistory(forceLatest: true)
+    }
+
+    /// 根据骨架中的用户轮次边界计算整轮向上加载起点。
     private func computeWholeRoundStartIndex(before: Int, roundsPerBatch: Int) -> Int {
         guard before > 0 else { return 0 }
         let outline = navOutlineTurns
         guard !outline.isEmpty else {
-            // 骨架未能获取时加大步长兜底，避免每次只拉 6 步。
-            return max(0, before - 80)
+            return max(0, before - 36)
         }
         let limit = min(before, outline.count)
         var userIndices: [Int] = []
@@ -895,10 +1053,9 @@ final class ChatSession: ObservableObject {
         }
 
         let currentStartsMidRound = turns.first.map { $0.role != "user" } ?? false
-        let maxSoftRawTurns = 360
+        let maxSoftRawTurns = 48
 
         if currentStartsMidRound {
-            // 当前轮在服务端被截断：先确保将这一整轮完整退回到它的 user 起点。
             let currentRoundStart = userIndices[userIndices.count - 1]
             var chosen = currentRoundStart
             var extraRounds = 0
@@ -915,7 +1072,6 @@ final class ChatSession: ObservableObject {
             return chosen
         }
 
-        // 当前窗口已对齐到用户轮起点：至少完整加载前 1 轮，且在软上限内尽量加载 roundsPerBatch 轮。
         var chosen = userIndices[userIndices.count - 1]
         var pickedRounds = 1
         var cursor = userIndices.count - 2
@@ -931,16 +1087,120 @@ final class ChatSession: ObservableObject {
         return chosen
     }
 
-    /// 消息导航的大纲：v0.61 用 `withoutReplies` 拉取全会话轻量骨架，
-    /// 仅保留当前窗口之前的轮次做目录与整轮分页索引。
-    func loadNavOutlineIfNeeded() async {
-        guard !stopped, let id = conversationId, historyOffset > 0 else { return }
-        if !navOutlineTurns.isEmpty && navOutlineTurns.count == historyOffset { return }
+    /// 根据骨架中的用户轮次边界计算整轮向下加载终点（不含）。
+    private func computeWholeRoundEndIndex(after currentEnd: Int, roundsPerBatch: Int) -> Int {
+        let total = max(historyTotal, navOutlineTurns.count)
+        guard currentEnd < total else { return total }
+        let outline = navOutlineTurns
+        guard !outline.isEmpty else {
+            return min(total, currentEnd + 36)
+        }
+        let bound = min(total, outline.count)
+        var cursor = currentEnd
+        // 若当前右边界截断在某轮助手回复中间，先补齐当前这一整轮。
+        while cursor < bound && outline[cursor].role != "user" {
+            cursor += 1
+        }
+        var pickedRounds = cursor > currentEnd ? 1 : 0
+        let maxSoftRawTurns = 48
+        while cursor < bound && pickedRounds < roundsPerBatch {
+            var nextUser = cursor + 1
+            while nextUser < bound && outline[nextUser].role != "user" {
+                nextUser += 1
+            }
+            if pickedRounds > 0 && nextUser - currentEnd > maxSoftRawTurns {
+                break
+            }
+            cursor = nextUser
+            pickedRounds += 1
+        }
+        return min(total, max(cursor, min(total, currentEnd + 1)))
+    }
+
+    /// 将裁剪起点对齐到不晚于 `upperBound` 的用户轮起始下标，避免窗口开头出现半截助手消息。
+    private func alignToUserRoundStart(atOrAfter candidate: Int, upperBound: Int) -> Int {
+        let outline = navOutlineTurns
+        guard !outline.isEmpty, candidate < outline.count else { return candidate }
+        let limit = min(upperBound, outline.count - 1)
+        if candidate <= limit {
+            for idx in candidate...limit where outline[idx].role == "user" {
+                return idx
+            }
+        }
+        var back = min(candidate, outline.count - 1)
+        while back > 0 && outline[back].role != "user" {
+            back -= 1
+        }
+        return back
+    }
+
+    /// 计算围绕目标完整轮次 `[roundStart..<roundEnd)` 的紧凑有界加载窗口，避免长会话一次性挂载数百条消息。
+    private func computeJumpWindow(roundStart: Int, roundEnd: Int, outline: [MessageTurn]) -> (from: Int, limit: Int?) {
+        let total = max(historyTotal, outline.count)
+        guard total > 0 else { return (0, nil) }
+        let clampedStart = max(0, min(roundStart, total - 1))
+        let clampedEnd = max(clampedStart + 1, min(roundEnd, total))
+
+        // 向前最多附带 1 个用户轮次作上下文。
+        var windowStart = clampedStart
+        if clampedStart > 0 && !outline.isEmpty {
+            var prevUser = clampedStart - 1
+            while prevUser > 0 && outline[prevUser].role != "user" {
+                prevUser -= 1
+            }
+            if outline[prevUser].role == "user" && (clampedEnd - prevUser) <= Self.jumpWindowMaxRawTurns {
+                windowStart = prevUser
+            }
+        }
+
+        // 向后附带 2~3 个完整用户轮次，保证阅读上下文流畅且总量有界。
+        var windowEnd = clampedEnd
+        var extraRounds = 0
+        let bound = min(total, outline.count)
+        let softMax = max(clampedEnd - windowStart + 8, Self.jumpWindowMaxRawTurns)
+        while windowEnd < bound && extraRounds < 3 {
+            var nextEnd = windowEnd + 1
+            while nextEnd < bound && outline[nextEnd].role != "user" {
+                nextEnd += 1
+            }
+            if nextEnd - windowStart > softMax {
+                break
+            }
+            windowEnd = nextEnd
+            extraRounds += 1
+        }
+        if bound < total && windowEnd - windowStart < Self.jumpWindowMaxRawTurns {
+            windowEnd = min(total, windowStart + Self.jumpWindowMaxRawTurns)
+        }
+        let limit: Int? = windowEnd < total ? max(1, windowEnd - windowStart) : nil
+        return (windowStart, limit)
+    }
+
+    /// 查找某个原始下标所属完整用户轮次的区间 `[start..<end)`。
+    private func wholeRoundBounds(for rawIndex: Int, in outline: [MessageTurn]) -> (start: Int, end: Int) {
+        guard !outline.isEmpty else { return (rawIndex, rawIndex + 1) }
+        let clamped = max(0, min(rawIndex, outline.count - 1))
+        var start = clamped
+        while start > 0 && outline[start].role != "user" {
+            start -= 1
+        }
+        var end = clamped + 1
+        while end < outline.count && outline[end].role != "user" {
+            end += 1
+        }
+        return (start, end)
+    }
+
+    /// 消息导航的大纲：拉取全会话轻量骨架，完整保留用于目录展示、长会话有界跳转与双向整轮分页。
+    func loadNavOutlineIfNeeded(force: Bool = false) async {
+        guard !stopped, let id = conversationId else { return }
+        if !force && historyOffset == 0 && !hasNewerHistory { return }
+        if !navOutlineTurns.isEmpty && navOutlineTurns.count >= max(historyTotal, historyOffset + turns.count) { return }
         if let existing = outlineLoadTask {
             await existing.value
             return
         }
-        let beforeIndex = historyOffset, hash = historyHash, revision = historyRevision
+        let hash = historyHash, revision = historyRevision
         loadingNavOutline = true
         let task = Task { [weak self] in
             guard let self else { return }
@@ -950,69 +1210,122 @@ final class ChatSession: ObservableObject {
             }
             guard let allTurns = try? await self.client.getFolderConversationOutlineTurns(conversationId: id) else { return }
             guard !Task.isCancelled, !self.stopped, self.conversationId == id,
-                  self.historyRevision == revision, self.historyOffset == beforeIndex else { return }
-            guard allTurns.count >= beforeIndex else { return }
-            let outline = Array(allTurns.prefix(beforeIndex))
-            self.outlineUserCount = outline.reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
+                  self.historyRevision == revision else { return }
+            let prefixLimit = min(self.historyOffset, allTurns.count)
+            self.outlineUserCount = allTurns.prefix(prefixLimit).reduce(0) { $0 + ($1.role == "user" ? 1 : 0) }
+            if allTurns.count > self.historyTotal {
+                self.historyTotal = allTurns.count
+            }
             self.historyRevision += 1
-            self.navOutlineTurns = outline
+            self.navOutlineTurns = allTurns
             if let cached = self.client.historyCache.object(forKey: self.cacheKey(id)), cached.hash == hash,
-               cached.offset == beforeIndex, beforeIndex < 3000 {
-                cached.outline = outline
+               allTurns.count < 4000 {
+                cached.outline = allTurns
             }
         }
         outlineLoadTask = task
         await task.value
     }
 
-    /// 定位导航目录中的目标消息：若在当前窗口之前，按整轮边界一次性加载到位。
+    /// 定位导航目录中的目标消息：若不在当前窗口内，按目标轮附近紧凑有界窗口加载到位。
     func resolveNavTarget(_ target: String) async -> Bool {
         if turns.contains(where: { $0.id == target || $0.actionTurnId == target }) {
             return true
         }
-        if historyOffset > 0 && navOutlineTurns.isEmpty {
-            await loadNavOutlineIfNeeded()
+        if navOutlineTurns.isEmpty || navOutlineTurns.count < historyTotal {
+            await loadNavOutlineIfNeeded(force: true)
         }
         guard let index = navOutlineTurns.firstIndex(where: { $0.id == target || $0.actionTurnId == target }) else {
             return turns.contains(where: { $0.id == target || $0.actionTurnId == target })
         }
-        // 回退到该消息所属完整用户轮次的起点，确保目标上下文完整。
-        var roundStart = index
-        while roundStart > 0 && navOutlineTurns[roundStart].role != "user" {
-            roundStart -= 1
-        }
-        await loadHistory(fromIndex: roundStart)
+        let bounds = wholeRoundBounds(for: index, in: navOutlineTurns)
+        let window = computeJumpWindow(roundStart: bounds.start, roundEnd: bounds.end, outline: navOutlineTurns)
+        await loadHistory(fromIndex: window.from, limit: window.limit)
         return !stopped && turns.contains(where: { $0.id == target || $0.actionTurnId == target })
     }
 
-    /// 按逻辑轮次序号（从 0 开始计完整用户轮次）加载并定位到目标消息 ID。
-    func resolveUserRoundIndex(_ roundIndex: Int) async -> String? {
-        if historyOffset > 0 && navOutlineTurns.isEmpty {
-            await loadNavOutlineIfNeeded()
+    /// 按搜索命中坐标（`ConversationPlace`）有界加载目标轮次窗口，并返回最精准的可跳转消息 ID（区分用户消息与助手回复）。
+    func resolveSearchPlace(_ place: ConversationPlace, role: String? = nil, query: String? = nil) async -> String? {
+        if navOutlineTurns.isEmpty && (historyOffset > 0 || hasNewerHistory) {
+            await loadNavOutlineIfNeeded(force: true)
         }
-        let allKnown = navOutlineTurns + turns
-        var currentRound = -1
-        var matchedRawIndex: Int?
-        for (idx, turn) in allKnown.enumerated() where turn.role == "user" {
-            currentRound += 1
-            if currentRound == roundIndex {
-                matchedRawIndex = idx
-                break
+        let outline = !navOutlineTurns.isEmpty ? navOutlineTurns : turns
+
+        // 1. 优先按 itemId 精确匹配；否则按逻辑用户轮次号 place.turnIndex 定位该轮范围。
+        var roundBounds: (start: Int, end: Int)?
+        if let exactIdx = outline.firstIndex(where: { $0.id == place.itemId || $0.actionTurnId == place.itemId }) {
+            roundBounds = wholeRoundBounds(for: exactIdx, in: outline)
+        } else {
+            var currentRound = -1
+            for (idx, turn) in outline.enumerated() where turn.role == "user" {
+                currentRound += 1
+                if currentRound == place.turnIndex {
+                    roundBounds = wholeRoundBounds(for: idx, in: outline)
+                    break
+                }
+            }
+            if roundBounds == nil && place.turnIndex >= 0 && place.turnIndex < outline.count {
+                roundBounds = wholeRoundBounds(for: place.turnIndex, in: outline)
             }
         }
-        if matchedRawIndex == nil && roundIndex >= 0 && roundIndex < allKnown.count {
-            matchedRawIndex = roundIndex
+        guard let bounds = roundBounds else { return nil }
+
+        // 2. 若目标整轮尚未完全落在当前已加载窗口内，按紧凑有界窗口拉取。
+        let currentEnd = historyOffset + turns.count
+        let alreadyLoaded = bounds.start >= historyOffset && bounds.end <= currentEnd && !turns.isEmpty
+        if !alreadyLoaded {
+            let window = computeJumpWindow(roundStart: bounds.start, roundEnd: bounds.end, outline: outline)
+            await loadHistory(fromIndex: window.from, limit: window.limit)
+            guard !stopped else { return nil }
         }
-        guard let rawIdx = matchedRawIndex else { return nil }
-        let targetId = allKnown[rawIdx].id
-        if rawIdx < historyOffset {
-            await loadHistory(fromIndex: rawIdx)
+
+        // 3. 在已加载的当前轮切片内锁定最精确的落地消息（区分用户/助手并优先含关键词的 turn）。
+        let localStart = max(0, bounds.start - historyOffset)
+        let localEnd = min(turns.count, max(localStart, bounds.end - historyOffset))
+        let slice = localStart < localEnd ? Array(turns[localStart..<localEnd]) : turns
+        if let exact = slice.first(where: { $0.id == place.itemId || $0.actionTurnId == place.itemId }) {
+            return exact.id
         }
-        return turns.first(where: { $0.id == targetId })?.id ?? targetId
+
+        let preferredRole: String?
+        switch role {
+        case "owner", "user": preferredRole = "user"
+        case "agent", "assistant": preferredRole = "assistant"
+        default: preferredRole = nil
+        }
+
+        func turnPlainText(_ turn: MessageTurn) -> String {
+            turn.blocks.compactMap { block -> String? in
+                switch block {
+                case .text(let s): return s
+                case .thinking(let s): return s
+                default: return nil
+                }
+            }.joined(separator: "\n")
+        }
+
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let preferredRole,
+               let matched = slice.first(where: { $0.role == preferredRole && SearchTermHighlighter.containsMatch(in: turnPlainText($0), query: query) }) {
+                return matched.id
+            }
+            if let matched = slice.first(where: { SearchTermHighlighter.containsMatch(in: turnPlainText($0), query: query) }) {
+                return matched.id
+            }
+        }
+        if let preferredRole, let matched = slice.first(where: { $0.role == preferredRole }) {
+            return matched.id
+        }
+        return slice.first?.id ?? outline[bounds.start].id
     }
 
-    /// 解析全局全文搜索命中记录，按需加载历史并返回可滚动跳转的消息 ID。
-    func locateAndLoadSearchMatch(matchId: Int64) async -> String? {
+    /// 按逻辑轮次序号（从 0 开始计完整用户轮次）有界加载并定位到目标消息 ID。
+    func resolveUserRoundIndex(_ roundIndex: Int) async -> String? {
+        await resolveSearchPlace(ConversationPlace(turnIndex: roundIndex, itemId: ""))
+    }
+
+    /// 解析全局全文搜索命中记录，按有界窗口加载历史并返回可滚动跳转的消息 ID。
+    func locateAndLoadSearchMatch(matchId: Int64, query: String? = nil) async -> String? {
         guard !stopped, let id = conversationId else { return nil }
         guard let place = try? await client.conversationSearchLocate(
             conversationId: id,
@@ -1022,7 +1335,7 @@ final class ChatSession: ObservableObject {
             return nil
         }
         guard !stopped, conversationId == id else { return nil }
-        return await resolveUserRoundIndex(place.turnIndex)
+        return await resolveSearchPlace(place, role: nil, query: query)
     }
 
     /// 在当前会话内进行全文查找（覆盖用户与助手回复）。
@@ -1128,6 +1441,9 @@ final class ChatSession: ObservableObject {
         guard !isCompacting else { return }
         let blocks = PromptBlocks.blocks(text: text, attachments: attachments)
         if blocks.isEmpty { return }
+        if hasNewerHistory {
+            await returnToLatestWindow()
+        }
         reconcileTerminalSnapshot = false
         workspaceSyncTask?.cancel()
         promptSuggestion = nil
