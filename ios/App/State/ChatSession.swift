@@ -566,10 +566,16 @@ final class ChatSession: ObservableObject {
 
     /// Most recent plan/checklist entries across live turn blocks and persisted turns (including `update_steps` / `TodoWrite`).
     var latestPlanEntries: [PlanEntry] {
-        for block in ToolPlanParser.projecting(liveBlocks).reversed() {
-            if case .plan(let entries) = block.kind { return entries }
+        for block in liveBlocks.reversed() {
+            if case .plan(let entries) = block.kind, !entries.isEmpty { return entries }
         }
-        for turn in turns.reversed() {
+        for block in ToolPlanParser.projecting(liveBlocks).reversed() {
+            if case .plan(let entries) = block.kind, !entries.isEmpty { return entries }
+        }
+        // 正向遍历历史回合共享同一解析器，让跨回合 `merge: true` 继承前序回合的任务正文。
+        var parser = ToolPlanParser()
+        var latest: [PlanEntry] = []
+        for turn in turns {
             var outputsById: [String: String] = [:]
             for block in turn.blocks {
                 if case .toolResult(let id, let output, let isError, _) = block,
@@ -577,20 +583,20 @@ final class ChatSession: ObservableObject {
                     outputsById[id] = output
                 }
             }
-            var parser = ToolPlanParser()
-            var last: [PlanEntry]?
             for block in turn.blocks {
                 switch block {
-                case .plan(let entries): last = entries
+                case .plan(let entries) where !entries.isEmpty:
+                    latest = entries
                 case .toolUse(let id, let name, let input, let status, _) where status != "failed":
                     let out = id.flatMap { outputsById[$0] }
-                    if let entries = parser.apply(toolName: name, input: input, output: out) { last = entries }
+                    if let entries = parser.apply(toolName: name, input: input, output: out), !entries.isEmpty {
+                        latest = entries
+                    }
                 default: break
                 }
             }
-            if let last { return last }
         }
-        return []
+        return latest
     }
 
     init(
@@ -4034,7 +4040,7 @@ final class ChatSession: ObservableObject {
 
         case "todo":
             if !item.todoEntries.isEmpty {
-                replacePlan(item.todoEntries)
+                replacePlan(item.todoEntries, itemId: item.id)
                 if isPrompting, pendingPermission == nil, pendingQuestion == nil, pendingPlanApproval == nil {
                     emitActivity(
                         state: CodegActivityState.running,
@@ -4992,15 +4998,26 @@ final class ChatSession: ObservableObject {
         return info
     }
 
-    private func replacePlan(_ entries: [PlanEntry]) {
-        if let index = liveBlocks.lastIndex(where: { block in
-            if case .plan = block.kind { return true }
-            return false
-        }) {
+    private func replacePlan(_ entries: [PlanEntry], itemId: String? = nil) {
+        guard !entries.isEmpty else {
+            liveBlocks.removeAll { block in
+                if case .plan = block.kind { return true }
+                return false
+            }
+            return
+        }
+        if let itemId, !itemId.isEmpty,
+           let index = liveBlocks.firstIndex(where: { $0.id == itemId }) {
             liveBlocks[index].kind = .plan(entries)
             return
         }
-        liveBlocks.append(LiveBlock(id: "plan-\(UUID().uuidString)", kind: .plan(entries)))
+        // 与后端 `SessionState` 与 `items/mod.rs` 保持一致：计划更新后移动到当前回合末尾。
+        liveBlocks.removeAll { block in
+            if case .plan = block.kind { return true }
+            return false
+        }
+        let blockId = (itemId?.isEmpty == false) ? itemId! : "plan-\(UUID().uuidString)"
+        liveBlocks.append(LiveBlock(id: blockId, kind: .plan(entries)))
     }
 
     private func extractedUserImages(_ message: PendingUserMessage?) -> [PendingUserImage] {

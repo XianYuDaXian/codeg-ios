@@ -117,6 +117,10 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
     }
     var used = Set<String>()
     var plan = ToolPlanParser()
+    let hasAuthoritativePlan = blocks.contains { block in
+        if case .plan(let entries) = block, !entries.isEmpty { return true }
+        return false
+    }
     var rawPieces: [TurnPiece] = []
     var pendingTools: [ToolPieceData] = []
     var pendingImages: [ImagePieceData] = []
@@ -142,6 +146,11 @@ func turnPieces(_ blocks: [ContentBlock], isHistorical: Bool = true) -> [TurnPie
         case .toolUse(let id, let name, let input, let status, let childId):
             flushImages(index)
             let matchedOutput = id.flatMap { results[$0]?.0 }
+            if hasAuthoritativePlan,
+               ToolPlanParser.mayBePlanTool(toolName: name, input: input, output: matchedOutput) {
+                if let id, !id.isEmpty { used.insert(id) }
+                continue
+            }
             if status != "failed", id.flatMap({ results[$0]?.1 }) != true, let planEntries = plan.apply(toolName: name, input: input, output: matchedOutput) {
                 flushTools(index)
                 if let id, !id.isEmpty { used.insert(id) }

@@ -196,7 +196,7 @@ struct QuestionPresentation {
         var found: [(index: Int, start: String.Index, valueStart: String.Index)] = []
         var cursor = from
         for (i, item) in items.enumerated() {
-            let header = item.spec.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            let header = (item.spec.header ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let question = item.spec.question.trimmingCharacters(in: .whitespacesAndNewlines)
             let entry = "\n\(found.count + 1). [\(header)] \(question)\n   → "
             guard let range = body.range(of: entry, range: cursor..<body.endIndex) else { continue }

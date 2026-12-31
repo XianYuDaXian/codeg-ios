@@ -431,7 +431,7 @@ struct GrokRewindSheet: View {
         }
 
         VStack(spacing: 8) {
-            ForEach(GrokRewindModeOption.allCases) { option in
+            ForEach(GrokRewindModeOption.allCases, id: \.self) { option in
                 let isSelected = selectedMode == option
                 Button {
                     guard !executing, selectedMode != option else { return }
