@@ -1125,14 +1125,14 @@ struct ComposerBar: View {
         if session.isPrompting {
             if canInterject {
                 Button(action: sendInterjection) {
-                    Image(systemName: "paperplane.fill")
+                    Image(systemName: session.agentType == "antigravity" ? "bolt.fill" : "paperplane.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.sendForeground)
                         .frame(width: 36, height: 36)
                         .background(palette.accent, in: Circle())
                 }
                 .buttonStyle(CodegButtonStyle())
-                .accessibilityLabel("插话发送")
+                .accessibilityLabel(session.feedbackUsesNote ? "发送备注" : "插话发送")
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
 

@@ -83,6 +83,11 @@ final class CodegClient {
 
     private struct OverviewEnvelope: Decodable { let summary: DbConversationSummary }
 
+    func grokTurnSummary(_ id: Int) async throws -> String? {
+        let data = try await perform("get_grok_turn_summary", args: ["conversationId": id])
+        return try JSONDecoder().decode(String?.self, from: data)
+    }
+
     func fetchOverviewSummary(_ id: Int) async throws -> DbConversationSummary? {
         if let cached = overviewSummary(id) { return cached }
         let response: OverviewEnvelope = try await call("get_folder_conversation", args: ["conversationId": id, "tailTurns": 1])

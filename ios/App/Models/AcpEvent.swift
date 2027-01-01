@@ -141,7 +141,13 @@ enum AcpEvent: Equatable {
         case "thread.truncate":
             return .transcriptThreadTruncate(itemId: CodegJSONRead.string(raw["item_id"]) ?? "")
         case "session.patch":
-            return .unknown(type)
+            guard let patch = raw["patch"] as? [String: Any],
+                  let value = patch["prompt_suggestion"] else { return .unknown(type) }
+            if value is NSNull { return .promptSuggestion(nil) }
+            guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return .unknown(type)
+            }
+            return .promptSuggestion(text.isEmpty ? nil : text)
         case "connection_replaced":
             let target = CodegJSONRead.string(raw["by_connection_id"]) ?? ""
             let instance = CodegJSONRead.string(raw["instance"]) ?? ""

@@ -46,6 +46,15 @@ final class TurnExperienceTests: XCTestCase {
         XCTAssertEqual(AudioSelfCheck.failures(), [])
     }
 
+    func testSuggestionPatchAndExplicitWithdrawal() {
+        func parse(_ patch: [String: Any]) -> AcpEvent {
+            AcpEvent.parse(["type": "session.patch", "patch": patch])
+        }
+        XCTAssertEqual(parse(["prompt_suggestion": " 继续验证 "]), .promptSuggestion("继续验证"))
+        XCTAssertEqual(parse(["prompt_suggestion": NSNull()]), .promptSuggestion(nil))
+        XCTAssertEqual(parse(["title": "新标题"]), .unknown("session.patch"))
+    }
+
     func testAgentSuggestionAndWithdrawal() {
         XCTAssertEqual(AcpEvent.parse(["type": "prompt_suggestion", "text": " 运行测试 "]), .promptSuggestion("运行测试"))
         XCTAssertEqual(AcpEvent.parse(["type": "prompt_suggestion", "text": NSNull()]), .promptSuggestion(nil))

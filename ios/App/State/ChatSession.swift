@@ -377,6 +377,35 @@ final class ChatSession: ObservableObject {
     private func cacheKey(_ id: Int) -> NSString { HistoryWindow.key(server: serverId, conversation: id) }
     @Published private(set) var queuedMessages: [QueuedFollowupMessage] = []
     @Published private(set) var promptSuggestion: String?
+    @Published private(set) var lastTurnSummary: String?
+    @Published private(set) var feedbackUsesNote = false
+    private var turnSummaryTask: Task<Void, Never>?
+
+    private func refreshTurnSummary(afterReply: Bool = false) {
+        turnSummaryTask?.cancel()
+        guard !stopped, agentType == "grok", let id = conversationId else {
+            lastTurnSummary = nil
+            return
+        }
+        let client = self.client
+        turnSummaryTask = Task { [weak self] in
+            // 原生总结可能晚于回合结束事件写入。
+            let delays: [UInt64] = afterReply ? [0, 1500, 4000, 10000] : [0]
+            for delay in delays {
+                do {
+                    if delay > 0 { try await Task.sleep(nanoseconds: delay * 1_000_000) }
+                    try Task.checkCancellation()
+                    let text = try await client.grokTurnSummary(id)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let self, !Task.isCancelled, !self.stopped,
+                          self.conversationId == id, self.agentType == "grok" else { return }
+                    self.lastTurnSummary = text?.isEmpty == false ? text : nil
+                } catch {
+                    // 旧服务缺少接口时继续显示对话。
+                    return
+                }
+            }
+        }
+    }
     /// 当前窗口上方尚未加载的完整骨架（用于消息导航自动展示与按完整轮次分页）。
     @Published private(set) var navOutlineTurns: [MessageTurn] = []
     /// 按 turn.id 记录每条历史消息所属智能体类型（跨智能体切换的会话用于渲染切换分隔线）。
@@ -774,6 +803,7 @@ final class ChatSession: ObservableObject {
     func start() async {
         ClientLog.shared.record("chat", "open id=\(conversationId ?? 0) agent=\(DesktopAgentIcon.type(for: agentType) ?? "custom")")
         stopped = false
+        refreshTurnSummary()
         if case .closed = phase {
             await reconnect()
             return
@@ -2340,6 +2370,8 @@ final class ChatSession: ObservableObject {
 
     private func updateAgentIdentity(agentType newType: String, instance newInstance: String?) {
         let trimmed = newType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousType = agentType
+        let previousInstance = agentInstance
         if !trimmed.isEmpty, self.agentType != trimmed {
             self.agentType = trimmed
             if let resolved = agentNameResolver?(trimmed), !resolved.isEmpty {
@@ -2350,6 +2382,12 @@ final class ChatSession: ObservableObject {
         }
         if let newInstance, !newInstance.isEmpty {
             self.agentInstance = newInstance
+        }
+        if agentType != previousType || agentInstance != previousInstance {
+            promptSuggestion = nil
+            lastTurnSummary = nil
+            feedbackUsesNote = false
+            refreshTurnSummary()
         }
     }
 
@@ -3075,6 +3113,8 @@ final class ChatSession: ObservableObject {
         }
         ClientLog.shared.record("chat", "detach id=\(conversationId ?? 0) prompting=\(isPrompting)")
         stopped = true
+        turnSummaryTask?.cancel()
+        turnSummaryTask = nil
         ownerReconnect?.cancel()
         cancelGuardTask?.cancel()
         cancelGuardTask = nil
@@ -3419,6 +3459,8 @@ final class ChatSession: ObservableObject {
         // An older snapshot must not rewind the cursor and replay already displayed steps.
         guard seq >= lastAppliedSeq else { return }
         let snapshot = CodegSnapshotParser.parse(raw, eventSeq: seq, agentType: agentType)
+        feedbackUsesNote = raw["native_steering_available"] as? Bool == false
+            && raw["feedback_tool_available"] as? Bool == true
         let snapshotHasWorkBlocks = snapshot.liveBlocks.contains { block in
             if case .steering = block.kind { return false }
             return true
@@ -3714,6 +3756,10 @@ final class ChatSession: ObservableObject {
 
     /// 从 `/api/conversation_transcript_snapshot` 快照中精确恢复当前未完成回合的全部转写步骤与开放请求。
     private func applyTranscriptSnapshot(_ snapshot: [String: Any]) {
+        if let session = dictionary(snapshot["session"]),
+           case .promptSuggestion(let text) = AcpEvent.parse(["type": "session.patch", "patch": session]) {
+            promptSuggestion = text
+        }
         let turnsRaw = arrayOfDictionaries(snapshot["turns"])
         var closedTurnIds = Set<String>()
         var activeTurnId: String?
@@ -3994,6 +4040,7 @@ final class ChatSession: ObservableObject {
                              summaryText: summary, forceRefresh: true)
             }
         case .turnComplete(_, let stopReason):
+            if stopReason == "end_turn" { refreshTurnSummary(afterReply: true) }
             let hadCompaction = liveBlocks.contains { block in
                 if case .toolCall(let tool) = block.kind {
                     return ContextCompaction.matches(tool.title)

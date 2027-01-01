@@ -33,6 +33,7 @@ struct ChatView: View {
         ZStack {
             VStack(spacing: 0) {
                 topNavBar
+                if let session { ChatTurnSummary(session: session) }
                 contentBody
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3144,6 +3145,24 @@ private struct LiveTurnStatsBar: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct ChatTurnSummary: View {
+    @ObservedObject var session: ChatSession
+    @Environment(\.codegPalette) private var palette
+
+    var body: some View {
+        if let summary = session.lastTurnSummary, session.agentType == "grok" {
+            Label(summary, systemImage: "sparkles")
+                .font(CodegTheme.caption)
+                .lineLimit(1)
+                .foregroundStyle(palette.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 5)
+                .accessibilityLabel("最近回合总结：\(summary)")
         }
     }
 }
